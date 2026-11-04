@@ -1,0 +1,56 @@
+{
+ "name": "Tech & AI Channel",
+ "type": "public_channel",
+ "id": 1987654321,
+ "messages": [
+  {
+   "id": 1,
+   "type": "service",
+   "date": "2026-01-10T10:00:00",
+   "actor": "Tech & AI Channel",
+   "action": "create_channel",
+   "title": "Tech & AI Channel"
+  },
+  {
+   "id": 10,
+   "type": "message",
+   "date": "2026-02-15T12:00:00",
+   "from": "Tech & AI Channel",
+   "from_id": "channel1987654321",
+   "text_entities": [
+    {"type": "plain", "text": "Мы протестировали новую БД для поиска по каналу. Начали с Elasticsearch в Docker, но он потребляет 4 ГБ оперативной памяти."}
+   ]
+  },
+  {
+   "id": 11,
+   "type": "message",
+   "date": "2026-02-15T12:01:30",
+   "from": "Tech & AI Channel",
+   "from_id": "channel1987654321",
+   "text_entities": [
+    {"type": "plain", "text": "Поэтому в итоге перешли на связку SQLite FTS5 + локальные эмбеддинги FastEmbed. Индексация 50 000 постов занимает всего 2 минуты на MacBook M2!"}
+   ]
+  },
+  {
+   "id": 25,
+   "type": "message",
+   "date": "2026-03-01T15:30:00",
+   "from": "Tech & AI Channel",
+   "from_id": "channel1987654321",
+   "text_entities": [
+    {"type": "plain", "text": "Обзор лучших книг по архитектуре распределенных систем в 2026 году:"}
+   ]
+  },
+  {
+   "id": 26,
+   "type": "message",
+   "date": "2026-03-01T18:45:00",
+   "from": "Tech & AI Channel",
+   "from_id": "channel1987654321",
+   "reply_to_message_id": 25,
+   "text_entities": [
+    {"type": "plain", "text": "Дополнение к посту про книги: обязательно прочитайте второе издание Designing Data-Intensive Applications (DDIA) Мартина Клеппмана."}
+   ]
+  }
+ ]
+}

@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Environment
+.env
+
+# Data and local index
+data/*.json
+!data/sample_result.json
+storage/
+
+# OS
+.DS_Store
