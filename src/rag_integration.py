@@ -79,15 +79,19 @@ class RaguDuDu:
         merge_consecutive: bool = True,
         compute_embeddings: bool = True,
         show_progress: bool = True,
+        clear_existing: bool = False,
     ) -> Dict:
         """
         Reads Telegram Desktop result.json, .csv, or .zip archives,
         indexes messages into SQLite FTS5 + local embeddings,
-        and rebuilds the in-memory reply/topic tree.
+        saves metadata about the active file, and rebuilds the in-memory reply/topic tree.
         """
         raw_path = Path(dump_path or cfg.messages_dump_path)
         if not raw_path.exists():
             raise FileNotFoundError(f"Файл выгрузки не найден: {raw_path}")
+
+        if clear_existing:
+            self.store.clear(keep_meta=False)
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             target_path = unpack_if_archive(raw_path, Path(tmp_dir))
@@ -111,6 +115,15 @@ class RaguDuDu:
                 compute_embeddings=compute_embeddings,
                 show_progress=show_progress,
             )
+
+        # Save metadata about active working file
+        from datetime import datetime
+        from src.hybrid_store import format_size
+        file_size_bytes = raw_path.stat().st_size if raw_path.exists() else 0
+        self.store.set_meta("file_name", raw_path.name)
+        self.store.set_meta("file_size", format_size(file_size_bytes))
+        self.store.set_meta("indexed_at", datetime.now().strftime("%d.%m.%Y %H:%M"))
+        self.store.set_meta("file_path", str(raw_path.resolve()))
 
         self.reload_in_memory_index()
         stats = self.store.get_stats()

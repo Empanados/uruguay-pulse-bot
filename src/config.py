@@ -13,9 +13,25 @@ _raw_allowed = os.getenv("ALLOWED_USER_IDS", "").strip()
 ALLOWED_USER_IDS: set[int] = {
     int(uid.strip()) for uid in _raw_allowed.split(",") if uid.strip().isdigit()
 }
+_raw_admin = os.getenv("ADMIN_USER_ID", "").strip()
+ADMIN_USER_ID: int | None = int(_raw_admin) if _raw_admin.isdigit() else None
+NOTIFY_ON_STARTUP: bool = os.getenv("NOTIFY_ON_STARTUP", "true").strip().lower() in ("1", "true", "yes")
+
+# Local Hybrid Store settings (Railway volume friendly)
+STORAGE_DIR = Path(os.getenv("STORAGE_DIR", str(BASE_DIR / "storage")))
+STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+SQLITE_DB_PATH = STORAGE_DIR / "hybrid_index.db"
+VECTORS_NPZ_PATH = STORAGE_DIR / "embeddings.npz"
+
+# Data directory for uploaded dumps (inside STORAGE_DIR by default so 1 volume persists both index and dumps)
+DATA_DIR = Path(os.getenv("DATA_DIR", str(STORAGE_DIR / "data")))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 # Dump & Channel settings (compatible with DmitriiK/telegram_rag_search/src/config.py)
-messages_dump_path: str = os.getenv("DUMP_FILE_PATH", str(BASE_DIR / "data" / "result.json"))
+_default_dump = DATA_DIR / "result.json"
+if not _default_dump.exists() and (BASE_DIR / "data" / "result.json").exists():
+    _default_dump = BASE_DIR / "data" / "result.json"
+messages_dump_path: str = os.getenv("DUMP_FILE_PATH", str(_default_dump))
 chat_description: str = os.getenv("CHANNEL_DESCRIPTION", "Информационный Telegram-канал")
 channel_username: str = os.getenv("CHANNEL_USERNAME", "").strip().lstrip("@")
 telegram_group_id: int | None = None
@@ -29,12 +45,6 @@ near_messages_number_of_messages_delta = 3
 # Consecutive short posts merging interval (< 3 minutes by default)
 merge_consecutive_seconds: int = int(os.getenv("MERGE_CONSECUTIVE_SECONDS", "180"))
 merge_max_chars: int = int(os.getenv("MERGE_MAX_CHARS", "2500"))
-
-# Local Hybrid Store settings
-STORAGE_DIR = Path(os.getenv("STORAGE_DIR", str(BASE_DIR / "storage")))
-STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-SQLITE_DB_PATH = STORAGE_DIR / "hybrid_index.db"
-VECTORS_NPZ_PATH = STORAGE_DIR / "embeddings.npz"
 
 # Local Multilingual Embedding Model (FastEmbed)
 EMBEDDING_MODEL: str = os.getenv(

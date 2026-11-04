@@ -90,5 +90,51 @@ class TestTelega(TestCase):
             rag = RaguDuDu(store=store, auto_load=False)
             stats = rag.ingest_dump_file(str(zip_path), compute_embeddings=False, show_progress=False)
             self.assertEqual(stats["total_posts"], 2)
+            self.assertEqual(stats["file_name"], "posts.zip")
+            self.assertIsNotNone(stats["file_size"])
+            self.assertIsNotNone(stats["indexed_at"])
             hits = store.search_bm25("архитектуру", top_k=5)
             self.assertEqual(hits[0][0], 101)
+
+    def test_store_metadata_and_active_chats(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = HybridStore(
+                db_path=Path(tmpdir) / "test.db",
+                vectors_path=Path(tmpdir) / "test.npz",
+            )
+            store.set_meta("custom_key", "custom_value")
+            self.assertEqual(store.get_meta("custom_key"), "custom_value")
+            self.assertIsNone(store.get_meta("non_existent"))
+
+            # Active chats registration
+            store.register_active_chat(12345)
+            store.register_active_chat(67890)
+            chats = store.get_active_chats()
+            self.assertIn(12345, chats)
+            self.assertIn(67890, chats)
+
+    def test_startup_message_formatting(self):
+        from bot import format_file_info_text, format_startup_message
+
+        # Empty store
+        empty_stats = {"total_posts": 0, "vectors_count": 0}
+        msg_empty = format_startup_message(empty_stats)
+        self.assertIn("пуста", msg_empty)
+        self.assertIn("отправьте файл", msg_empty.lower())
+
+        # Populated store
+        populated_stats = {
+            "total_posts": 150,
+            "vectors_count": 150,
+            "min_date": "2024-01-01",
+            "max_date": "2024-12-31",
+            "channel_name": "Тестовый Канал",
+            "file_name": "channel_export.zip",
+            "file_size": "15.4 МБ",
+            "indexed_at": "04.11.2026 09:00",
+        }
+        msg_pop = format_startup_message(populated_stats)
+        self.assertIn("channel_export.zip", msg_pop)
+        self.assertIn("15.4 МБ", msg_pop)
+        self.assertIn("Тестовый Канал", msg_pop)
+        self.assertIn("База готова к работе", msg_pop)

@@ -15,6 +15,18 @@ from src.data_classes import TelegaMessage
 logger = logging.getLogger(__name__)
 
 
+def format_size(bytes_cnt: int) -> str:
+    """Formats bytes count into human-readable string (B, KB, MB, GB)."""
+    if bytes_cnt < 1024:
+        return f"{bytes_cnt} Б"
+    elif bytes_cnt < 1024 * 1024:
+        return f"{bytes_cnt / 1024:.1f} КБ"
+    elif bytes_cnt < 1024 * 1024 * 1024:
+        return f"{bytes_cnt / (1024 * 1024):.1f} МБ"
+    else:
+        return f"{bytes_cnt / (1024 * 1024 * 1024):.2f} ГБ"
+
+
 class HybridStore:
     """
     Local Hybrid Search Engine (replaces Docker Elasticsearch in DmitriiK/telegram_rag_search):
@@ -81,8 +93,64 @@ class HybridStore:
                     INSERT INTO messages_fts(messages_fts, rowid, msg_text) VALUES('delete', old.msg_id, old.msg_text);
                     INSERT INTO messages_fts(rowid, msg_text) VALUES (new.msg_id, new.msg_text);
                 END;
+
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS active_chats (
+                    chat_id INTEGER PRIMARY KEY,
+                    last_active TEXT NOT NULL
+                );
                 """
             )
+
+    def set_meta(self, key: str, value: str):
+        """Sets a key-value pair in the persistent SQLite meta table."""
+        with self._get_conn() as conn:
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, str(value)))
+
+    def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        """Gets a value from the persistent SQLite meta table."""
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def get_all_meta(self) -> Dict[str, str]:
+        """Gets all key-value pairs from the persistent SQLite meta table."""
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT key, value FROM meta").fetchall()
+            return {r["key"]: r["value"] for r in rows}
+
+    def register_active_chat(self, chat_id: int):
+        """Registers a user/chat ID as active to receive startup notifications after redeployment."""
+        with self._get_conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO active_chats (chat_id, last_active) VALUES (?, ?)",
+                (chat_id, datetime.now().isoformat()),
+            )
+
+    def get_active_chats(self) -> List[int]:
+        """Returns list of registered chat IDs ordered by latest activity."""
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT chat_id FROM active_chats ORDER BY last_active DESC").fetchall()
+            return [int(r["chat_id"]) for r in rows]
+
+    def clear(self, keep_meta: bool = False):
+        """Clears all indexed messages and vectors."""
+        with self._get_conn() as conn:
+            conn.execute("DELETE FROM messages")
+            conn.execute("DELETE FROM messages_fts")
+            if not keep_meta:
+                conn.execute("DELETE FROM meta")
+        self._vec_msg_ids = None
+        self._vec_matrix = None
+        if self.vectors_path.exists():
+            try:
+                self.vectors_path.unlink()
+            except Exception as e:
+                logger.warning(f"Не удалось удалить файл векторов {self.vectors_path}: {e}")
 
     def _get_embedder(self):
         if self._embedder is None:
@@ -137,13 +205,24 @@ class HybridStore:
                 FROM messages
                 """
             ).fetchone()
+            meta = self.get_all_meta()
+            total_posts = row["cnt"] if row else 0
+
+            file_name = meta.get("file_name")
+            if not file_name and total_posts > 0:
+                p = Path(cfg.messages_dump_path)
+                file_name = p.name if p.exists() else "result.json"
+
             return {
-                "total_posts": row["cnt"] if row else 0,
+                "total_posts": total_posts,
                 "min_date": row["min_date"] if row else None,
                 "max_date": row["max_date"] if row else None,
-                "channel_name": row["channel_name"] if row else None,
+                "channel_name": meta.get("channel_name") or (row["channel_name"] if row else None),
                 "chat_id": row["chat_id"] if row else None,
                 "vectors_count": len(self._vec_msg_ids) if self._vec_msg_ids is not None else 0,
+                "file_name": file_name,
+                "file_size": meta.get("file_size"),
+                "indexed_at": meta.get("indexed_at"),
             }
 
     def index_messages(
@@ -212,12 +291,19 @@ class HybridStore:
             if show_progress:
                 iterator = tqdm(iterator, desc="Векторизация постов (локально)", unit="batch")
 
-            for start_i in iterator:
+            total_batches = (len(texts) + batch_size - 1) // batch_size
+            for b_idx, start_i in enumerate(iterator, 1):
                 batch_texts = texts[start_i : start_i + batch_size]
                 batch_embs = list(embedder.embed(batch_texts, batch_size=batch_size))
                 for emb in batch_embs:
                     norm = np.linalg.norm(emb)
                     new_vecs.append((emb / norm if norm > 0 else emb).astype(np.float32))
+
+                if b_idx % 10 == 0 or b_idx == total_batches:
+                    logger.info(
+                        f"Векторизация постов: {len(new_vecs)}/{len(texts)} "
+                        f"({(len(new_vecs)/len(texts))*100:.1f}%) [батч {b_idx}/{total_batches}]"
+                    )
 
             for m, vec in zip(to_embed, new_vecs):
                 existing_map[m.msg_id] = vec

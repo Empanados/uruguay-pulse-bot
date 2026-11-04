@@ -1,5 +1,6 @@
-from dataclasses import dataclass, field
 import logging
+import time
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 import httpx
 
@@ -143,36 +144,73 @@ class HybridLLMClient:
         session: DialogSession,
     ) -> str:
         client = self._get_gemini_client()
-        model_name = cfg.GEMINI_MODEL
+        primary_model = cfg.GEMINI_MODEL
         # Replace deprecated model names if accidentally configured in .env
-        if any(dep in model_name for dep in ("gemini-2.5", "gemini-2.0", "gemini-1.5")):
-            logger.warning(
-                f"Модель {model_name} устарела. Автоматически используем актуальную gemini-3.8-flash."
+        if any(dep in primary_model for dep in ("gemini-2.5", "gemini-2.0", "gemini-1.5")):
+            primary_model = "gemini-3.8-flash"
+
+        # Candidate models to try in case of temporary 503 / high-demand outage
+        candidate_models = [primary_model]
+        for alt in ("gemini-3-flash-preview", "gemini-3.1-flash-lite"):
+            if alt not in candidate_models:
+                candidate_models.append(alt)
+
+        last_error = None
+        for model_name in candidate_models:
+            for attempt in range(2):
+                kwargs = {
+                    "model": model_name,
+                    "input": prompt,
+                    "system_instruction": sys_instruction,
+                }
+                if session.previous_interaction_id:
+                    kwargs["previous_interaction_id"] = session.previous_interaction_id
+
+                try:
+                    logger.info(f"Запрос к Gemini API (модель: {model_name}, попытка: {attempt + 1})...")
+                    interaction = client.interactions.create(**kwargs)
+                    session.previous_interaction_id = interaction.id
+                    return interaction.output_text or "Не удалось получить текстовый ответ от модели."
+                except Exception as e:
+                    last_error = e
+                    err_str = str(e).lower()
+                    # If previous_interaction_id expired or invalid, reset and retry without it
+                    if session.previous_interaction_id and any(w in err_str for w in ("interaction", "not found", "expired", "invalid")):
+                        logger.info(f"Сброс истекшего previous_interaction_id ({e}), повтор...")
+                        session.previous_interaction_id = None
+                        continue
+
+                    # If temporary high demand, 503, or rate limit
+                    is_overloaded = any(
+                        s in err_str for s in ("503", "high demand", "service_unavailable", "429", "resource_exhausted", "deadline")
+                    )
+                    if is_overloaded:
+                        logger.warning(
+                            f"Модель {model_name} временно перегружена/недоступна ({e}). "
+                            f"{'Пробую резервную модель...' if attempt == 1 else 'Повтор через 2с...'}"
+                        )
+                        if attempt == 0:
+                            time.sleep(2.0)
+                            continue
+                        else:
+                            break  # Move to next candidate model in list
+                    else:
+                        logger.error(f"Ошибка вызова модели {model_name}: {e}")
+                        break  # Non-transient error for this model, try next candidate
+
+        # If all candidates failed, raise user-friendly RuntimeError
+        err_str = str(last_error).lower() if last_error else ""
+        if any(s in err_str for s in ("503", "high demand", "service_unavailable")):
+            raise RuntimeError(
+                "Серверы Google Gemini сейчас испытывают высокую нагрузку (ошибка 503). "
+                "Пожалуйста, повторите вопрос через 10–15 секунд."
             )
-            model_name = "gemini-3.8-flash"
-
-        kwargs = {
-            "model": model_name,
-            "input": prompt,
-            "system_instruction": sys_instruction,
-        }
-        if session.previous_interaction_id:
-            kwargs["previous_interaction_id"] = session.previous_interaction_id
-
-        try:
-            interaction = client.interactions.create(**kwargs)
-        except Exception as e:
-            # If previous_interaction_id expired on free tier (retained 1 day), retry without it
-            if session.previous_interaction_id:
-                logger.info(f"Сброс истекшего previous_interaction_id ({e}), повтор запроса...")
-                session.previous_interaction_id = None
-                kwargs.pop("previous_interaction_id", None)
-                interaction = client.interactions.create(**kwargs)
-            else:
-                raise
-
-        session.previous_interaction_id = interaction.id
-        return interaction.output_text or "Не удалось получить текстовый ответ от модели."
+        elif any(s in err_str for s in ("429", "resource_exhausted")):
+            raise RuntimeError(
+                "Превышен лимит запросов к Gemini API (ошибка 429). "
+                "Пожалуйста, подождите полминуты перед следующим вопросом."
+            )
+        raise last_error
 
     def _ask_ollama(
         self,

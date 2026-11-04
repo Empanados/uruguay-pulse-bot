@@ -47,48 +47,112 @@ def get_dialog_keyboard() -> InlineKeyboardMarkup:
 def format_stats_text(stats: dict) -> str:
     if stats["total_posts"] == 0:
         return (
-            "📭 **База знаний сейчас пуста.**\n\n"
+            "📭 **База знаний сейчас пуста (рабочий файл не найден).**\n\n"
             "Как загрузить архив канала:\n"
-            "1️⃣ **Отправьте файл прямо в чат:** `.json`, `.csv` или `.zip` (если файл больше 20 МБ, просто сожмите его в `.zip`!)\n"
+            "1️⃣ **Отправьте файл прямо в чат:** `.json`, `.csv` или `.zip` (если файл больше 20 МБ, сожмите его в `.zip`!)\n"
             "2️⃣ **Или положите файл на диск** в `data/result.json` и отправьте команду /reindex."
         )
     min_d = (stats.get("min_date") or "")[:10]
     max_d = (stats.get("max_date") or "")[:10]
     ch_name = stats.get("channel_name") or "Telegram-канал"
+    file_name = stats.get("file_name") or "result.json"
+    file_size_str = f" ({stats['file_size']})" if stats.get("file_size") else ""
+    indexed_at_str = f"\n• **Дата индексации:** `{stats['indexed_at']}`" if stats.get("indexed_at") else ""
     provider_label = (
         f"Google Gemini ({cfg.GEMINI_MODEL})"
         if cfg.LLM_PROVIDER == "gemini"
         else f"Ollama ({cfg.OLLAMA_MODEL})"
     )
     return (
-        f"📊 **Статус базы знаний**\n"
+        f"📊 **Текущий рабочий файл и база знаний:**\n"
+        f"• **Файл:** `{file_name}`{file_size_str}{indexed_at_str}\n"
         f"• **Канал:** {ch_name}\n"
-        f"• **Постов в индексе (после склейки):** {stats['total_posts']}\n"
+        f"• **Постов в индексе:** {stats['total_posts']}\n"
         f"• **Векторов в базе:** {stats['vectors_count']}\n"
         f"• **Период постов:** `{min_d}` — `{max_d}`\n"
         f"• **LLM-провайдер:** `{provider_label}`"
     )
 
 
-async def send_safe_markdown(message: Message, text: str, reply_markup=None):
-    """Sends response with Markdown links, falling back to plain text if Telegram rejects unescaped chars."""
+format_file_info_text = format_stats_text
+
+
+def format_startup_message(stats: dict) -> str:
+    if stats["total_posts"] == 0:
+        return (
+            "🚀 **Бот успешно перезапущен после обновления / передеплоя!**\n\n"
+            "📭 **Рабочий файл не найден, база знаний сейчас пуста.**\n\n"
+            "Чтобы начать работу, отправьте файл экспорта канала прямо в этот чат:\n"
+            "• Поддерживаются `.json`, `.csv`, `.zip`, `.gz`\n"
+            "• _Если размер файла больше 20 МБ, сожмите его в `.zip` перед отправкой._"
+        )
+    return (
+        "🚀 **Бот успешно перезапущен после обновления / передеплоя!**\n\n"
+        f"{format_stats_text(stats)}\n\n"
+        "✅ **База готова к работе.** Вы можете сразу продолжать диалог и задавать вопросы в чат!\n"
+        "_(Чтобы обновить базу или заменить канал, просто отправьте новый файл в чат)_"
+    )
+
+
+async def send_safe_message(
+    bot: Bot,
+    chat_id: int,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+):
+    """Sends message with Markdown links, falling back to plain text if Telegram rejects unescaped chars."""
     max_len = 4000
     chunks = [text[i : i + max_len] for i in range(0, len(text), max_len)] or [text]
     for idx, chunk in enumerate(chunks):
         kb = reply_markup if idx == len(chunks) - 1 else None
         try:
-            await message.answer(
-                chunk,
+            await bot.send_message(
+                chat_id=chat_id,
+                text=chunk,
                 parse_mode=ParseMode.MARKDOWN,
                 disable_web_page_preview=True,
                 reply_markup=kb,
             )
         except Exception:
-            await message.answer(
-                chunk,
+            await bot.send_message(
+                chat_id=chat_id,
+                text=chunk,
                 disable_web_page_preview=True,
                 reply_markup=kb,
             )
+
+
+async def send_safe_markdown(message: Message, text: str, reply_markup: InlineKeyboardMarkup | None = None):
+    if message.bot:
+        await send_safe_message(message.bot, message.chat.id, text, reply_markup=reply_markup)
+
+
+async def notify_users_on_startup(bot: Bot, rag_instance: TelegramRAG):
+    """Notifies allowed/active users about the bot status and working file after redeploy."""
+    target_chats: set[int] = set()
+    if cfg.ALLOWED_USER_IDS:
+        target_chats.update(cfg.ALLOWED_USER_IDS)
+    if cfg.ADMIN_USER_ID:
+        target_chats.add(cfg.ADMIN_USER_ID)
+
+    active_chats = rag_instance.store.get_active_chats()
+    if not cfg.ALLOWED_USER_IDS:
+        target_chats.update(active_chats)
+    else:
+        target_chats.update(c for c in active_chats if c in cfg.ALLOWED_USER_IDS)
+
+    if not target_chats:
+        logger.info("Нет сохраненных чатов для отправки оповещения о перезапуске.")
+        return
+
+    stats = rag_instance.store.get_stats()
+    text = format_startup_message(stats)
+    for cid in target_chats:
+        try:
+            await send_safe_message(bot, cid, text)
+            logger.info(f"Оповещение о запуске отправлено в чат {cid}")
+        except Exception as e:
+            logger.warning(f"Не удалось отправить оповещение о запуске в чат {cid}: {e}")
 
 
 @router.message(CommandStart())
@@ -98,6 +162,7 @@ async def cmd_start(message: Message):
         await message.answer("⛔ У вас нет доступа к этому боту.")
         return
 
+    rag.store.register_active_chat(message.chat.id)
     stats = rag.store.get_stats()
     welcome = (
         "👋 **Привет! Я гибридный Q&A-бот по архиву Telegram-канала.**\n\n"
@@ -107,8 +172,8 @@ async def cmd_start(message: Message):
         "• **Память диалога** — можно задавать уточняющие вопросы вдогонку!\n\n"
         "**Команды:**\n"
         "• Просто напишите свой вопрос в чат\n"
-        "• /stats — статистика проиндексированного канала\n"
-        "• /reindex — проиндексировать файл `data/result.json` с диска\n"
+        "• /stats — информация о текущем рабочем файле и статусе базы\n"
+        "• /reindex — переиндексировать файл с диска\n"
         "• /reset — сбросить историю текущего диалога\n\n"
         f"{format_stats_text(stats)}"
     )
@@ -119,6 +184,7 @@ async def cmd_start(message: Message):
 async def cmd_stats(message: Message):
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
+    rag.store.register_active_chat(message.chat.id)
     stats = rag.store.get_stats()
     await send_safe_markdown(message, format_stats_text(stats))
 
@@ -127,6 +193,7 @@ async def cmd_stats(message: Message):
 async def cmd_reset(message: Message):
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
+    rag.store.register_active_chat(message.chat.id)
     rag.reset_dialog(message.from_user.id)
     await message.answer("🔄 Контекст диалога сброшен! Можете задавать вопрос по новой теме.")
 
@@ -134,6 +201,8 @@ async def cmd_reset(message: Message):
 @router.callback_query(F.data == "reset_dialog")
 async def cb_reset_dialog(callback: CallbackQuery):
     if callback.from_user and is_user_allowed(callback.from_user.id):
+        if callback.message:
+            rag.store.register_active_chat(callback.message.chat.id)
         rag.reset_dialog(callback.from_user.id)
         await callback.answer("Контекст диалога очищен!")
         if callback.message:
@@ -145,6 +214,7 @@ async def cmd_reindex(message: Message):
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
 
+    rag.store.register_active_chat(message.chat.id)
     dump_path = Path(cfg.messages_dump_path)
     if not dump_path.exists():
         await send_safe_markdown(
@@ -165,15 +235,26 @@ async def cmd_reindex(message: Message):
             True,
             True,
             False,
+            True,
         )
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
         await send_safe_markdown(
             message,
             f"✅ **Индексация успешно завершена!**\n\n{format_stats_text(stats)}",
         )
     except Exception as e:
         logger.exception("Ошибка при индексации:")
-        await status_msg.edit_text(f"❌ Ошибка при индексации: {e}")
+        err_msg = (
+            f"❌ **Ошибка при индексации файла `{dump_path.name}`:**\n`{e}`\n\n"
+            "💡 Проверьте структуру файла или наличие свободного места в хранилище."
+        )
+        try:
+            await status_msg.edit_text(err_msg, parse_mode=ParseMode.MARKDOWN)
+        except Exception:
+            await message.answer(err_msg)
 
 
 @router.message(F.document)
@@ -181,6 +262,7 @@ async def handle_document_upload(message: Message, bot: Bot):
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
 
+    rag.store.register_active_chat(message.chat.id)
     doc = message.document
     valid_exts = (".json", ".csv", ".zip", ".gz")
     fname = (doc.file_name or "").lower() if doc else ""
@@ -205,7 +287,7 @@ async def handle_document_upload(message: Message, bot: Bot):
         )
         return
 
-    target_dir = Path("data")
+    target_dir = cfg.DATA_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
     target_path = target_dir / (doc.file_name or "uploaded_dump.json")
 
@@ -220,15 +302,29 @@ async def handle_document_upload(message: Message, bot: Bot):
             True,
             True,
             False,
+            True,
         )
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
         await send_safe_markdown(
             message,
             f"✅ **Файл `{doc.file_name}` успешно загружен и проиндексирован!**\n\n{format_stats_text(stats)}",
         )
     except Exception as e:
         logger.exception("Ошибка при обработке загруженного файла:")
-        await status_msg.edit_text(f"❌ Ошибка при обработке файла: {e}")
+        err_msg = (
+            f"❌ **Произошла ошибка при обработке файла `{doc.file_name}`:**\n`{e}`\n\n"
+            "💡 **Возможные причины:**\n"
+            "• Внутри ZIP-архива не найден валидный `.json` или `.csv`.\n"
+            "• Недостаточно памяти на сервере или файл повреждён.\n"
+            "• Попробуйте экспортировать чат заново или загрузить файл меньшего размера."
+        )
+        try:
+            await status_msg.edit_text(err_msg, parse_mode=ParseMode.MARKDOWN)
+        except Exception:
+            await message.answer(err_msg)
 
 
 @router.message(F.text)
@@ -236,11 +332,28 @@ async def handle_question(message: Message, bot: Bot):
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
 
+    rag.store.register_active_chat(message.chat.id)
     question = (message.text or "").strip()
     if not question:
         return
 
-    await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+    # Быстрый визуальный ответ, чтобы пользователю сразу было видно, что запрос взят в работу
+    status_msg = await message.answer("🔍 Ищу посты в архиве канала и формирую ответ...")
+
+    stop_typing = asyncio.Event()
+
+    async def keep_typing():
+        while not stop_typing.is_set():
+            try:
+                await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(stop_typing.wait(), timeout=4.0)
+            except asyncio.TimeoutError:
+                pass
+
+    typing_task = asyncio.create_task(keep_typing())
 
     try:
         result = await asyncio.to_thread(
@@ -253,7 +366,7 @@ async def handle_question(message: Message, bot: Bot):
         answer_text = result["answer"]
         sources = result.get("sources") or []
 
-        # Append quick reference footer with clickable links to top matched posts
+        # Ссылки на первоисточники
         if sources:
             links_lines = []
             for m in sources[:5]:
@@ -266,14 +379,43 @@ async def handle_question(message: Message, bot: Bot):
             footer = "\n\n📌 **Основные найденные посты:**\n" + "\n".join(links_lines)
             answer_text = f"{answer_text}{footer}"
 
+        # Удаляем временное сообщение статуса перед выводом ответа
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
         await send_safe_markdown(
             message,
             answer_text,
             reply_markup=get_dialog_keyboard(),
         )
     except Exception as e:
-        logger.exception("Ошибка при ответе на вопрос:")
-        await message.answer(f"❌ Произошла ошибка при генерации ответа:\n{e}")
+        logger.exception("Ошибка при генерации ответа:")
+        err_str = str(e)
+        if any(s in err_str.lower() for s in ("503", "high demand", "service_unavailable")):
+            user_err = (
+                "⚠️ **Сервер ИИ временно перегружен (ошибка 503).**\n\n"
+                "Google Gemini сейчас испытывает пиковую нагрузку. "
+                "Пожалуйста, повторите вопрос через 10–20 секунд!"
+            )
+        elif any(s in err_str.lower() for s in ("429", "resource_exhausted")):
+            user_err = (
+                "⚠️ **Превышен лимит запросов к ИИ (ошибка 429).**\n\n"
+                "Пожалуйста, подождите полминуты перед следующим вопросом."
+            )
+        else:
+            user_err = (
+                f"❌ **Произошла ошибка при составлении ответа:**\n`{err_str}`\n\n"
+                "💡 Попробуйте переформулировать вопрос или начать новую тему кнопкой ниже."
+            )
+        try:
+            await status_msg.edit_text(user_err, parse_mode=ParseMode.MARKDOWN, reply_markup=get_dialog_keyboard())
+        except Exception:
+            await message.answer(user_err, reply_markup=get_dialog_keyboard())
+    finally:
+        stop_typing.set()
+        await typing_task
 
 
 async def main():
@@ -286,16 +428,22 @@ async def main():
     logger.info("Инициализация гибридной базы знаний (RaguDuDu)...")
     rag = TelegramRAG(auto_load=True)
 
-    # Auto-ingest if DB is empty and data/result.json already exists on disk
+    # Auto-ingest if DB is empty and default dump file exists on disk
     stats = rag.store.get_stats()
     dump_path = Path(cfg.messages_dump_path)
     if stats["total_posts"] == 0 and dump_path.exists():
         logger.info(f"Найден файл {dump_path}, выполняю первичную индексацию...")
-        rag.ingest_dump_file(str(dump_path), show_progress=True)
+        rag.ingest_dump_file(str(dump_path), show_progress=True, clear_existing=False)
 
     bot = Bot(token=cfg.TELEGRAM_BOT_TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
+
+    if cfg.NOTIFY_ON_STARTUP:
+        try:
+            await notify_users_on_startup(bot, rag)
+        except Exception as e:
+            logger.warning(f"Ошибка при стартовом оповещении: {e}")
 
     logger.info("Бот запущен и готов к вопросам!")
     await dp.start_polling(bot)
