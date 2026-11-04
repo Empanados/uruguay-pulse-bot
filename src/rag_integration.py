@@ -1,21 +1,52 @@
+import gzip
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional
+import shutil
+import tempfile
+from typing import Dict, Iterable, List, Optional
+import zipfile
 
 import src.config as cfg
 from src.data_classes import TelegaMessage
 from src.hybrid_store import HybridStore
 from src.llm import HybridLLMClient
+from src.read_csv_dump import telega_csv_parse_essential
 from src.read_telega_dump import telega_dump_parse_essential
 from src.telegram_messages_index import TelegaMessageIndex
 
 logger = logging.getLogger(__name__)
 
 
+def unpack_if_archive(file_path: Path, temp_dir: Path) -> Path:
+    """Unpacks .zip or .gz archives if needed, returning path to the extracted .json or .csv."""
+    suffix = file_path.suffix.lower()
+    if suffix == ".zip":
+        with zipfile.ZipFile(file_path, "r") as zf:
+            # Look for json or csv files inside
+            candidates = [name for name in zf.namelist() if name.lower().endswith((".json", ".csv")) and not name.startswith("__MACOSX")]
+            if not candidates:
+                raise ValueError("Внутри ZIP-архива не найден файл .json или .csv!")
+            target_name = sorted(candidates, key=lambda n: 0 if "result" in n.lower() else 1)[0]
+            extracted_path = zf.extract(target_name, path=temp_dir)
+            return Path(extracted_path)
+
+    if suffix == ".gz":
+        out_name = file_path.stem
+        if not out_name.lower().endswith((".json", ".csv")):
+            out_name = f"{out_name}.json"
+        extracted_path = temp_dir / out_name
+        with gzip.open(file_path, "rb") as f_in, open(extracted_path, "wb") as f_out:
+            shutil.copyfileobj(f_in, f_out)
+        return extracted_path
+
+    return file_path
+
+
 class RaguDuDu:
     """
     Main RAG orchestrator for Telegram Channel Q&A (adapted from DmitriiK/telegram_rag_search):
-    - Parses Telegram Desktop result.json (merging short consecutive posts < 3 min)
+    - Parses Telegram Desktop result.json, .csv tables, or .zip archives
+    - Merges short consecutive posts (< 3 min)
     - Indexes posts into local HybridStore (SQLite FTS5 BM25 + local multilingual embeddings)
     - Builds in-memory TelegaMessageIndex for reply_to trees and temporal neighbor expansion
     - Answers questions via HybridLLMClient (Gemini API or local Ollama) with dialog memory
@@ -50,23 +81,37 @@ class RaguDuDu:
         show_progress: bool = True,
     ) -> Dict:
         """
-        Reads Telegram Desktop result.json, indexes messages into SQLite FTS5 + local embeddings,
+        Reads Telegram Desktop result.json, .csv, or .zip archives,
+        indexes messages into SQLite FTS5 + local embeddings,
         and rebuilds the in-memory reply/topic tree.
         """
-        target_path = Path(dump_path or cfg.messages_dump_path)
-        if not target_path.exists():
-            raise FileNotFoundError(f"Файл выгрузки не найден: {target_path}")
+        raw_path = Path(dump_path or cfg.messages_dump_path)
+        if not raw_path.exists():
+            raise FileNotFoundError(f"Файл выгрузки не найден: {raw_path}")
 
-        msgs_iter = telega_dump_parse_essential(
-            dump_path=str(target_path),
-            merge_consecutive=merge_consecutive,
-            show_progress=show_progress,
-        )
-        indexed_count = self.store.index_messages(
-            msgs_iter,
-            compute_embeddings=compute_embeddings,
-            show_progress=show_progress,
-        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            target_path = unpack_if_archive(raw_path, Path(tmp_dir))
+            suffix = target_path.suffix.lower()
+
+            if suffix == ".csv":
+                msgs_iter = telega_csv_parse_essential(
+                    csv_path=str(target_path),
+                    merge_consecutive=merge_consecutive,
+                    show_progress=show_progress,
+                )
+            else:
+                msgs_iter = telega_dump_parse_essential(
+                    dump_path=str(target_path),
+                    merge_consecutive=merge_consecutive,
+                    show_progress=show_progress,
+                )
+
+            indexed_count = self.store.index_messages(
+                msgs_iter,
+                compute_embeddings=compute_embeddings,
+                show_progress=show_progress,
+            )
+
         self.reload_in_memory_index()
         stats = self.store.get_stats()
         stats["newly_processed"] = indexed_count
@@ -79,10 +124,6 @@ class RaguDuDu:
         expand_tree: bool = True,
         max_context_messages: int = 30,
     ) -> List[TelegaMessage]:
-        """
-        Runs hybrid search (BM25 + dense vectors) and expands each hit with its
-        reply tree (ancestors/descendants) and nearby temporal posts via TelegaMessageIndex.
-        """
         hits = self.store.hybrid_search(query=query, top_k=top_k)
         if not hits:
             return []
@@ -120,19 +161,12 @@ class RaguDuDu:
         top_k: int = 8,
         use_memory: bool = True,
     ) -> Dict:
-        """
-        Full RAG pipeline:
-        1. Enriches query using dialog session memory (if follow-up question)
-        2. Retrieves hybrid search hits + expands reply trees and adjacent messages
-        3. Generates answer with citations via Gemini API or Ollama
-        """
         stats = self.store.get_stats()
         if stats["total_posts"] == 0:
             return {
                 "answer": (
                     "⚠️ База знаний пока пуста.\n\n"
-                    "Положите файл `result.json` (экспорт из Telegram Desktop) в папку `data/result.json` "
-                    "и вызовите команду `/reindex`, либо просто отправьте файл `.json` прямо в этот чат!"
+                    "Отправьте мне файл экспорта (.json, .csv или .zip) прямо в этот чат!"
                 ),
                 "sources": [],
                 "context_count": 0,
@@ -155,7 +189,6 @@ class RaguDuDu:
             use_memory=use_memory,
         )
 
-        # Collect primary matched posts for quick source links
         primary_sources = [m for m in context_msgs if m.is_in_family][:6]
         return {
             "answer": answer_text,

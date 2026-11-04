@@ -48,9 +48,9 @@ def format_stats_text(stats: dict) -> str:
     if stats["total_posts"] == 0:
         return (
             "📭 **База знаний сейчас пуста.**\n\n"
-            "Как загрузить архив канала (`result.json` из Telegram Desktop):\n"
-            "1️⃣ **Для больших каналов (>20 МБ):** положите файл в `data/result.json` и отправьте команду /reindex\n"
-            "2️⃣ **Для небольших выгрузок (<20 МБ):** просто перетащите файл `.json` прямо в этот чат!"
+            "Как загрузить архив канала:\n"
+            "1️⃣ **Отправьте файл прямо в чат:** `.json`, `.csv` или `.zip` (если файл больше 20 МБ, просто сожмите его в `.zip`!)\n"
+            "2️⃣ **Или положите файл на диск** в `data/result.json` и отправьте команду /reindex."
         )
     min_d = (stats.get("min_date") or "")[:10]
     max_d = (stats.get("max_date") or "")[:10]
@@ -182,21 +182,32 @@ async def handle_document_upload(message: Message, bot: Bot):
         return
 
     doc = message.document
-    if not doc or not (doc.file_name or "").lower().endswith(".json"):
-        await message.answer("⚠️ Пожалуйста, отправьте файл экспорта в формате `.json` (например, `result.json`).")
-        return
-
-    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
-        await send_safe_markdown(
-            message,
-            "⚠️ Размер файла превышает лимит Telegram Bot API (20 МБ для скачивания ботом).\n\n"
-            f"Пожалуйста, скопируйте этот файл вручную в папку проекта: `{cfg.messages_dump_path}` "
-            "и отправьте команду /reindex.",
+    valid_exts = (".json", ".csv", ".zip", ".gz")
+    fname = (doc.file_name or "").lower() if doc else ""
+    if not doc or not any(fname.endswith(ext) for ext in valid_exts):
+        await message.answer(
+            "⚠️ **Поддерживаемые форматы:**\n"
+            "• `.json` (экспорт из Telegram Desktop)\n"
+            "• `.csv` (таблица с постами канала)\n"
+            "• `.zip` / `.gz` (сжатый файл `.json` или `.csv`, если размер превышает 20 МБ)"
         )
         return
 
-    target_path = Path(cfg.messages_dump_path)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        mb_size = doc.file_size / (1024 * 1024)
+        await send_safe_markdown(
+            message,
+            f"⚠️ Размер файла ({mb_size:.1f} МБ) превышает лимит Telegram Bot API (20 МБ для скачивания ботами).\n\n"
+            "💡 **Как легко загрузить этот файл:**\n"
+            "1️⃣ Нажмите правой кнопкой мыши по файлу на компьютере $\\rightarrow$ **Сжать / Compress** (создастся `.zip`).\n"
+            "2️⃣ Текстовый файл 65 МБ сожмётся примерно до **8–12 МБ**.\n"
+            "3️⃣ Отправьте полученный `.zip` сюда — бот автоматически его распакует и проиндексирует!",
+        )
+        return
+
+    target_dir = Path("data")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / (doc.file_name or "uploaded_dump.json")
 
     status_msg = await message.answer(f"📥 Скачиваю `{doc.file_name}` и запускаю гибридную индексацию...")
     try:
@@ -213,7 +224,7 @@ async def handle_document_upload(message: Message, bot: Bot):
         await status_msg.delete()
         await send_safe_markdown(
             message,
-            f"✅ **Файл `{doc.file_name}` загружен и проиндексирован!**\n\n{format_stats_text(stats)}",
+            f"✅ **Файл `{doc.file_name}` успешно загружен и проиндексирован!**\n\n{format_stats_text(stats)}",
         )
     except Exception as e:
         logger.exception("Ошибка при обработке загруженного файла:")

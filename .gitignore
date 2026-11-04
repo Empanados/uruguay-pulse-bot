@@ -12,6 +12,9 @@ venv/
 # Data and local index
 data/*.json
 !data/sample_result.json
+data/*.csv
+data/*.zip
+data/*.gz
 storage/
 
 # OS

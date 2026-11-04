@@ -1,10 +1,15 @@
+import csv
 from datetime import datetime
+import io
 from pathlib import Path
 import tempfile
 from unittest import TestCase
+import zipfile
 
 from src.data_classes import TelegaMessage
 from src.hybrid_store import HybridStore
+from src.rag_integration import RaguDuDu
+from src.read_csv_dump import telega_csv_parse_essential
 from src.read_telega_dump import telega_dump_parse_essential
 from src.telegram_messages_index import TelegaMessageIndex
 
@@ -50,23 +55,40 @@ class TestTelega(TestCase):
     def test_consecutive_merging_and_sample_dump(self):
         sample_path = Path(__file__).parent / "data" / "sample_result.json"
         msgs = list(telega_dump_parse_essential(str(sample_path), merge_consecutive=True, show_progress=False))
-        # Messages 10 and 11 are 1.5 minutes apart -> merged into msg #10
-        # Messages 25 and 26 are >3 hours apart -> remain separate, 26 replies to 25
         self.assertEqual([m.msg_id for m in msgs], [10, 25, 26])
         self.assertEqual(msgs[0].merged_msg_ids, [10, 11])
         self.assertIn("SQLite FTS5", msgs[0].msg_text)
         self.assertEqual(msgs[0].build_post_link(), "https://t.me/c/1987654321/10")
 
-    def test_hybrid_store_bm25_and_reply_tree(self):
-        sample_path = Path(__file__).parent / "data" / "sample_result.json"
-        msgs = list(telega_dump_parse_essential(str(sample_path), merge_consecutive=True, show_progress=False))
-
+    def test_csv_parsing_and_zip(self):
         with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "channel_posts.csv"
+            with open(csv_file, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["message_id", "date", "text", "reply_to", "link"])
+                writer.writerow(["101", "2026-04-01 10:00:00", "Первый пост про архитектуру", "", "https://t.me/tech_ch/101"])
+                writer.writerow(["102", "2026-04-01 10:01:00", "Продолжение первого поста", "", "https://t.me/tech_ch/102"])
+                writer.writerow(["105", "2026-04-01 14:00:00", "Ответный пост", "101", "https://t.me/tech_ch/105"])
+
+            # Test direct CSV parsing
+            msgs = list(telega_csv_parse_essential(str(csv_file), merge_consecutive=True, show_progress=False))
+            self.assertEqual(len(msgs), 2)  # 101 and 102 merged
+            self.assertEqual(msgs[0].msg_id, 101)
+            self.assertEqual(msgs[0].merged_msg_ids, [101, 102])
+            self.assertEqual(msgs[0].build_post_link(), "https://t.me/tech_ch/101")
+            self.assertEqual(msgs[1].reply_to_msg_id, 101)
+
+            # Test ZIP packaging and RaguDuDu ingestion
+            zip_path = Path(tmpdir) / "posts.zip"
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.write(csv_file, arcname="channel_posts.csv")
+
             store = HybridStore(
                 db_path=Path(tmpdir) / "test.db",
                 vectors_path=Path(tmpdir) / "test.npz",
             )
-            store.index_messages(msgs, compute_embeddings=False, show_progress=False)
-            hits = store.search_bm25("Клеппмана", top_k=5)
-            self.assertTrue(len(hits) >= 1)
-            self.assertEqual(hits[0][0], 26)
+            rag = RaguDuDu(store=store, auto_load=False)
+            stats = rag.ingest_dump_file(str(zip_path), compute_embeddings=False, show_progress=False)
+            self.assertEqual(stats["total_posts"], 2)
+            hits = store.search_bm25("архитектуру", top_k=5)
+            self.assertEqual(hits[0][0], 101)
