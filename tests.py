@@ -138,3 +138,54 @@ class TestTelega(TestCase):
         self.assertIn("15.4 МБ", msg_pop)
         self.assertIn("Тестовый Канал", msg_pop)
         self.assertIn("База готова к работе", msg_pop)
+
+    def test_keyboards_and_reindex_prompt(self):
+        from bot import format_reindex_prompt, get_dialog_keyboard, get_main_menu_keyboard, get_reindex_keyboard
+
+        kb_main = get_main_menu_keyboard()
+        button_callbacks = [btn.callback_data for row in kb_main.inline_keyboard for btn in row]
+        self.assertIn("cmd_stats", button_callbacks)
+        self.assertIn("reset_dialog", button_callbacks)
+        self.assertIn("cmd_reindex", button_callbacks)
+
+        kb_dialog = get_dialog_keyboard()
+        dialog_callbacks = [btn.callback_data for row in kb_dialog.inline_keyboard for btn in row]
+        self.assertIn("reset_dialog", dialog_callbacks)
+        self.assertIn("cmd_stats", dialog_callbacks)
+        self.assertIn("cmd_reindex", dialog_callbacks)
+
+        prompt = format_reindex_prompt({"total_posts": 500, "file_name": "dump.zip", "channel_name": "Test"})
+        self.assertIn("dump.zip", prompt)
+        self.assertIn("500", prompt)
+        self.assertIn("не сбрасываются", prompt)
+
+    def test_safe_reindex_does_not_clear_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = HybridStore(
+                db_path=Path(tmpdir) / "test.db",
+                vectors_path=Path(tmpdir) / "test.npz",
+            )
+            rag = RaguDuDu(store=store, auto_load=False)
+
+            # 1. Ingest initial valid file
+            valid_file = Path(tmpdir) / "valid.csv"
+            with open(valid_file, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["message_id", "date", "text"])
+                writer.writerow(["1", "2026-01-01 12:00:00", "Старый рабочий пост"])
+            rag.ingest_dump_file(str(valid_file), compute_embeddings=False, show_progress=False, clear_existing=True)
+            self.assertEqual(store.get_stats()["total_posts"], 1)
+
+            # 2. Attempt to ingest a broken zip (no valid json/csv inside) with clear_existing=True
+            broken_zip = Path(tmpdir) / "broken.zip"
+            with zipfile.ZipFile(broken_zip, "w") as zf:
+                zf.writestr("something_else.txt", "not a dump")
+
+            with self.assertRaises(Exception):
+                rag.ingest_dump_file(str(broken_zip), compute_embeddings=False, show_progress=False, clear_existing=True)
+
+            # 3. Verify that old posts are STILL intact!
+            self.assertEqual(store.get_stats()["total_posts"], 1)
+            msgs = store.load_all_messages()
+            self.assertEqual(len(msgs), 1)
+            self.assertEqual(msgs[0].msg_text, "Старый рабочий пост")

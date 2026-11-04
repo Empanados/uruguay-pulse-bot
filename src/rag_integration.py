@@ -90,9 +90,6 @@ class RaguDuDu:
         if not raw_path.exists():
             raise FileNotFoundError(f"Файл выгрузки не найден: {raw_path}")
 
-        if clear_existing:
-            self.store.clear(keep_meta=False)
-
         with tempfile.TemporaryDirectory() as tmp_dir:
             target_path = unpack_if_archive(raw_path, Path(tmp_dir))
             suffix = target_path.suffix.lower()
@@ -110,8 +107,17 @@ class RaguDuDu:
                     show_progress=show_progress,
                 )
 
+            # Materialize and validate messages BEFORE modifying or clearing current database
+            msg_list = list(msgs_iter)
+            if not msg_list:
+                raise ValueError("В файле не найдено валидных сообщений для индексации!")
+
+            # Only clear previous database after the new file is parsed and validated
+            if clear_existing:
+                self.store.clear(keep_meta=False)
+
             indexed_count = self.store.index_messages(
-                msgs_iter,
+                msg_list,
                 compute_embeddings=compute_embeddings,
                 show_progress=show_progress,
             )

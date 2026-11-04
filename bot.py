@@ -31,16 +31,71 @@ def is_user_allowed(user_id: int) -> bool:
     return user_id in cfg.ALLOWED_USER_IDS
 
 
+def get_main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📊 Статус базы", callback_data="cmd_stats"),
+                InlineKeyboardButton(text="🔄 Новый диалог", callback_data="reset_dialog"),
+            ],
+            [
+                InlineKeyboardButton(text="📥 Загрузить новый файл", callback_data="cmd_reindex"),
+            ],
+        ]
+    )
+
+
 def get_dialog_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(
-                    text="🔄 Новый диалог (сбросить контекст)",
-                    callback_data="reset_dialog",
-                )
-            ]
+                InlineKeyboardButton(text="🔄 Новый диалог", callback_data="reset_dialog"),
+                InlineKeyboardButton(text="📊 Статус базы", callback_data="cmd_stats"),
+            ],
+            [
+                InlineKeyboardButton(text="📥 Загрузить новый файл", callback_data="cmd_reindex"),
+            ],
         ]
+    )
+
+
+def get_reindex_keyboard() -> InlineKeyboardMarkup:
+    buttons = [
+        [
+            InlineKeyboardButton(text="📊 Статус базы", callback_data="cmd_stats"),
+            InlineKeyboardButton(text="🔄 Новый диалог", callback_data="reset_dialog"),
+        ]
+    ]
+    dump_path = Path(cfg.messages_dump_path)
+    if dump_path.exists():
+        buttons.append([
+            InlineKeyboardButton(text=f"🔁 Переиндексировать {dump_path.name} с диска", callback_data="reindex_disk")
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def format_reindex_prompt(stats: dict) -> str:
+    file_name = stats.get("file_name") or "result.json"
+    total_posts = stats.get("total_posts", 0)
+    ch_name = stats.get("channel_name") or "Telegram-канал"
+
+    if total_posts > 0:
+        current_status = (
+            f"📁 **Текущий активный файл:** `{file_name}`\n"
+            f"• **Канал:** {ch_name}\n"
+            f"• **Постов в базе:** {total_posts}\n\n"
+        )
+    else:
+        current_status = "📭 **База знаний сейчас пуста.**\n\n"
+
+    return (
+        "📤 **Загрузка нового архива канала**\n\n"
+        f"{current_status}"
+        "**Как загрузить новый файл:**\n"
+        "1️⃣ **Просто отправьте файл прямо в этот чат:** `.json`, `.csv` или `.zip`\n"
+        "2️⃣ Если файл больше 20 МБ, сожмите его в `.zip` перед отправкой (текстовый дамп сожмётся в 5–7 раз)\n\n"
+        "🔒 **Гарантия сохранности:** текущая база знаний продолжает работать прямо сейчас. "
+        "Предыдущие данные НЕ сбрасываются до тех пор, пока новый файл не будет полностью скачан, проверен и успешно проиндексирован."
     )
 
 
@@ -165,19 +220,15 @@ async def cmd_start(message: Message):
     rag.store.register_active_chat(message.chat.id)
     stats = rag.store.get_stats()
     welcome = (
-        "👋 **Привет! Я гибридный Q&A-бот по архиву Telegram-канала.**\n\n"
-        "Я использую:\n"
-        "• **SQLite FTS5 (BM25)** + **локальные мультиязычные эмбеддинги** для точного гибридного поиска\n"
-        "• **Деревья ответов (`reply_to`) и склейку соседних постов** (на базе `DmitriiK/telegram_rag_search`)\n"
-        "• **Память диалога** — можно задавать уточняющие вопросы вдогонку!\n\n"
+        "👋 **Привет! Я бот для ответов на вопросы по архиву Telegram-канала.**\n\n"
         "**Команды:**\n"
         "• Просто напишите свой вопрос в чат\n"
-        "• /stats — информация о текущем рабочем файле и статусе базы\n"
-        "• /reindex — переиндексировать файл с диска\n"
-        "• /reset — сбросить историю текущего диалога\n\n"
+        "• /stats — информация о текущем файле и статусе базы\n"
+        "• /reindex — загрузить новый архив канала\n"
+        "• /reset — сбросить контекст текущего диалога\n\n"
         f"{format_stats_text(stats)}"
     )
-    await send_safe_markdown(message, welcome)
+    await send_safe_markdown(message, welcome, reply_markup=get_main_menu_keyboard())
 
 
 @router.message(Command("stats"))
@@ -186,7 +237,23 @@ async def cmd_stats(message: Message):
         return
     rag.store.register_active_chat(message.chat.id)
     stats = rag.store.get_stats()
-    await send_safe_markdown(message, format_stats_text(stats))
+    await send_safe_markdown(message, format_stats_text(stats), reply_markup=get_main_menu_keyboard())
+
+
+@router.callback_query(F.data == "cmd_stats")
+async def cb_stats(callback: CallbackQuery):
+    if callback.from_user and is_user_allowed(callback.from_user.id):
+        if callback.message:
+            rag.store.register_active_chat(callback.message.chat.id)
+        stats = rag.store.get_stats()
+        await callback.answer()
+        if callback.message:
+            await send_safe_message(
+                callback.bot,
+                callback.message.chat.id,
+                format_stats_text(stats),
+                reply_markup=get_main_menu_keyboard(),
+            )
 
 
 @router.message(Command("reset"))
@@ -195,7 +262,10 @@ async def cmd_reset(message: Message):
         return
     rag.store.register_active_chat(message.chat.id)
     rag.reset_dialog(message.from_user.id)
-    await message.answer("🔄 Контекст диалога сброшен! Можете задавать вопрос по новой теме.")
+    await message.answer(
+        "🔄 Контекст диалога сброшен! Можете задавать вопрос по новой теме.",
+        reply_markup=get_main_menu_keyboard(),
+    )
 
 
 @router.callback_query(F.data == "reset_dialog")
@@ -206,7 +276,10 @@ async def cb_reset_dialog(callback: CallbackQuery):
         rag.reset_dialog(callback.from_user.id)
         await callback.answer("Контекст диалога очищен!")
         if callback.message:
-            await callback.message.answer("🔄 Контекст диалога сброшен! Задавайте новый вопрос.")
+            await callback.message.answer(
+                "🔄 Контекст диалога сброшен! Задавайте новый вопрос.",
+                reply_markup=get_main_menu_keyboard(),
+            )
 
 
 @router.message(Command("reindex"))
@@ -215,17 +288,42 @@ async def cmd_reindex(message: Message):
         return
 
     rag.store.register_active_chat(message.chat.id)
-    dump_path = Path(cfg.messages_dump_path)
-    if not dump_path.exists():
-        await send_safe_markdown(
-            message,
-            f"⚠️ Файл `{dump_path}` не найден на диске.\n"
-            "Положите экспорт из Telegram Desktop по этому пути или отправьте `.json` файл прямо в чат.",
-        )
+    stats = rag.store.get_stats()
+    prompt_text = format_reindex_prompt(stats)
+    await send_safe_markdown(message, prompt_text, reply_markup=get_reindex_keyboard())
+
+
+@router.callback_query(F.data == "cmd_reindex")
+async def cb_reindex(callback: CallbackQuery):
+    if callback.from_user and is_user_allowed(callback.from_user.id):
+        if callback.message:
+            rag.store.register_active_chat(callback.message.chat.id)
+        await callback.answer()
+        if callback.message:
+            stats = rag.store.get_stats()
+            prompt_text = format_reindex_prompt(stats)
+            await send_safe_message(
+                callback.bot,
+                callback.message.chat.id,
+                prompt_text,
+                reply_markup=get_reindex_keyboard(),
+            )
+
+
+@router.callback_query(F.data == "reindex_disk")
+async def cb_reindex_disk(callback: CallbackQuery):
+    if not callback.from_user or not is_user_allowed(callback.from_user.id) or not callback.message:
         return
 
-    status_msg = await message.answer(
-        f"⏳ Начинаю индексацию файла `{dump_path.name}`...\n"
+    rag.store.register_active_chat(callback.message.chat.id)
+    dump_path = Path(cfg.messages_dump_path)
+    if not dump_path.exists():
+        await callback.answer("Файл на диске не найден!", show_alert=True)
+        return
+
+    await callback.answer("Запускаю переиндексацию с диска...")
+    status_msg = await callback.message.answer(
+        f"⏳ Начинаю индексацию файла `{dump_path.name}` с диска...\n"
         "Склеиваю короткие посты, строю полнотекстовый индекс и локальные векторы. Пожалуйста, подождите."
     )
     try:
@@ -241,20 +339,22 @@ async def cmd_reindex(message: Message):
             await status_msg.delete()
         except Exception:
             pass
-        await send_safe_markdown(
-            message,
+        await send_safe_message(
+            callback.bot,
+            callback.message.chat.id,
             f"✅ **Индексация успешно завершена!**\n\n{format_stats_text(stats)}",
+            reply_markup=get_main_menu_keyboard(),
         )
     except Exception as e:
-        logger.exception("Ошибка при индексации:")
+        logger.exception("Ошибка при индексации с диска:")
         err_msg = (
             f"❌ **Ошибка при индексации файла `{dump_path.name}`:**\n`{e}`\n\n"
-            "💡 Проверьте структуру файла или наличие свободного места в хранилище."
+            "💡 Предыдущая база осталась нетронутой."
         )
         try:
-            await status_msg.edit_text(err_msg, parse_mode=ParseMode.MARKDOWN)
+            await status_msg.edit_text(err_msg, parse_mode=ParseMode.MARKDOWN, reply_markup=get_main_menu_keyboard())
         except Exception:
-            await message.answer(err_msg)
+            await callback.message.answer(err_msg, reply_markup=get_main_menu_keyboard())
 
 
 @router.message(F.document)
@@ -311,20 +411,20 @@ async def handle_document_upload(message: Message, bot: Bot):
         await send_safe_markdown(
             message,
             f"✅ **Файл `{doc.file_name}` успешно загружен и проиндексирован!**\n\n{format_stats_text(stats)}",
+            reply_markup=get_main_menu_keyboard(),
         )
     except Exception as e:
         logger.exception("Ошибка при обработке загруженного файла:")
         err_msg = (
             f"❌ **Произошла ошибка при обработке файла `{doc.file_name}`:**\n`{e}`\n\n"
-            "💡 **Возможные причины:**\n"
-            "• Внутри ZIP-архива не найден валидный `.json` или `.csv`.\n"
-            "• Недостаточно памяти на сервере или файл повреждён.\n"
-            "• Попробуйте экспортировать чат заново или загрузить файл меньшего размера."
+            "💡 **Предыдущая база знаний осталась нетронутой и работает в обычном режиме.**\n"
+            "• Проверьте, что внутри ZIP-архива лежит файл `.json` или `.csv`.\n"
+            "• Попробуйте повторить загрузку."
         )
         try:
-            await status_msg.edit_text(err_msg, parse_mode=ParseMode.MARKDOWN)
+            await status_msg.edit_text(err_msg, parse_mode=ParseMode.MARKDOWN, reply_markup=get_main_menu_keyboard())
         except Exception:
-            await message.answer(err_msg)
+            await message.answer(err_msg, reply_markup=get_main_menu_keyboard())
 
 
 @router.message(F.text)
