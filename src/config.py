@@ -51,6 +51,17 @@ EMBEDDING_MODEL: str = os.getenv(
     "EMBEDDING_MODEL",
     "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
 )
+# Auto-unload ONNX embedder after idle seconds (0 disables auto-unload)
+EMBEDDER_IDLE_TTL_SECONDS: int = int(os.getenv("EMBEDDER_IDLE_TTL_SECONDS", "300"))
+
+# Bot transport mode: "" (auto: webhook if WEBHOOK_URL is set, else polling), "polling", or "webhook"
+BOT_MODE: str = os.getenv("BOT_MODE", "").strip().lower()
+WEBHOOK_URL: str = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
+_raw_wh_path = os.getenv("WEBHOOK_PATH", "/webhook").strip() or "/webhook"
+WEBHOOK_PATH: str = _raw_wh_path if _raw_wh_path.startswith("/") else f"/{_raw_wh_path}"
+WEBHOOK_SECRET: str = os.getenv("WEBHOOK_SECRET", "").strip()
+PORT: int = int(os.getenv("PORT", "8080"))
+POLLING_TIMEOUT: int = int(os.getenv("POLLING_TIMEOUT", "30"))
 
 # LLM Provider settings ("gemini" or "ollama")
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "gemini").strip().lower()

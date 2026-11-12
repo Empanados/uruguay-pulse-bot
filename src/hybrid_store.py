@@ -1,10 +1,15 @@
+from contextlib import contextmanager
+import ctypes
+import gc
 import json
 import logging
 import re
 import sqlite3
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import numpy as np
 from tqdm import tqdm
@@ -13,6 +18,15 @@ import src.config as cfg
 from src.data_classes import TelegaMessage
 
 logger = logging.getLogger(__name__)
+
+
+def _trim_os_memory() -> None:
+    """Ask glibc on Linux to return freed heap arenas back to the OS."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
 
 
 def format_size(bytes_cnt: int) -> str:
@@ -43,20 +57,30 @@ class HybridStore:
     ):
         self.db_path = Path(db_path)
         self.vectors_path = Path(vectors_path)
+        self._vec_ids_mmap_path = self.vectors_path.with_suffix(".ids.npy")
+        self._vec_mmap_path = self.vectors_path.with_suffix(".vecs.npy")
         self.embedding_model_name = embedding_model_name
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._embedder = None
+        self._embedder_lock = threading.Lock()
+        self._embedder_last_used: float = 0.0
         self._vec_msg_ids: Optional[np.ndarray] = None
         self._vec_matrix: Optional[np.ndarray] = None
 
         self._init_db()
+        self._ensure_merged_map_backfilled()
         self._load_vectors_if_exist()
 
-    def _get_conn(self) -> sqlite3.Connection:
+    @contextmanager
+    def _get_conn(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path))
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self):
         with self._get_conn() as conn:
@@ -73,6 +97,15 @@ class HybridStore:
                     msg_text TEXT NOT NULL,
                     merged_msg_ids TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to_msg_id);
+                CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(msg_date);
+
+                CREATE TABLE IF NOT EXISTS merged_msg_map (
+                    sub_id INTEGER PRIMARY KEY,
+                    msg_id INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_merged_msg_map_msg_id ON merged_msg_map(msg_id);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                     msg_text,
@@ -105,6 +138,33 @@ class HybridStore:
                 );
                 """
             )
+
+    def _ensure_merged_map_backfilled(self) -> None:
+        """One-time streaming migration for existing DBs that predate merged_msg_map."""
+        with self._get_conn() as conn:
+            has_map = conn.execute("SELECT 1 FROM merged_msg_map LIMIT 1").fetchone()
+            if has_map:
+                return
+            has_msgs = conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+            if not has_msgs:
+                return
+
+            cursor = conn.execute("SELECT msg_id, merged_msg_ids FROM messages")
+            while True:
+                rows = cursor.fetchmany(1000)
+                if not rows:
+                    break
+                pairs: List[Tuple[int, int]] = []
+                for r in rows:
+                    mid = int(r["msg_id"])
+                    merged = json.loads(r["merged_msg_ids"]) if r["merged_msg_ids"] else [mid]
+                    pairs.append((mid, mid))
+                    for sub_id in merged:
+                        pairs.append((int(sub_id), mid))
+                conn.executemany(
+                    "INSERT OR REPLACE INTO merged_msg_map (sub_id, msg_id) VALUES (?, ?)",
+                    pairs,
+                )
 
     def set_meta(self, key: str, value: str):
         """Sets a key-value pair in the persistent SQLite meta table."""
@@ -142,56 +202,270 @@ class HybridStore:
         with self._get_conn() as conn:
             conn.execute("DELETE FROM messages")
             conn.execute("DELETE FROM messages_fts")
+            conn.execute("DELETE FROM merged_msg_map")
             if not keep_meta:
                 conn.execute("DELETE FROM meta")
         self._vec_msg_ids = None
         self._vec_matrix = None
-        if self.vectors_path.exists():
-            try:
-                self.vectors_path.unlink()
-            except Exception as e:
-                logger.warning(f"Не удалось удалить файл векторов {self.vectors_path}: {e}")
+        gc.collect()
+        for path in (self.vectors_path, self._vec_ids_mmap_path, self._vec_mmap_path):
+            if path.exists():
+                try:
+                    path.unlink()
+                except Exception as e:
+                    logger.warning(f"Не удалось удалить файл векторов {path}: {e}")
 
     def _get_embedder(self):
-        if self._embedder is None:
-            from fastembed import TextEmbedding
+        with self._embedder_lock:
+            if self._embedder is None:
+                from fastembed import TextEmbedding
 
-            logger.info(f"Загрузка локальной модели эмбеддингов: {self.embedding_model_name} ...")
-            self._embedder = TextEmbedding(model_name=self.embedding_model_name)
-        return self._embedder
+                logger.info(f"Загрузка локальной модели эмбеддингов: {self.embedding_model_name} ...")
+                self._embedder = TextEmbedding(model_name=self.embedding_model_name)
+            self._embedder_last_used = time.monotonic()
+            return self._embedder
+
+    def unload_embedder(self, force: bool = False) -> bool:
+        """Unloads the local ONNX embedding model from RAM if idle past EMBEDDER_IDLE_TTL_SECONDS."""
+        with self._embedder_lock:
+            if self._embedder is None:
+                return False
+            ttl = cfg.EMBEDDER_IDLE_TTL_SECONDS
+            if not force:
+                if ttl <= 0:
+                    return False
+                if time.monotonic() - self._embedder_last_used < ttl:
+                    return False
+            self._embedder = None
+        gc.collect()
+        _trim_os_memory()
+        logger.info("Локальная модель эмбеддингов выгружена из памяти (idle cleanup).")
+        return True
+
+    def _open_mmap_vectors(self) -> None:
+        self._vec_msg_ids = np.load(str(self._vec_ids_mmap_path), mmap_mode="r")
+        self._vec_matrix = np.load(str(self._vec_mmap_path), mmap_mode="r")
+
+    def _save_vectors(self, ids_arr: np.ndarray, vecs_arr: np.ndarray) -> None:
+        vecs_f16 = vecs_arr.astype(np.float16, copy=False)
+        self._vec_msg_ids = None
+        self._vec_matrix = None
+        gc.collect()
+
+        np.savez_compressed(
+            str(self.vectors_path),
+            msg_ids=ids_arr,
+            embeddings=vecs_f16,
+        )
+        np.save(str(self._vec_ids_mmap_path), ids_arr)
+        np.save(str(self._vec_mmap_path), vecs_f16)
+        del vecs_f16
+        self._open_mmap_vectors()
+        _trim_os_memory()
 
     def _load_vectors_if_exist(self):
-        if self.vectors_path.exists():
-            try:
-                data = np.load(str(self.vectors_path))
-                self._vec_msg_ids = data["msg_ids"]
-                self._vec_matrix = data["embeddings"]
-            except Exception as e:
-                logger.warning(f"Не удалось загрузить кэш векторов {self.vectors_path}: {e}")
-                self._vec_msg_ids = None
-                self._vec_matrix = None
+        try:
+            mmap_ready = self._vec_ids_mmap_path.exists() and self._vec_mmap_path.exists()
+            npz_newer = (
+                mmap_ready
+                and self.vectors_path.exists()
+                and self.vectors_path.stat().st_mtime > self._vec_mmap_path.stat().st_mtime
+            )
+            if mmap_ready and not npz_newer:
+                self._open_mmap_vectors()
+                return
+
+            if self.vectors_path.exists():
+                with np.load(str(self.vectors_path)) as data:
+                    ids_arr = np.asarray(data["msg_ids"], dtype=np.int64)
+                    vecs_f16 = np.asarray(data["embeddings"], dtype=np.float16)
+                np.save(str(self._vec_ids_mmap_path), ids_arr)
+                np.save(str(self._vec_mmap_path), vecs_f16)
+                del ids_arr, vecs_f16
+                gc.collect()
+                self._open_mmap_vectors()
+                _trim_os_memory()
+        except Exception as e:
+            logger.warning(f"Не удалось загрузить кэш векторов {self.vectors_path}: {e}")
+            self._vec_msg_ids = None
+            self._vec_matrix = None
+
+    @staticmethod
+    def _row_to_message(r: sqlite3.Row, is_in_family: bool = False) -> TelegaMessage:
+        merged_ids = json.loads(r["merged_msg_ids"]) if r["merged_msg_ids"] else [int(r["msg_id"])]
+        return TelegaMessage(
+            msg_id=int(r["msg_id"]),
+            msg_date=datetime.fromisoformat(r["msg_date"]),
+            user_id=r["user_id"],
+            user_name=r["user_name"],
+            chat_id=r["chat_id"],
+            channel_username=r["channel_username"] or cfg.channel_username or None,
+            reply_to_msg_id=r["reply_to_msg_id"],
+            msg_text=r["msg_text"],
+            is_in_family=is_in_family,
+            merged_msg_ids=merged_ids,
+        )
 
     def load_all_messages(self) -> List[TelegaMessage]:
-        """Loads all indexed messages from SQLite to populate TelegaMessageIndex."""
+        """Loads all indexed messages from SQLite (for CLI/tests)."""
         msgs: List[TelegaMessage] = []
         with self._get_conn() as conn:
             rows = conn.execute("SELECT * FROM messages ORDER BY msg_id ASC").fetchall()
             for r in rows:
-                merged_ids = json.loads(r["merged_msg_ids"]) if r["merged_msg_ids"] else [r["msg_id"]]
-                msgs.append(
-                    TelegaMessage(
-                        msg_id=int(r["msg_id"]),
-                        msg_date=datetime.fromisoformat(r["msg_date"]),
-                        user_id=r["user_id"],
-                        user_name=r["user_name"],
-                        chat_id=r["chat_id"],
-                        channel_username=r["channel_username"] or cfg.channel_username or None,
-                        reply_to_msg_id=r["reply_to_msg_id"],
-                        msg_text=r["msg_text"],
-                        merged_msg_ids=merged_ids,
-                    )
-                )
+                msgs.append(self._row_to_message(r))
         return msgs
+
+    @staticmethod
+    def _resolve_id_conn(conn: sqlite3.Connection, msg_id: Optional[int]) -> Optional[int]:
+        if msg_id is None:
+            return None
+        row = conn.execute(
+            "SELECT msg_id FROM merged_msg_map WHERE sub_id = ?",
+            (int(msg_id),),
+        ).fetchone()
+        return int(row["msg_id"]) if row else int(msg_id)
+
+    def get_messages_by_ids(
+        self,
+        msg_ids: Iterable[int],
+        is_in_family: bool = False,
+    ) -> List[TelegaMessage]:
+        """Fetches only the requested messages from SQLite, resolving merged sub-IDs."""
+        raw_ids = [int(mid) for mid in msg_ids]
+        if not raw_ids:
+            return []
+        with self._get_conn() as conn:
+            resolved_ids = [self._resolve_id_conn(conn, mid) for mid in raw_ids]
+            unique_ids = list(dict.fromkeys(mid for mid in resolved_ids if mid is not None))
+            if not unique_ids:
+                return []
+            placeholders = ",".join("?" for _ in unique_ids)
+            rows = conn.execute(
+                f"SELECT * FROM messages WHERE msg_id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+            by_id = {int(r["msg_id"]): self._row_to_message(r, is_in_family=is_in_family) for r in rows}
+            return [by_id[mid] for mid in unique_ids if mid in by_id]
+
+    def get_potential_topic(
+        self,
+        msg_id: int,
+        max_depth_down: int = 2,
+        max_steps_up: int = 2,
+        take_in_direct_relatives: bool = False,
+    ) -> List[TelegaMessage]:
+        """
+        Queries SQLite directly for the reply_to tree + temporal neighbor candidates
+        around msg_id, avoiding keeping all channel messages in RAM.
+        """
+        with self._get_conn() as conn:
+            canonical_id = self._resolve_id_conn(conn, msg_id)
+            if canonical_id is None:
+                return []
+            root_row = conn.execute(
+                "SELECT * FROM messages WHERE msg_id = ?",
+                (canonical_id,),
+            ).fetchone()
+            if not root_row:
+                return []
+
+            root_msg = self._row_to_message(root_row, is_in_family=True)
+
+            # 1. Ancestors (walk up reply_to_msg_id)
+            ancestors: List[TelegaMessage] = []
+            visited_up: Set[int] = {root_msg.msg_id}
+            curr_reply = self._resolve_id_conn(conn, root_msg.reply_to_msg_id)
+            steps = 0
+            while curr_reply is not None and steps < max_steps_up:
+                steps += 1
+                if curr_reply in visited_up:
+                    break
+                visited_up.add(curr_reply)
+                p_row = conn.execute(
+                    "SELECT * FROM messages WHERE msg_id = ?",
+                    (curr_reply,),
+                ).fetchone()
+                if not p_row:
+                    break
+                p_msg = self._row_to_message(p_row, is_in_family=True)
+                ancestors.append(p_msg)
+                curr_reply = self._resolve_id_conn(conn, p_msg.reply_to_msg_id)
+            ancestors.reverse()
+
+            # 2. Descendants (DFS matching TelegaMessageIndex.get_children_messages)
+            def fetch_descendants(start_id: int, depth_limit: Optional[int]) -> List[TelegaMessage]:
+                desc: List[TelegaMessage] = []
+                visited_down: Set[int] = set()
+
+                def dfs(parent_id: int, tree_depth: int = 0) -> None:
+                    child_rows = conn.execute(
+                        """
+                        SELECT * FROM messages
+                        WHERE reply_to_msg_id = ?
+                           OR reply_to_msg_id IN (SELECT sub_id FROM merged_msg_map WHERE msg_id = ?)
+                        ORDER BY msg_id ASC
+                        """,
+                        (parent_id, parent_id),
+                    ).fetchall()
+                    for c_row in child_rows:
+                        cid = int(c_row["msg_id"])
+                        if cid in visited_down:
+                            continue
+                        visited_down.add(cid)
+                        desc.append(self._row_to_message(c_row, is_in_family=True))
+                        if depth_limit is None or tree_depth + 1 <= depth_limit:
+                            dfs(cid, tree_depth + 1)
+
+                dfs(start_id)
+                return desc
+
+            descendants = fetch_descendants(root_msg.msg_id, max_depth_down)
+
+            seen_ids: Set[int] = set()
+            family: List[TelegaMessage] = []
+            for item in ancestors + [root_msg] + descendants:
+                if item.msg_id not in seen_ids:
+                    seen_ids.add(item.msg_id)
+                    family.append(item)
+
+            if take_in_direct_relatives:
+                for anc in ancestors:
+                    for rel in fetch_descendants(anc.msg_id, None):
+                        if rel.msg_id not in seen_ids:
+                            seen_ids.add(rel.msg_id)
+                            family.append(rel)
+
+            family.sort(key=lambda x: x.msg_id)
+
+            # 3. Temporal neighbor candidates around family posts
+            nm_td = cfg.near_messages_time_delta
+            nm_nm = cfg.near_messages_number_of_messages_delta
+            candidates: List[TelegaMessage] = []
+            candidate_ids: Set[int] = set()
+
+            if nm_nm > 0:
+                for m in family:
+                    dt_min, dt_max = m.msg_date - nm_td, m.msg_date + nm_td
+                    prev_rows = conn.execute(
+                        "SELECT * FROM messages WHERE msg_id < ? ORDER BY msg_id DESC LIMIT ?",
+                        (m.msg_id, nm_nm),
+                    ).fetchall()
+                    next_rows = conn.execute(
+                        "SELECT * FROM messages WHERE msg_id > ? ORDER BY msg_id ASC LIMIT ?",
+                        (m.msg_id, nm_nm),
+                    ).fetchall()
+                    for cand_row in prev_rows + next_rows:
+                        cid = int(cand_row["msg_id"])
+                        if cid in seen_ids or cid in candidate_ids:
+                            continue
+                        cand_msg = self._row_to_message(cand_row, is_in_family=False)
+                        if dt_min <= cand_msg.msg_date <= dt_max:
+                            candidates.append(cand_msg)
+                            candidate_ids.add(cid)
+
+            combined = family + candidates
+            combined.sort(key=lambda x: (x.msg_date, x.msg_id))
+            return combined
 
     def get_stats(self) -> Dict:
         with self._get_conn() as conn:
@@ -240,6 +514,12 @@ class HybridStore:
         if not msg_list:
             return 0
 
+        merged_pairs: List[Tuple[int, int]] = []
+        for m in msg_list:
+            merged_pairs.append((m.msg_id, m.msg_id))
+            for sub_id in m.merged_msg_ids:
+                merged_pairs.append((int(sub_id), m.msg_id))
+
         with self._get_conn() as conn:
             conn.executemany(
                 """
@@ -263,6 +543,10 @@ class HybridStore:
                     for m in msg_list
                 ],
             )
+            conn.executemany(
+                "INSERT OR REPLACE INTO merged_msg_map (sub_id, msg_id) VALUES (?, ?)",
+                merged_pairs,
+            )
 
         if compute_embeddings:
             self._update_embeddings(msg_list, batch_size=batch_size, show_progress=show_progress)
@@ -278,7 +562,7 @@ class HybridStore:
         existing_map: Dict[int, np.ndarray] = {}
         if self._vec_msg_ids is not None and self._vec_matrix is not None:
             for mid, vec in zip(self._vec_msg_ids.tolist(), self._vec_matrix):
-                existing_map[int(mid)] = vec
+                existing_map[int(mid)] = np.array(vec, dtype=np.float16)
 
         to_embed: List[TelegaMessage] = [m for m in msg_list if m.msg_id not in existing_map]
 
@@ -297,13 +581,16 @@ class HybridStore:
                 batch_embs = list(embedder.embed(batch_texts, batch_size=batch_size))
                 for emb in batch_embs:
                     norm = np.linalg.norm(emb)
-                    new_vecs.append((emb / norm if norm > 0 else emb).astype(np.float32))
+                    new_vecs.append((emb / norm if norm > 0 else emb).astype(np.float16))
 
                 if b_idx % 10 == 0 or b_idx == total_batches:
                     logger.info(
                         f"Векторизация постов: {len(new_vecs)}/{len(texts)} "
                         f"({(len(new_vecs)/len(texts))*100:.1f}%) [батч {b_idx}/{total_batches}]"
                     )
+
+            with self._embedder_lock:
+                self._embedder_last_used = time.monotonic()
 
             for m, vec in zip(to_embed, new_vecs):
                 existing_map[m.msg_id] = vec
@@ -320,13 +607,12 @@ class HybridStore:
                 final_vecs.append(existing_map[mid])
 
         if final_ids:
-            self._vec_msg_ids = np.array(final_ids, dtype=np.int64)
-            self._vec_matrix = np.vstack(final_vecs).astype(np.float32)
-            np.savez_compressed(
-                str(self.vectors_path),
-                msg_ids=self._vec_msg_ids,
-                embeddings=self._vec_matrix,
-            )
+            ids_arr = np.array(final_ids, dtype=np.int64)
+            vecs_arr = np.vstack(final_vecs).astype(np.float16)
+            existing_map.clear()
+            del final_ids, final_vecs
+            self._save_vectors(ids_arr, vecs_arr)
+            del ids_arr, vecs_arr
 
     @staticmethod
     def _build_fts_query(query: str) -> str:
@@ -367,17 +653,25 @@ class HybridStore:
             return []
 
     def search_vector(self, query: str, top_k: int = 20) -> List[Tuple[int, float]]:
-        """Dense semantic search via local embeddings + NumPy cosine similarity."""
+        """Dense semantic search via local embeddings + chunked float16 mmap cosine similarity."""
         if self._vec_matrix is None or self._vec_msg_ids is None or len(self._vec_msg_ids) == 0:
             return []
         embedder = self._get_embedder()
         q_emb = list(embedder.embed([query]))[0].astype(np.float32)
+        with self._embedder_lock:
+            self._embedder_last_used = time.monotonic()
         norm = np.linalg.norm(q_emb)
         if norm > 0:
             q_emb = q_emb / norm
 
-        scores = np.dot(self._vec_matrix, q_emb)
-        k = min(top_k, len(scores))
+        n = len(self._vec_matrix)
+        scores = np.empty(n, dtype=np.float32)
+        chunk_size = 8192
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            scores[start:end] = self._vec_matrix[start:end].astype(np.float32) @ q_emb
+
+        k = min(top_k, n)
         if k <= 0:
             return []
         top_indices = np.argpartition(scores, -k)[-k:]

@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import os
 from pathlib import Path
+import signal
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatAction, ParseMode
@@ -518,6 +520,86 @@ async def handle_question(message: Message, bot: Bot):
         await typing_task
 
 
+def resolve_webhook_url() -> str | None:
+    """Determines whether the bot should run in webhook mode and returns the base HTTPS URL."""
+    if cfg.BOT_MODE == "polling":
+        return None
+    if cfg.WEBHOOK_URL:
+        return cfg.WEBHOOK_URL
+    if cfg.BOT_MODE == "webhook":
+        domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+        if domain:
+            return domain if domain.startswith("https://") else f"https://{domain}"
+    return None
+
+
+async def embedder_idle_gc_loop(rag_instance: TelegramRAG, stop_event: asyncio.Event):
+    """Periodically unloads idle local ONNX embedder to keep idle RAM low."""
+    interval = min(60, max(15, cfg.EMBEDDER_IDLE_TTL_SECONDS))
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            break
+        except asyncio.TimeoutError:
+            try:
+                rag_instance.store.unload_embedder()
+            except Exception as e:
+                logger.debug(f"Ошибка при фоновой выгрузке embedder: {e}")
+
+
+async def run_webhook_server(bot: Bot, dp: Dispatcher, webhook_base: str):
+    """Runs aiogram via aiohttp webhook server (supports Railway Serverless / App Sleeping)."""
+    from aiohttp import web
+    from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+    full_webhook_url = f"{webhook_base.rstrip('/')}{cfg.WEBHOOK_PATH}"
+
+    async def on_startup(app: web.Application):
+        await bot.set_webhook(
+            url=full_webhook_url,
+            secret_token=cfg.WEBHOOK_SECRET or None,
+            drop_pending_updates=False,
+        )
+        logger.info(f"Webhook установлен: {full_webhook_url}")
+
+    async def health_handler(_request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok"})
+
+    app = web.Application()
+    app.router.add_get("/health", health_handler)
+    app.on_startup.append(on_startup)
+
+    webhook_handler = SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=cfg.WEBHOOK_SECRET or None,
+    )
+    webhook_handler.register(app, path=cfg.WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=cfg.PORT)
+    await site.start()
+    logger.info(f"Webhook-сервер слушает 0.0.0.0:{cfg.PORT}{cfg.WEBHOOK_PATH}")
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, ValueError):
+            pass
+
+    try:
+        await stop_event.wait()
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        pass
+    finally:
+        # Intentionally do NOT delete webhook on shutdown so Railway Serverless wakes on next message
+        await runner.cleanup()
+
+
 async def main():
     global rag
     if not cfg.TELEGRAM_BOT_TOKEN or cfg.TELEGRAM_BOT_TOKEN == "your_telegram_bot_token_here":
@@ -534,19 +616,37 @@ async def main():
     if stats["total_posts"] == 0 and dump_path.exists():
         logger.info(f"Найден файл {dump_path}, выполняю первичную индексацию...")
         rag.ingest_dump_file(str(dump_path), show_progress=True, clear_existing=False)
+        rag.store.unload_embedder(force=True)
 
     bot = Bot(token=cfg.TELEGRAM_BOT_TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
 
-    if cfg.NOTIFY_ON_STARTUP:
-        try:
-            await notify_users_on_startup(bot, rag)
-        except Exception as e:
-            logger.warning(f"Ошибка при стартовом оповещении: {e}")
+    stop_gc = asyncio.Event()
+    gc_task: asyncio.Task | None = None
+    if cfg.EMBEDDER_IDLE_TTL_SECONDS > 0:
+        gc_task = asyncio.create_task(embedder_idle_gc_loop(rag, stop_gc))
 
-    logger.info("Бот запущен и готов к вопросам!")
-    await dp.start_polling(bot)
+    webhook_base = resolve_webhook_url()
+    try:
+        if webhook_base:
+            logger.info("Бот запускается в режиме Webhook (оптимизировано для Railway Serverless)!")
+            await run_webhook_server(bot, dp, webhook_base)
+        else:
+            if cfg.NOTIFY_ON_STARTUP:
+                try:
+                    await notify_users_on_startup(bot, rag)
+                except Exception as e:
+                    logger.warning(f"Ошибка при стартовом оповещении: {e}")
+
+            logger.info(f"Бот запущен в режиме Polling (timeout={cfg.POLLING_TIMEOUT}s) и готов к вопросам!")
+            await bot.delete_webhook(drop_pending_updates=False)
+            await dp.start_polling(bot, polling_timeout=cfg.POLLING_TIMEOUT)
+    finally:
+        stop_gc.set()
+        if gc_task is not None:
+            await gc_task
+        await bot.session.close()
 
 
 if __name__ == "__main__":

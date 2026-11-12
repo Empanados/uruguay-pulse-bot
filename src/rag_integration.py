@@ -63,11 +63,17 @@ class RaguDuDu:
         self.telegram_index = TelegaMessageIndex()
 
         if auto_load:
-            self.reload_in_memory_index()
+            self.reload_in_memory_index(load_in_memory=False)
 
-    def reload_in_memory_index(self) -> int:
-        """Loads messages from local SQLite database into TelegaMessageIndex."""
+    def reload_in_memory_index(self, load_in_memory: bool = False) -> int:
+        """
+        Ensures in-memory index stays light (SQLite serves topic trees & neighbors on demand).
+        Pass load_in_memory=True only if legacy in-memory TelegaMessageIndex population is explicitly required.
+        """
         self.telegram_index.clear()
+        if not load_in_memory:
+            return self.store.get_stats()["total_posts"]
+
         msgs = self.store.load_all_messages()
         for msg in msgs:
             self.telegram_index.add_item(msg)
@@ -148,20 +154,32 @@ class RaguDuDu:
             return []
 
         msg_ids = [mid for mid, _ in hits]
+        use_mem_index = bool(self.telegram_index.msdg_ids)
+
         if not expand_tree:
-            result = [self.telegram_index.get_message(mid) for mid in msg_ids]
-            return [m for m in result if m is not None]
+            if use_mem_index:
+                result = [self.telegram_index.get_message(mid) for mid in msg_ids]
+                return [m for m in result if m is not None]
+            return self.store.get_messages_by_ids(msg_ids, is_in_family=True)
 
         topic_msgs_all: List[TelegaMessage] = []
         seen_ids: set[int] = set()
 
         for msg_id in msg_ids:
-            tms = self.telegram_index.get_potential_topic(
-                msg_id,
-                max_depth_down=2,
-                max_steps_up=2,
-                take_in_direct_relatives=False,
-            )
+            if use_mem_index:
+                tms = self.telegram_index.get_potential_topic(
+                    msg_id,
+                    max_depth_down=2,
+                    max_steps_up=2,
+                    take_in_direct_relatives=False,
+                )
+            else:
+                tms = self.store.get_potential_topic(
+                    msg_id,
+                    max_depth_down=2,
+                    max_steps_up=2,
+                    take_in_direct_relatives=False,
+                )
             for m in tms:
                 if m.msg_id not in seen_ids:
                     seen_ids.add(m.msg_id)

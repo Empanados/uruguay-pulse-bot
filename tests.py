@@ -189,3 +189,132 @@ class TestTelega(TestCase):
             msgs = store.load_all_messages()
             self.assertEqual(len(msgs), 1)
             self.assertEqual(msgs[0].msg_text, "Старый рабочий пост")
+
+    def test_sqlite_topic_retrieval_and_low_ram_autoload(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = HybridStore(
+                db_path=Path(tmpdir) / "test.db",
+                vectors_path=Path(tmpdir) / "test.npz",
+            )
+            msgs = [
+                TelegaMessage(
+                    msg_id=10,
+                    reply_to_msg_id=None,
+                    msg_date=datetime(2026, 1, 1, 10, 0),
+                    msg_text="Корневой пост про архитектуру",
+                    merged_msg_ids=[10, 11],
+                ),
+                TelegaMessage(
+                    msg_id=12,
+                    reply_to_msg_id=None,
+                    msg_date=datetime(2026, 1, 1, 10, 30),
+                    msg_text="Соседний пост по времени",
+                    merged_msg_ids=[12],
+                ),
+                TelegaMessage(
+                    msg_id=15,
+                    reply_to_msg_id=11,  # points to merged sub_id 11 -> canonical 10
+                    msg_date=datetime(2026, 1, 2, 12, 0),
+                    msg_text="Ответ на склеенный пост",
+                    merged_msg_ids=[15],
+                ),
+                TelegaMessage(
+                    msg_id=20,
+                    reply_to_msg_id=None,
+                    msg_date=datetime(2026, 1, 10, 12, 0),
+                    msg_text="Далекий несвязанный пост",
+                    merged_msg_ids=[20],
+                ),
+            ]
+            store.index_messages(msgs, compute_embeddings=False, show_progress=False)
+
+            rag = RaguDuDu(store=store, auto_load=True)
+            # Low-RAM mode: messages should NOT be preloaded into TelegaMessageIndex
+            self.assertEqual(len(rag.telegram_index.msdg_ids), 0)
+
+            topic = store.get_potential_topic(15, max_depth_down=2, max_steps_up=2)
+            topic_ids = [m.msg_id for m in topic]
+            self.assertEqual(topic_ids, [10, 12, 15])
+            family_map = {m.msg_id: m.is_in_family for m in topic}
+            self.assertTrue(family_map[10])
+            self.assertTrue(family_map[15])
+            self.assertFalse(family_map[12])
+
+            ctx = rag.retrieve_context_messages("склеенный", top_k=3, expand_tree=True)
+            self.assertEqual([m.msg_id for m in ctx], [10, 12, 15])
+
+    def test_float16_mmap_migration_and_vector_search(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            npz_path = Path(tmpdir) / "embeddings.npz"
+            ids = np.array([1, 2, 3], dtype=np.int64)
+            vecs = np.array(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.7071, 0.7071, 0.0, 0.0],
+                ],
+                dtype=np.float32,
+            )
+            np.savez_compressed(str(npz_path), msg_ids=ids, embeddings=vecs)
+
+            store = HybridStore(
+                db_path=Path(tmpdir) / "test.db",
+                vectors_path=npz_path,
+            )
+            self.assertIsNotNone(store._vec_matrix)
+            self.assertEqual(store._vec_matrix.dtype, np.float16)
+            self.assertIsInstance(store._vec_matrix, np.memmap)
+            self.assertTrue(store._vec_ids_mmap_path.exists())
+            self.assertTrue(store._vec_mmap_path.exists())
+
+            class DummyEmbedder:
+                def embed(self, texts):
+                    yield np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+            store._embedder = DummyEmbedder()
+            hits = store.search_vector("query", top_k=2)
+            self.assertEqual([h[0] for h in hits], [1, 3])
+            self.assertGreater(hits[0][1], hits[1][1])
+
+            store.clear()
+            self.assertFalse(npz_path.exists())
+            self.assertFalse(store._vec_ids_mmap_path.exists())
+            self.assertFalse(store._vec_mmap_path.exists())
+
+    def test_embedder_idle_unload(self):
+        import time
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = HybridStore(
+                db_path=Path(tmpdir) / "test.db",
+                vectors_path=Path(tmpdir) / "test.npz",
+            )
+            store._embedder = object()
+            store._embedder_last_used = time.monotonic()
+
+            with patch("src.config.EMBEDDER_IDLE_TTL_SECONDS", 60):
+                self.assertFalse(store.unload_embedder())
+                self.assertIsNotNone(store._embedder)
+
+                store._embedder_last_used = time.monotonic() - 120
+                self.assertTrue(store.unload_embedder())
+                self.assertIsNone(store._embedder)
+
+    def test_resolve_webhook_url(self):
+        import os
+        from unittest.mock import patch
+        import bot as bot_mod
+
+        with patch("src.config.BOT_MODE", ""), patch("src.config.WEBHOOK_URL", ""):
+            self.assertIsNone(bot_mod.resolve_webhook_url())
+
+        with patch("src.config.BOT_MODE", "webhook"), patch("src.config.WEBHOOK_URL", ""), patch.dict(
+            os.environ, {"RAILWAY_PUBLIC_DOMAIN": "tg-sum-bot-prod.up.railway.app"}
+        ):
+            self.assertEqual(bot_mod.resolve_webhook_url(), "https://tg-sum-bot-prod.up.railway.app")
+
+        with patch("src.config.BOT_MODE", "polling"), patch("src.config.WEBHOOK_URL", "https://example.com"):
+            self.assertIsNone(bot_mod.resolve_webhook_url())
