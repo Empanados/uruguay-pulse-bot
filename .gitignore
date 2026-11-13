@@ -15,7 +15,12 @@ data/*.json
 data/*.csv
 data/*.zip
 data/*.gz
+data/chats/
 storage/
+
+# Telegram Telethon sessions
+*.session
+*.session-journal
 
 # OS
 .DS_Store

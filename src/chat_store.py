@@ -1,0 +1,238 @@
+import json
+import os
+import re
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+from src.chat_downloader import load_chat_archive, normalize_username, parse_chats_config
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def clean_chat_reference(raw: str) -> str:
+    """Нормализует ввод пользователя (@user, user, https://t.me/user/123) к canonical lowercase username."""
+    value = raw.strip()
+    if not value:
+        raise ValueError("Пустое имя чата. Укажите @username или ссылку вида https://t.me/username.")
+
+    if "joinchat/" in value.lower() or re.search(r"t\.me/\+", value, flags=re.IGNORECASE):
+        raise ValueError(
+            "Приватные invite-ссылки (t.me/+...) не поддерживаются. "
+            "Укажите публичный @username или ссылку https://t.me/username."
+        )
+
+    if re.match(r"^https?://", value, flags=re.IGNORECASE) or "t.me/" in value.lower() or "telegram.me/" in value.lower():
+        if not re.match(r"^https?://", value, flags=re.IGNORECASE):
+            value = f"https://{value}"
+        parsed = urlparse(value)
+        parts = [p for p in parsed.path.split("/") if p]
+        if parts and parts[0].lower() == "s":
+            parts = parts[1:]
+        if not parts:
+            raise ValueError(f"Не удалось извлечь @username из ссылки: {raw!r}")
+        value = parts[0]
+    else:
+        value = value.lstrip("@").split("/")[0].split("?")[0]
+
+    canonical = normalize_username(value).lower()
+    return canonical
+
+
+class ChatListStore:
+    """Персистентное хранилище списка целевых Telegram-чатов с начальным seed из chats.txt."""
+
+    def __init__(
+        self,
+        list_path: Path,
+        archive_dir: Path,
+        seed_path: Optional[Path] = None,
+    ) -> None:
+        self.list_path = Path(list_path)
+        self.archive_dir = Path(archive_dir)
+        self.seed_path = Path(seed_path) if seed_path else None
+
+    def _now_iso(self) -> str:
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def _seed_entries(self) -> List[Dict[str, Any]]:
+        usernames: List[str] = []
+        seen = set()
+
+        if self.seed_path and self.seed_path.exists():
+            for raw_user in parse_chats_config(self.seed_path):
+                norm = clean_chat_reference(raw_user)
+                if norm not in seen:
+                    seen.add(norm)
+                    usernames.append(norm)
+
+        if self.archive_dir.exists():
+            for json_file in sorted(self.archive_dir.glob("*.json")):
+                stem = json_file.stem.strip()
+                try:
+                    norm = clean_chat_reference(stem)
+                except ValueError:
+                    continue
+                if norm not in seen:
+                    seen.add(norm)
+                    usernames.append(norm)
+
+        now = self._now_iso()
+        return [
+            {
+                "username": uname,
+                "added_at": now,
+                "title": None,
+                "chat_type": None,
+                "last_sync_at": None,
+                "total_messages": None,
+                "last_message_id": 0,
+            }
+            for uname in usernames
+        ]
+
+    def _load_raw(self) -> Dict[str, Any]:
+        if not self.list_path.exists():
+            payload = {"version": 1, "chats": self._seed_entries()}
+            _atomic_write_json(self.list_path, payload)
+            return payload
+
+        with self.list_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or not isinstance(data.get("chats"), list):
+            return {"version": 1, "chats": []}
+        return data
+
+    def archive_path_for(self, username: str) -> Path:
+        norm = clean_chat_reference(username)
+        return self.archive_dir / f"{norm}.json"
+
+    def list_chats(self) -> List[Dict[str, Any]]:
+        data = self._load_raw()
+        chats: List[Dict[str, Any]] = []
+        changed = False
+
+        for entry in data.get("chats", []):
+            item = dict(entry)
+            uname = str(item.get("username", "")).strip().lower()
+            if not uname:
+                continue
+            item["username"] = uname
+            archive_path = self.archive_dir / f"{uname}.json"
+            if archive_path.exists() and item.get("total_messages") is None:
+                meta, messages, _, last_id = load_chat_archive(archive_path)
+                item["title"] = meta.get("name") or item.get("title")
+                item["chat_type"] = meta.get("type") or item.get("chat_type")
+                item["total_messages"] = len(messages)
+                item["last_message_id"] = last_id
+                changed = True
+            chats.append(item)
+
+        if changed:
+            data["chats"] = chats
+            _atomic_write_json(self.list_path, data)
+        return chats
+
+    def get_usernames(self) -> List[str]:
+        return [c["username"] for c in self.list_chats()]
+
+    def get_chat(self, username: str) -> Optional[Dict[str, Any]]:
+        norm = clean_chat_reference(username)
+        for item in self.list_chats():
+            if item["username"] == norm:
+                return item
+        return None
+
+    def add_chat(self, raw_input: str) -> Tuple[str, bool]:
+        """Добавляет чат в список. Возвращает (username, added_newly)."""
+        norm = clean_chat_reference(raw_input)
+        data = self._load_raw()
+        chats = list(data.get("chats", []))
+        for existing in chats:
+            if str(existing.get("username", "")).lower() == norm:
+                return norm, False
+
+        entry: Dict[str, Any] = {
+            "username": norm,
+            "added_at": self._now_iso(),
+            "title": None,
+            "chat_type": None,
+            "last_sync_at": None,
+            "total_messages": None,
+            "last_message_id": 0,
+        }
+        archive_path = self.archive_dir / f"{norm}.json"
+        if archive_path.exists():
+            meta, messages, _, last_id = load_chat_archive(archive_path)
+            entry["title"] = meta.get("name")
+            entry["chat_type"] = meta.get("type")
+            entry["total_messages"] = len(messages)
+            entry["last_message_id"] = last_id
+
+        chats.append(entry)
+        data["chats"] = chats
+        _atomic_write_json(self.list_path, data)
+        return norm, True
+
+    def remove_chat(self, raw_input: str, delete_archive: bool = False) -> Tuple[str, bool]:
+        """Удаляет чат из списка. Возвращает (username, removed)."""
+        norm = clean_chat_reference(raw_input)
+        data = self._load_raw()
+        chats = list(data.get("chats", []))
+        remaining = [c for c in chats if str(c.get("username", "")).lower() != norm]
+        removed = len(remaining) != len(chats)
+        if removed:
+            data["chats"] = remaining
+            _atomic_write_json(self.list_path, data)
+        if delete_archive:
+            (self.archive_dir / f"{norm}.json").unlink(missing_ok=True)
+        return norm, removed
+
+    def update_chat_stats(self, username: str, sync_result: Dict[str, Any]) -> None:
+        norm = clean_chat_reference(username)
+        data = self._load_raw()
+        chats = list(data.get("chats", []))
+        now = self._now_iso()
+        updated = False
+        for item in chats:
+            if str(item.get("username", "")).lower() == norm:
+                item["title"] = sync_result.get("title") or item.get("title")
+                item["chat_type"] = sync_result.get("type") or item.get("chat_type")
+                item["total_messages"] = sync_result.get("total_messages")
+                item["last_message_id"] = sync_result.get("last_message_id", 0)
+                item["last_sync_at"] = now
+                updated = True
+                break
+        if not updated:
+            chats.append(
+                {
+                    "username": norm,
+                    "added_at": now,
+                    "title": sync_result.get("title"),
+                    "chat_type": sync_result.get("type"),
+                    "last_sync_at": now,
+                    "total_messages": sync_result.get("total_messages"),
+                    "last_message_id": sync_result.get("last_message_id", 0),
+                }
+            )
+        data["chats"] = chats
+        _atomic_write_json(self.list_path, data)

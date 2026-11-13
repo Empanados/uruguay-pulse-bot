@@ -1,0 +1,333 @@
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+from src.chat_downloader import load_chat_archive
+
+
+@dataclass
+class NotebookExportResult:
+    """Результат преобразования архива чата в Markdown-файлы для Google NotebookLM."""
+
+    username: str
+    chat_title: str
+    total_messages: int
+    total_words: int
+    files: List[Path] = field(default_factory=list)
+    part_stats: List[Dict[str, Any]] = field(default_factory=list)
+
+
+def _wrap_inline_marker(text: str, marker: str) -> str:
+    if not text:
+        return ""
+    stripped = text.strip()
+    if not stripped:
+        return text
+    lead_len = len(text) - len(text.lstrip())
+    trail_len = len(text) - len(text.rstrip())
+    lead = text[:lead_len]
+    trail = text[len(text) - trail_len :] if trail_len else ""
+    return f"{lead}{marker}{stripped}{marker}{trail}"
+
+
+def _format_inline_code(text: str) -> str:
+    if not text:
+        return ""
+    fence = "``" if "`" in text else "`"
+    pad = " " if (text.startswith("`") or text.endswith("`")) else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def _flatten_plain_text(raw_text: Any) -> str:
+    if isinstance(raw_text, str):
+        return raw_text
+    if isinstance(raw_text, list):
+        parts: List[str] = []
+        for item in raw_text:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                parts.append(str(item.get("text", "")))
+        return "".join(parts)
+    return ""
+
+
+def render_entities_markdown(msg: Dict[str, Any]) -> str:
+    """Рендерит текст сообщения с сохранением гиперссылок и базового Markdown-форматирования."""
+    entities = msg.get("text_entities")
+    if not isinstance(entities, list) or not entities:
+        text = _flatten_plain_text(msg.get("text"))
+        return re.sub(r"\n{4,}", "\n\n\n", text).strip()
+
+    chunks: List[str] = []
+    for ent in entities:
+        if not isinstance(ent, dict):
+            continue
+        etype = str(ent.get("type", "plain"))
+        etext = str(ent.get("text", ""))
+        href = str(ent.get("href", "") or "").strip()
+
+        if etype in ("text_link", "text_url") and href:
+            safe_label = etext.strip().replace("[", "\\[").replace("]", "\\]")
+            if safe_label and safe_label != href:
+                lead = etext[: len(etext) - len(etext.lstrip())]
+                trail = etext[len(etext.rstrip()) :]
+                chunks.append(f"{lead}[{safe_label}]({href}){trail}")
+            else:
+                chunks.append(href)
+        elif etype == "link":
+            target = href or etext.strip()
+            chunks.append(target if target else etext)
+        elif etype == "bold":
+            chunks.append(_wrap_inline_marker(etext, "**"))
+        elif etype == "italic":
+            chunks.append(_wrap_inline_marker(etext, "*"))
+        elif etype == "strikethrough":
+            chunks.append(_wrap_inline_marker(etext, "~~"))
+        elif etype == "code":
+            chunks.append(_format_inline_code(etext))
+        elif etype == "pre":
+            code_body = etext.strip("\n")
+            chunks.append(f"\n```\n{code_body}\n```\n")
+        elif etype == "blockquote":
+            quoted = "\n".join(f"> {line}" if line else ">" for line in etext.splitlines())
+            chunks.append(f"\n{quoted}\n")
+        else:
+            chunks.append(etext)
+
+    rendered = "".join(chunks)
+    rendered = re.sub(r"\n{4,}", "\n\n\n", rendered)
+    return rendered.strip()
+
+
+def _format_msg_datetime(msg: Dict[str, Any]) -> Tuple[str, str]:
+    """Возвращает (YYYY-MM для группировки, YYYY-MM-DD HH:MM для заголовка поста)."""
+    raw_date = str(msg.get("date") or "").strip()
+    if raw_date:
+        try:
+            dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+            return dt.strftime("%Y-%m"), dt.strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            pass
+        if len(raw_date) >= 16:
+            return raw_date[:7], raw_date[:16].replace("T", " ")
+
+    unix_raw = msg.get("date_unixtime")
+    if unix_raw is not None:
+        try:
+            dt = datetime.fromtimestamp(int(unix_raw), tz=timezone.utc)
+            return dt.strftime("%Y-%m"), dt.strftime("%Y-%m-%d %H:%M")
+        except (ValueError, TypeError, OSError):
+            pass
+
+    return "Без даты", "Без даты"
+
+
+def _render_single_post(msg: Dict[str, Any], username: str) -> Tuple[str, str, str]:
+    """Возвращает (month_key, date_str, rendered_post_block)."""
+    month_key, dt_str = _format_msg_datetime(msg)
+    msg_id = msg.get("id", "?")
+    author = str(msg.get("from") or "Неизвестный автор").replace("\n", " ").strip()
+    link = f"https://t.me/{username}/{msg_id}"
+
+    lines = [f"### #{msg_id} · {dt_str} · {author}"]
+    meta_bits: List[str] = []
+    reply_id = msg.get("reply_to_message_id")
+    if reply_id:
+        meta_bits.append(f"Ответ на #{reply_id}")
+    meta_bits.append(link)
+    lines.append(" · ".join(meta_bits))
+
+    body = render_entities_markdown(msg)
+    if body:
+        lines.append("")
+        lines.append(body)
+
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+    return month_key, dt_str, "\n".join(lines)
+
+
+def _count_words(text: str) -> int:
+    return len(text.split())
+
+
+def _build_document_header(
+    chat_title: str,
+    username: str,
+    chat_type: str,
+    part_index: int,
+    total_parts: int,
+    first_dt: str,
+    last_dt: str,
+    msg_count: int,
+    exported_at: str,
+) -> str:
+    return (
+        f"# {chat_title} (@{username})\n\n"
+        f"- **Источник:** https://t.me/{username}\n"
+        f"- **Тип:** {chat_type}\n"
+        f"- **Часть:** {part_index} из {total_parts}\n"
+        f"- **Период сообщений:** {first_dt} — {last_dt}\n"
+        f"- **Сообщений в файле:** {msg_count}\n"
+        f"- **Экспортировано (UTC):** {exported_at}\n\n"
+        "---\n\n"
+    )
+
+
+def _cleanup_old_exports(export_dir: Path, username: str) -> None:
+    if not export_dir.exists():
+        return
+    exact = export_dir / f"{username}.md"
+    exact.unlink(missing_ok=True)
+    for old_part in export_dir.glob(f"{username}_part*.md"):
+        old_part.unlink(missing_ok=True)
+
+
+def export_notebooklm_markdown(
+    archive_path: Path,
+    export_dir: Path,
+    username: Optional[str] = None,
+    chat_title: Optional[str] = None,
+    max_words_per_file: int = 350_000,
+    max_bytes_per_file: int = 30 * 1024 * 1024,
+) -> NotebookExportResult:
+    """
+    Преобразует локальный JSON-архив чата в .md файл(ы), оптимизированные для Google NotebookLM.
+    Автоматически разбивает слишком большие чаты на части, не превышая max_words_per_file и max_bytes_per_file.
+    """
+    meta, messages, _, _ = load_chat_archive(archive_path)
+    resolved_username = (username or meta.get("username") or archive_path.stem).lstrip("@").lower()
+    resolved_title = chat_title or meta.get("name") or f"@{resolved_username}"
+    chat_type = str(meta.get("type") or "public_chat")
+
+    export_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_old_exports(export_dir, resolved_username)
+
+    if not messages:
+        return NotebookExportResult(
+            username=resolved_username,
+            chat_title=resolved_title,
+            total_messages=0,
+            total_words=0,
+            files=[],
+            part_stats=[],
+        )
+
+    sorted_messages = sorted(
+        messages,
+        key=lambda m: (int(m.get("id", 0)), int(m.get("date_unixtime", 0))),
+    )
+
+    rendered_items: List[Tuple[str, str, str, int, int]] = []
+    for msg in sorted_messages:
+        month_key, dt_str, block = _render_single_post(msg, resolved_username)
+        words = _count_words(block)
+        nbytes = len(block.encode("utf-8"))
+        rendered_items.append((month_key, dt_str, block, words, nbytes))
+
+    # Резерв на заголовок документа и заголовки месяцев внутри части
+    header_word_reserve = 250
+    header_byte_reserve = 4096
+    word_budget = max(50, max_words_per_file - header_word_reserve)
+    byte_budget = max(2048, max_bytes_per_file - header_byte_reserve)
+
+    parts: List[List[Tuple[str, str, str, int, int]]] = []
+    current_part: List[Tuple[str, str, str, int, int]] = []
+    cur_words = 0
+    cur_bytes = 0
+    last_month_in_part: Optional[str] = None
+
+    for item in rendered_items:
+        month_key, _, _, words, nbytes = item
+        month_overhead_words = 2 if month_key != last_month_in_part else 0
+        month_overhead_bytes = len(f"## {month_key}\n\n".encode("utf-8")) if month_key != last_month_in_part else 0
+
+        exceeds_words = current_part and (cur_words + words + month_overhead_words > word_budget)
+        exceeds_bytes = current_part and (cur_bytes + nbytes + month_overhead_bytes > byte_budget)
+
+        if exceeds_words or exceeds_bytes:
+            parts.append(current_part)
+            current_part = []
+            cur_words = 0
+            cur_bytes = 0
+            last_month_in_part = None
+            month_overhead_words = 2
+            month_overhead_bytes = len(f"## {month_key}\n\n".encode("utf-8"))
+
+        current_part.append(item)
+        cur_words += words + month_overhead_words
+        cur_bytes += nbytes + month_overhead_bytes
+        last_month_in_part = month_key
+
+    if current_part:
+        parts.append(current_part)
+
+    total_parts = len(parts)
+    exported_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    output_files: List[Path] = []
+    part_stats: List[Dict[str, Any]] = []
+    total_words = 0
+
+    for idx, part_items in enumerate(parts, start=1):
+        filename = (
+            f"{resolved_username}.md"
+            if total_parts == 1
+            else f"{resolved_username}_part{idx}_of_{total_parts}.md"
+        )
+        out_path = export_dir / filename
+
+        first_dt = part_items[0][1]
+        last_dt = part_items[-1][1]
+        doc_chunks: List[str] = [
+            _build_document_header(
+                chat_title=resolved_title,
+                username=resolved_username,
+                chat_type=chat_type,
+                part_index=idx,
+                total_parts=total_parts,
+                first_dt=first_dt,
+                last_dt=last_dt,
+                msg_count=len(part_items),
+                exported_at=exported_at,
+            )
+        ]
+
+        active_month: Optional[str] = None
+        for month_key, _, block, _, _ in part_items:
+            if month_key != active_month:
+                doc_chunks.append(f"## {month_key}\n\n")
+                active_month = month_key
+            doc_chunks.append(block)
+
+        full_text = "".join(doc_chunks)
+        out_path.write_text(full_text, encoding="utf-8")
+
+        part_word_count = _count_words(full_text)
+        part_byte_count = out_path.stat().st_size
+        total_words += part_word_count
+        output_files.append(out_path)
+        part_stats.append(
+            {
+                "file": str(out_path),
+                "filename": filename,
+                "part": idx,
+                "total_parts": total_parts,
+                "messages": len(part_items),
+                "words": part_word_count,
+                "bytes": part_byte_count,
+                "period": f"{first_dt} — {last_dt}",
+            }
+        )
+
+    return NotebookExportResult(
+        username=resolved_username,
+        chat_title=resolved_title,
+        total_messages=len(sorted_messages),
+        total_words=total_words,
+        files=output_files,
+        part_stats=part_stats,
+    )
