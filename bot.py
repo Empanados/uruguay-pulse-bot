@@ -34,17 +34,20 @@ from aiogram.types import (
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
+from src.chat_downloader import load_chat_archive
 from src.chat_store import ChatListStore
 from src.config import BotConfig, config as default_config
 from src.gdrive_client import (
+    GDocsApiDisabledError,
     GDriveApiError,
+    GDriveLiveSyncResult,
     GDriveNotAuthorizedError,
     GDriveNotConfiguredError,
     GDriveStatus,
     GDriveUploadResult,
     GoogleDriveManager,
 )
-from src.notebook_export import export_notebooklm_markdown
+from src.notebook_export import export_notebooklm_markdown, render_live_doc_entries
 from src.public_web import register_public_routes, start_public_web_server
 from src.scheduler import (
     TIME_PRESETS,
@@ -524,22 +527,30 @@ def build_gdrive_guide_view(
     steps: Dict[int, tuple[str, List[List[InlineKeyboardButton]]]] = {
         1: (
             "📖 <b>Инструкция Google Диск — Шаг 1 из 4</b>\n"
-            "<b>Проект в Google Cloud и включение Drive API</b>\n\n"
+            "<b>Проект в Google Cloud и включение Drive API + Docs API</b>\n\n"
             "1. Откройте Google Cloud Console под <b>вашим личным Google-аккаунтом</b> "
             "(тем же, где находится ваш Google Диск).\n"
             "2. Вверху слева нажмите на выбор проекта → <b>New Project</b> → введите имя "
             "(например, <code>tg-sum-bot</code>) → <b>Create</b>.\n"
-            "   <i>(Банковская карта и биллинг НЕ нужны — для Drive API всё бесплатно.)</i>\n"
-            "3. Убедитесь, что новый проект выбран вверху, перейдите по кнопке ниже и нажмите "
-            "синюю кнопку <b>Enable</b> (Включить) для <b>Google Drive API</b>.\n\n"
-            "Когда увидите статус <i>API Enabled / Manage</i> — переходите к Шагу 2.",
+            "   <i>(Банковская карта и биллинг НЕ нужны — для Drive и Docs API всё бесплатно.)</i>\n"
+            "3. Убедитесь, что новый проект выбран вверху, и включите <b>оба API</b> "
+            "(по кнопкам ниже нажмите синюю кнопку <b>Enable</b>):\n"
+            "   • <b>Google Drive API</b> — для папок и стартовых <code>.md</code>-файлов\n"
+            "   • <b>Google Docs API</b> — для дописывания новых сообщений в live-документ (нужен для автообновления NotebookLM)\n\n"
+            "Когда оба API будут включены (<i>Enabled / Manage</i>) — переходите к Шагу 2.",
             [
                 [
                     InlineKeyboardButton(
-                        text="🔗 1. Включить Google Drive API",
+                        text="🔗 1а. Включить Google Drive API",
                         url="https://console.cloud.google.com/apis/library/drive.googleapis.com",
                     )
-                ]
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="📄 1б. Включить Google Docs API",
+                        url="https://console.cloud.google.com/apis/library/docs.googleapis.com",
+                    )
+                ],
             ],
         ),
         2: (
@@ -888,6 +899,11 @@ class ChatSyncOutcome:
     total_words: int = 0
     period: str = ""
     drive_result: Optional[GDriveUploadResult] = None
+    live_result: Optional[GDriveLiveSyncResult] = None
+    initial_setup_done: bool = False
+    live_sync_mode: bool = False
+    live_doc_url: str = ""
+    live_doc_name: str = ""
     error: str = ""
     fatal_auth: bool = False
     error_type: str = ""
@@ -906,6 +922,17 @@ def _build_error_action_keyboard(error_type: str) -> Optional[InlineKeyboardMark
         return InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="☁️ Подключить Google Диск", callback_data="menu:gdrive")]]
         )
+    if error_type == "gdocs_enable":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📄 Включить Google Docs API",
+                        url="https://console.cloud.google.com/apis/library/docs.googleapis.com",
+                    )
+                ]
+            ]
+        )
     return None
 
 
@@ -914,14 +941,89 @@ def format_chat_sync_report(outcome: ChatSyncOutcome) -> str:
     if not outcome.ok:
         return f"❌ Не удалось выгрузить <b>@{uname_safe}</b>:\n{html.escape(outcome.error)}"
 
+    title_safe = html.escape(outcome.title or f"@{outcome.username}")
+
+    # Первичная настройка: созданы стартовые .md файлы + стартовый live Google Документ
+    if outcome.initial_setup_done and outcome.drive_result is not None and outcome.live_result is not None:
+        res = outcome.drive_result
+        live_res = outcome.live_result
+        lines = [
+            f"✅ <b>@{uname_safe}</b> ({title_safe}) — первичная выгрузка готова",
+            f"• Выгружено сообщений: <b>{outcome.total_messages:,}</b> | Слов: {outcome.total_words:,}".replace(",", " "),
+        ]
+        if outcome.period:
+            lines.append(f"• Период: {html.escape(outcome.period)}")
+        lines.append(
+            f'• Google Диск: <a href="{html.escape(res.chat_folder_url)}">{html.escape(res.root_folder_name)}/{uname_safe}</a>'
+        )
+        for item in res.files:
+            act = "создан" if item.action == "created" else "обновлён"
+            lines.append(
+                f'  ↳ 📄 <a href="{html.escape(item.url)}">{html.escape(item.name)}</a> '
+                f"({act}, {_format_bytes_human(item.size_bytes)})"
+            )
+        lines.append(
+            f'  ↳ 📝 <a href="{html.escape(live_res.active_doc_url)}">{html.escape(live_res.active_doc_name)}</a> '
+            "(создан live Google Документ для автообновлений)"
+        )
+        lines.extend(
+            [
+                "",
+                "📌 <b>Добавьте в Google NotebookLM (1 раз вручную):</b>",
+                "1. Все стартовые <code>.md</code> файлы выше (история сообщений)",
+                f"2. Live Google Документ <code>{html.escape(live_res.active_doc_name)}</code>",
+                "<i>При всех следующих синхронизациях бот будет дописывать новые посты в этот Google Документ — NotebookLM подхватит их сам.</i>",
+            ]
+        )
+        return "\n".join(lines)
+
+    # Инкрементальная live-синхронизация (при уже существующем live Google Документе)
+    if outcome.live_sync_mode:
+        live_res = outcome.live_result
+        if live_res is None:
+            lines = [
+                f"✅ <b>@{uname_safe}</b> ({title_safe})",
+                f"• Новых текстовых сообщений нет (всего в архиве: {outcome.total_messages:,})".replace(",", " "),
+            ]
+            if outcome.live_doc_url:
+                doc_label = html.escape(outcome.live_doc_name or f"{outcome.username}_live")
+                lines.append(f'• Активный live-документ: <a href="{html.escape(outcome.live_doc_url)}">{doc_label}</a>')
+            return "\n".join(lines)
+
+        lines = [
+            f"✅ <b>@{uname_safe}</b> ({title_safe})",
+            f"• Дописано в Google Документ: <b>+{outcome.new_messages}</b> сообщ. ({outcome.total_words:,} слов)".replace(",", " "),
+            f"• Всего в архиве: {outcome.total_messages:,}".replace(",", " "),
+        ]
+        if outcome.period:
+            lines.append(f"• Период новых записей: {html.escape(outcome.period)}")
+        lines.append(
+            f'• Google Диск: <a href="{html.escape(live_res.chat_folder_url)}">{html.escape(live_res.root_folder_name)}/{uname_safe}</a>'
+        )
+        for doc_info in live_res.docs_touched:
+            act = "создан новый том" if doc_info.created else "обновлён"
+            lines.append(
+                f'  ↳ 📝 <a href="{html.escape(doc_info.url)}">{html.escape(doc_info.name)}</a> '
+                f"(+{doc_info.added_entries} сообщ., {act}; {doc_info.doc_words:,} слов)".replace(",", " ")
+            )
+
+        newly_created = [d for d in live_res.docs_touched if d.created]
+        if newly_created:
+            lines.append("")
+            lines.append("⚠️ <b>Создан новый Google Документ (предыдущий достиг лимита или был удалён)!</b>")
+            lines.append("Добавьте новый документ вручную в Google NotebookLM:")
+            for doc_info in newly_created:
+                lines.append(f'  ↳ <a href="{html.escape(doc_info.url)}">{html.escape(doc_info.name)}</a>')
+            lines.append("<i>Новые сообщения теперь автоматически пишутся в него.</i>")
+        return "\n".join(lines)
+
     if outcome.total_messages == 0 or outcome.drive_result is None:
         return (
-            f"ℹ️ <b>@{uname_safe}</b> ({html.escape(outcome.title or f'@{outcome.username}')})\n"
+            f"ℹ️ <b>@{uname_safe}</b> ({title_safe})\n"
             "Пока нет текстовых сообщений для выгрузки."
         )
 
     res = outcome.drive_result
-    title_safe = html.escape(outcome.title or f"@{outcome.username}")
     lines = [
         f"✅ <b>@{uname_safe}</b> ({title_safe})",
         f"• Новых сообщений: <b>+{outcome.new_messages}</b>",
@@ -951,7 +1053,8 @@ def format_batch_sync_report(
     ok_count = sum(1 for o in outcomes if o.ok)
     err_count = len(outcomes) - ok_count
     total_new = sum(o.new_messages for o in outcomes if o.ok)
-    total_files = sum(len(o.drive_result.files) for o in outcomes if o.drive_result is not None)
+    total_md_files = sum(len(o.drive_result.files) for o in outcomes if o.drive_result is not None)
+    total_live_docs = sum(len(o.live_result.docs_touched) for o in outcomes if o.live_result is not None)
 
     if err_count == 0:
         status = "ok"
@@ -963,25 +1066,87 @@ def format_batch_sync_report(
         status = "error"
         header_icon = "❌"
 
-    short_summary = f"чатов: {ok_count}/{len(outcomes)}, +{total_new} сообщ., файлов: {total_files}"
-    root_url = next((o.drive_result.root_folder_url for o in outcomes if o.drive_result is not None), None)
-    root_name = next((o.drive_result.root_folder_name for o in outcomes if o.drive_result is not None), cfg.GOOGLE_DRIVE_FOLDER_NAME)
+    short_summary = (
+        f"чатов: {ok_count}/{len(outcomes)}, +{total_new} сообщ., "
+        f"Google Docs: {total_live_docs}, .md: {total_md_files}"
+    )
+    root_url = next(
+        (
+            o.live_result.root_folder_url
+            if o.live_result is not None
+            else (o.drive_result.root_folder_url if o.drive_result is not None else None)
+            for o in outcomes
+            if o.live_result is not None or o.drive_result is not None
+        ),
+        None,
+    )
+    root_name = next(
+        (
+            o.live_result.root_folder_name
+            if o.live_result is not None
+            else (o.drive_result.root_folder_name if o.drive_result is not None else None)
+            for o in outcomes
+            if o.live_result is not None or o.drive_result is not None
+        ),
+        cfg.GOOGLE_DRIVE_FOLDER_NAME,
+    )
 
     lines = [
         f"{header_icon} <b>{html.escape(trigger_label)}</b>",
         f"• Обработано чатов: <b>{ok_count}/{len(outcomes)}</b> (ошибок: {err_count})",
         f"• Новых текстовых сообщений: <b>+{total_new}</b>",
-        f"• Обновлено .md файлов в Google Drive: <b>{total_files}</b>",
     ]
+    if total_live_docs:
+        lines.append(f"• Задействовано Google Документов: <b>{total_live_docs}</b>")
+    if total_md_files:
+        lines.append(f"• Стартовых .md файлов: <b>{total_md_files}</b>")
     if root_url:
         lines.append(f'• Корневая папка: <a href="{html.escape(root_url)}">{html.escape(root_name)}</a>')
     lines.append("")
+
+    initial_attach_items: List[str] = []
+    overflow_attach_items: List[str] = []
 
     for o in outcomes:
         uname = html.escape(o.username)
         if not o.ok:
             lines.append(f"❌ <b>@{uname}</b>: {html.escape(o.error)}")
-        elif o.drive_result is None or o.total_messages == 0:
+            continue
+        if o.initial_setup_done and o.drive_result is not None and o.live_result is not None:
+            md_count = len(o.drive_result.files)
+            lines.append(
+                f'✅ <b>@{uname}</b>: первичная выгрузка ({o.total_messages:,} сообщ., '
+                f'{md_count} .md + live-док, <a href="{html.escape(o.drive_result.chat_folder_url)}">папка</a>)'.replace(",", " ")
+            )
+            for fitem in o.drive_result.files:
+                initial_attach_items.append(
+                    f'  ↳ <b>@{uname}</b> · 📄 <a href="{html.escape(fitem.url)}">{html.escape(fitem.name)}</a>'
+                )
+            initial_attach_items.append(
+                f'  ↳ <b>@{uname}</b> · 📝 <a href="{html.escape(o.live_result.active_doc_url)}">{html.escape(o.live_result.active_doc_name)}</a>'
+            )
+            continue
+        if o.live_sync_mode:
+            if o.live_result is not None:
+                lines.append(
+                    f'✅ <b>@{uname}</b>: +{o.new_messages} в Google Док '
+                    f'(<a href="{html.escape(o.live_result.active_doc_url)}">{html.escape(o.live_result.active_doc_name)}</a>, '
+                    f'<a href="{html.escape(o.live_result.chat_folder_url)}">папка</a>)'
+                )
+                for d in o.live_result.docs_touched:
+                    if d.created:
+                        overflow_attach_items.append(
+                            f'  ↳ <b>@{uname}</b> · 📝 <a href="{html.escape(d.url)}">{html.escape(d.name)}</a>'
+                        )
+            else:
+                doc_link = (
+                    f'<a href="{html.escape(o.live_doc_url)}">{html.escape(o.live_doc_name or "live-док")}</a>'
+                    if o.live_doc_url
+                    else "live-док актуален"
+                )
+                lines.append(f"ℹ️ <b>@{uname}</b>: новых сообщений нет ({doc_link})")
+            continue
+        if o.drive_result is None or o.total_messages == 0:
             lines.append(f"ℹ️ <b>@{uname}</b>: текстовых сообщений пока нет")
         else:
             files_count = len(o.drive_result.files)
@@ -989,6 +1154,23 @@ def format_batch_sync_report(
                 f'✅ <b>@{uname}</b>: +{o.new_messages} (всего {o.total_messages:,}, '
                 f'{files_count} файл., <a href="{html.escape(o.drive_result.chat_folder_url)}">папка</a>)'.replace(",", " ")
             )
+
+    if initial_attach_items:
+        lines.extend(
+            [
+                "",
+                "📌 <b>Добавьте в Google NotebookLM вручную (первичная настройка):</b>",
+                *initial_attach_items,
+            ]
+        )
+    if overflow_attach_items:
+        lines.extend(
+            [
+                "",
+                "⚠️ <b>Созданы новые Google Документы (переполнение лимита — добавьте в NotebookLM):</b>",
+                *overflow_attach_items,
+            ]
+        )
 
     return status, short_summary, "\n".join(lines)
 
@@ -1034,22 +1216,107 @@ async def _sync_one_chat_pipeline(
         )
         cs.update_chat_stats(username, sync_res)
 
+        chat_entry = cs.get_chat(username) or {}
+        archive_path = Path(sync_res["file"])
+        archive_data, raw_messages, _, archive_last_id = await asyncio.to_thread(
+            load_chat_archive, archive_path
+        )
+        title = str(sync_res.get("title") or archive_data.get("name") or f"@{username}")
+        new_msgs = int(sync_res.get("new_messages") or 0)
+        existing_live_doc_id = str(chat_entry.get("live_doc_id") or "").strip()
+
+        # Последующая синхронизация: .md не пересоздаём, пишем только новые сообщения в live Google Doc.
+        if existing_live_doc_id:
+            since_id = int(
+                chat_entry.get("live_doc_last_id")
+                or chat_entry.get("archive_exported_last_id")
+                or 0
+            )
+            entries = await asyncio.to_thread(
+                render_live_doc_entries,
+                raw_messages,
+                username,
+                after_msg_id=since_id,
+            )
+            total_text_msgs = sum(
+                1
+                for m in raw_messages
+                if isinstance(m, dict) and str(m.get("text") or "").strip()
+            )
+            live_doc_name = str(chat_entry.get("live_doc_name") or gm.live_doc_name_for_part(username, int(chat_entry.get("live_doc_part") or 1)))
+            live_doc_url = str(chat_entry.get("live_doc_url") or gm.live_doc_url(existing_live_doc_id))
+
+            if not entries:
+                return ChatSyncOutcome(
+                    ok=True,
+                    username=username,
+                    title=title,
+                    new_messages=0,
+                    total_messages=total_text_msgs,
+                    total_words=0,
+                    live_sync_mode=True,
+                    live_doc_url=live_doc_url,
+                    live_doc_name=live_doc_name,
+                )
+
+            entries_words = sum(e.word_count for e in entries)
+            if stage_callback is not None:
+                await stage_callback("live_append", len(entries), entries_words)
+
+            def _on_doc_committed(doc_info: Any, committed_id: int) -> None:
+                cs.update_live_doc_state(
+                    username,
+                    live_doc_id=doc_info.file_id,
+                    live_doc_url=doc_info.url,
+                    live_doc_name=doc_info.name,
+                    live_doc_part=doc_info.part_number,
+                    live_doc_last_id=committed_id,
+                )
+
+            live_res = await gm.append_entries_to_live_docs(
+                username=username,
+                title=title,
+                entries=entries,
+                current_doc_id=existing_live_doc_id,
+                current_doc_name=chat_entry.get("live_doc_name"),
+                current_doc_url=chat_entry.get("live_doc_url"),
+                current_doc_part=int(chat_entry.get("live_doc_part") or 1),
+                prev_last_msg_id=since_id,
+                max_chars=acfg.GOOGLE_DOC_MAX_CHARS,
+                max_words=acfg.GOOGLE_DOC_MAX_WORDS,
+                on_doc_committed=_on_doc_committed,
+            )
+            first_day = entries[0].date_str.split(" ", 1)[0]
+            last_day = entries[-1].date_str.split(" ", 1)[0]
+            return ChatSyncOutcome(
+                ok=True,
+                username=username,
+                title=title,
+                new_messages=len(entries),
+                total_messages=total_text_msgs,
+                total_words=entries_words,
+                period=f"{first_day} — {last_day}",
+                live_result=live_res,
+                live_sync_mode=True,
+                live_doc_url=live_res.active_doc_url,
+                live_doc_name=live_res.active_doc_name,
+            )
+
+        # Первичная синхронизация: стартовые .md файлы + стартовый live Google Документ.
         if stage_callback is not None:
             await stage_callback("export", 0, 0)
 
-        archive_path = Path(sync_res["file"])
         export_res = await asyncio.to_thread(
             export_notebooklm_markdown,
             archive_path=archive_path,
             export_dir=acfg.EXPORTS_DIR,
             username=username,
-            chat_title=sync_res.get("title"),
+            chat_title=title,
             max_words_per_file=acfg.NOTEBOOKLM_MAX_WORDS,
             max_bytes_per_file=acfg.NOTEBOOKLM_MAX_BYTES,
         )
         export_files = list(export_res.files)
         title = str(sync_res.get("title") or export_res.chat_title or f"@{username}")
-        new_msgs = int(sync_res.get("new_messages") or 0)
 
         if export_res.total_messages == 0 or not export_files:
             return ChatSyncOutcome(
@@ -1065,6 +1332,28 @@ async def _sync_one_chat_pipeline(
             await stage_callback("upload", len(export_files), export_res.total_words)
 
         drive_res = await gm.sync_chat_markdown_files(username=username, files=export_files)
+        max_msg_id = max(
+            archive_last_id,
+            int(sync_res.get("last_message_id") or 0),
+        )
+        if stage_callback is not None:
+            await stage_callback("live_init", 1, 0)
+
+        live_res = await gm.create_initial_live_doc(
+            username=username,
+            title=title,
+            baseline_msg_id=max_msg_id,
+        )
+        cs.update_live_doc_state(
+            username,
+            archive_exported_last_id=max_msg_id,
+            live_doc_id=live_res.active_doc_id,
+            live_doc_url=live_res.active_doc_url,
+            live_doc_name=live_res.active_doc_name,
+            live_doc_part=live_res.active_doc_part,
+            live_doc_last_id=max_msg_id,
+        )
+
         first_period = str(export_res.part_stats[0]["period"]).split(" — ", 1)[0]
         last_period = str(export_res.part_stats[-1]["period"]).split(" — ", 1)[-1]
         full_period = f"{first_period} — {last_period}"
@@ -1077,6 +1366,11 @@ async def _sync_one_chat_pipeline(
             total_words=export_res.total_words,
             period=full_period,
             drive_result=drive_res,
+            live_result=live_res,
+            initial_setup_done=True,
+            live_sync_mode=True,
+            live_doc_url=live_res.active_doc_url,
+            live_doc_name=live_res.active_doc_name,
         )
     except TelethonNotAuthorizedError as e:
         return ChatSyncOutcome(
@@ -1093,6 +1387,14 @@ async def _sync_one_chat_pipeline(
             error=format_telethon_error(e),
             fatal_auth=True,
             error_type="gdrive_auth",
+        )
+    except GDocsApiDisabledError as e:
+        return ChatSyncOutcome(
+            ok=False,
+            username=username,
+            error=format_telethon_error(e),
+            fatal_auth=True,
+            error_type="gdocs_enable",
         )
     except Exception as e:
         return ChatSyncOutcome(
@@ -1165,13 +1467,24 @@ async def perform_single_download(
         if stage == "export":
             await _safe_edit_text(
                 status_message,
-                f"📝 Формирую <code>.md</code> для Google NotebookLM (<b>@{uname_safe}</b>)...",
+                f"📝 Формирую стартовые <code>.md</code> для Google NotebookLM (<b>@{uname_safe}</b>)...",
             )
         elif stage == "upload":
             await _safe_edit_text(
                 status_message,
                 f"☁️ Загружаю на Google Диск (<b>@{uname_safe}</b>: "
-                f"{file_count} файл., {total_words:,} слов)...".replace(",", " "),
+                f"{file_count} .md файл., {total_words:,} слов)...".replace(",", " "),
+            )
+        elif stage == "live_init":
+            await _safe_edit_text(
+                status_message,
+                f"📄 Создаю live Google Документ для автообновлений (<b>@{uname_safe}</b>)...",
+            )
+        elif stage == "live_append":
+            await _safe_edit_text(
+                status_message,
+                f"📄 Дописываю в Google Документ (<b>@{uname_safe}</b>: "
+                f"+{file_count} сообщ., {total_words:,} слов)...".replace(",", " "),
             )
 
     async with _sync_pipeline_lock:
@@ -1280,6 +1593,10 @@ async def perform_batch_sync(
             )
             outcomes.append(outcome)
             if not outcome.ok and outcome.fatal_auth:
+                if outcome.error_type == "gdocs_enable":
+                    kb = _build_error_action_keyboard("gdocs_enable")
+                    for cid in targets:
+                        await send_safe_message(bot, cid, f"❌ {html.escape(outcome.error)}", reply_markup=kb)
                 break
 
         if status_message is not None:
@@ -1328,6 +1645,80 @@ async def cmd_cancel(message: Message, state: FSMContext) -> None:
     )
 
 
+async def _finish_add_chat(
+    bot: Bot,
+    tg_chat_id: int,
+    raw_input: str,
+    state: FSMContext,
+    *,
+    retry_prompt: bool = False,
+    active_telethon: Optional[TelethonManager] = None,
+    active_gdrive: Optional[GoogleDriveManager] = None,
+    active_chat_store: Optional[ChatListStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+) -> bool:
+    """Добавляет чат и при готовности Telegram + Google Диска сразу запускает первичную выгрузку."""
+    tm = active_telethon or telethon_mgr
+    gm = active_gdrive or gdrive_mgr
+    cs = active_chat_store or chat_store
+
+    try:
+        username, created = cs.add_chat(raw_input)
+    except ValueError as e:
+        suffix = "\nПопробуйте снова или отправьте /cancel." if retry_prompt else ""
+        await send_safe_message(bot, tg_chat_id, f"⚠️ {html.escape(str(e))}{suffix}")
+        return False
+
+    await state.clear()
+    chats = cs.list_chats()
+    prefix = (
+        f"✅ Чат <b>@{html.escape(username)}</b> добавлен в список."
+        if created
+        else f"ℹ️ Чат <b>@{html.escape(username)}</b> уже есть в списке."
+    )
+    await send_safe_message(
+        bot,
+        tg_chat_id,
+        f"{prefix}\n\n{build_main_menu_text(chats, tm, gdrive=gm)}",
+        reply_markup=build_main_menu_keyboard(chats),
+    )
+
+    if created:
+        if (
+            tm.has_credentials()
+            and tm.has_saved_session()
+            and gm.has_credentials()
+            and gm.has_authorized_token()
+            and not is_sync_busy()
+        ):
+            await perform_single_download(
+                bot,
+                tg_chat_id,
+                username,
+                active_telethon=tm,
+                active_gdrive=gm,
+                active_chat_store=cs,
+                active_cfg=active_cfg,
+            )
+        elif is_sync_busy():
+            await send_safe_message(
+                bot,
+                tg_chat_id,
+                f"⏳ Сейчас идёт другая синхронизация — после её завершения нажмите "
+                f"«🔄 Синхронизировать @{html.escape(username)}», чтобы создать стартовые "
+                f"<code>.md</code> и live-документ для NotebookLM.",
+            )
+        else:
+            await send_safe_message(
+                bot,
+                tg_chat_id,
+                f"ℹ️ Подключите Telegram (/auth) и Google Диск (/gdrive), затем нажмите "
+                f"«🔄 Синхронизировать @{html.escape(username)}», чтобы создать стартовые "
+                f"<code>.md</code> и live-документ для NotebookLM.",
+            )
+    return True
+
+
 @router.message(Command("add"))
 async def cmd_add(message: Message, command: CommandObject, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
@@ -1343,25 +1734,7 @@ async def cmd_add(message: Message, command: CommandObject, state: FSMContext) -
         )
         return
 
-    try:
-        username, created = chat_store.add_chat(arg)
-    except ValueError as e:
-        await send_safe_message(message.bot, message.chat.id, f"⚠️ {html.escape(str(e))}")
-        return
-
-    await state.clear()
-    chats = chat_store.list_chats()
-    prefix = (
-        f"✅ Чат <b>@{html.escape(username)}</b> добавлен в список."
-        if created
-        else f"ℹ️ Чат <b>@{html.escape(username)}</b> уже есть в списке."
-    )
-    await send_safe_message(
-        message.bot,
-        message.chat.id,
-        f"{prefix}\n\n{build_main_menu_text(chats, telethon_mgr)}",
-        reply_markup=build_main_menu_keyboard(chats),
-    )
+    await _finish_add_chat(message.bot, message.chat.id, arg, state)
 
 
 @router.message(Command("remove"))
@@ -2125,29 +2498,7 @@ async def fsm_add_chat(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
     text = (message.text or "").strip()
-    try:
-        username, created = chat_store.add_chat(text)
-    except ValueError as e:
-        await send_safe_message(
-            message.bot,
-            message.chat.id,
-            f"⚠️ {html.escape(str(e))}\nПопробуйте снова или отправьте /cancel.",
-        )
-        return
-
-    await state.clear()
-    chats = chat_store.list_chats()
-    prefix = (
-        f"✅ Чат <b>@{html.escape(username)}</b> добавлен в список."
-        if created
-        else f"ℹ️ Чат <b>@{html.escape(username)}</b> уже есть в списке."
-    )
-    await send_safe_message(
-        message.bot,
-        message.chat.id,
-        f"{prefix}\n\n{build_main_menu_text(chats, telethon_mgr)}",
-        reply_markup=build_main_menu_keyboard(chats),
-    )
+    await _finish_add_chat(message.bot, message.chat.id, text, state, retry_prompt=True)
 
 
 async def _begin_phone_challenge_ui(

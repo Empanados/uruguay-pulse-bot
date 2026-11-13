@@ -155,6 +155,94 @@ def _count_words(text: str) -> int:
     return len(text.split())
 
 
+@dataclass
+class LiveDocEntry:
+    msg_id: int
+    date_str: str
+    text: str
+    char_count: int
+    word_count: int
+
+
+def render_live_doc_header(
+    username: str,
+    title: str,
+    *,
+    part_number: int = 1,
+    baseline_msg_id: int = 0,
+    prev_doc_name: str = "",
+) -> str:
+    """Формирует шапку для live Google Doc (первого или очередного тома при ротации)."""
+    clean_username = str(username or "").lstrip("@").strip() or "chat"
+    clean_title = str(title or "").strip() or f"@{clean_username}"
+    header_lines = [
+        f"# @{clean_username} ({clean_title}) — Live-лента для NotebookLM (Том {part_number})",
+        "",
+    ]
+    if part_number <= 1:
+        if baseline_msg_id > 0:
+            header_lines.append(
+                f"Базовая история по #{baseline_msg_id} включительно выгружена в стартовые .md-файлы."
+            )
+        else:
+            header_lines.append("Начальная лента новых сообщений канала.")
+    else:
+        prev_label = prev_doc_name or f"{clean_username}_live"
+        header_lines.append(
+            f"Продолжение после {prev_label} (предыдущий документ заполнен по лимиту)."
+        )
+        if baseline_msg_id > 0:
+            header_lines.append(f"Предыдущий том завершён на сообщении #{baseline_msg_id}.")
+    header_lines.extend(
+        [
+            "Новые сообщения автоматически добавляются ниже при каждой синхронизации.",
+            "",
+            "---",
+            "",
+        ]
+    )
+    return "\n".join(header_lines)
+
+
+def render_live_doc_entries(
+    messages: List[Dict[str, Any]],
+    username: str,
+    *,
+    after_msg_id: int = 0,
+) -> List[LiveDocEntry]:
+    """Готовит отсортированный список новых записей (id > after_msg_id) для Google Docs."""
+    clean_username = str(username or "").lstrip("@").strip() or "chat"
+    filtered: List[Dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        raw_id = msg.get("id")
+        try:
+            msg_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if msg_id <= after_msg_id:
+            continue
+        filtered.append(msg)
+
+    filtered.sort(key=lambda m: int(m["id"]))
+
+    entries: List[LiveDocEntry] = []
+    for msg in filtered:
+        _, dt_str, block = _render_single_post(msg, clean_username)
+        text = block if block.endswith("\n") else (block + "\n")
+        entries.append(
+            LiveDocEntry(
+                msg_id=int(msg["id"]),
+                date_str=dt_str,
+                text=text,
+                char_count=len(text),
+                word_count=_count_words(text),
+            )
+        )
+    return entries
+
+
 def _build_document_header(
     chat_title: str,
     username: str,

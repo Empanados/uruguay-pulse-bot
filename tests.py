@@ -585,6 +585,8 @@ class FakeGoogleTransport:
     def __init__(self) -> None:
         self.files = {}  # id -> dict metadata (JSON-serializable)
         self.contents = {}  # id -> bytes
+        self.docs = {}  # doc_id -> str body text (without mandatory trailing \n)
+        self.docs_api_disabled = False
         self.next_id = 1
         self.access_token = "acc_1"
         self.refresh_token = "ref_1"
@@ -697,6 +699,71 @@ class FakeGoogleTransport:
         if auth_err is not None:
             return auth_err
 
+        if url.startswith(f"{gdrive_mod.GOOGLE_DOCS_API_BASE}/documents/"):
+            if self.docs_api_disabled:
+                return self._json_resp(
+                    403,
+                    {
+                        "error": {
+                            "code": 403,
+                            "message": (
+                                "Google Docs API has not been used in project 123456 before or it is disabled. "
+                                "Enable it by visiting https://console.developers.google.com/apis/api/docs.googleapis.com/overview?project=123456 then retry."
+                            ),
+                            "status": "PERMISSION_DENIED",
+                            "errors": [{"reason": "accessNotConfigured"}],
+                        }
+                    },
+                )
+            doc_suffix = url.removeprefix(f"{gdrive_mod.GOOGLE_DOCS_API_BASE}/documents/")
+            if method == "POST" and doc_suffix.endswith(":batchUpdate"):
+                doc_id = doc_suffix.removesuffix(":batchUpdate")
+                rec = self.files.get(doc_id)
+                if not rec or rec.get("trashed") or rec.get("mimeType") != gdrive_mod.GOOGLE_DOC_MIME:
+                    return self._json_resp(404, {"error": {"message": "Document not found"}})
+                doc_text = self.docs.get(doc_id, "")
+                reqs = (json_data or {}).get("requests") or []
+                replies = []
+                for req in reqs:
+                    ins = (req or {}).get("insertText")
+                    if ins:
+                        ins_text = str(ins.get("text") or "")
+                        new_text = doc_text + ins_text
+                        if (len(new_text.encode("utf-16-le")) // 2) > 1_020_000:
+                            return self._json_resp(400, {"error": {"message": "Document exceeded 1,020,000 char cap"}})
+                        doc_text = new_text
+                    replies.append({})
+                self.docs[doc_id] = doc_text
+                return self._json_resp(200, {"documentId": doc_id, "replies": replies})
+
+            if method == "GET" and ":" not in doc_suffix:
+                doc_id = doc_suffix
+                rec = self.files.get(doc_id)
+                if not rec or rec.get("trashed") or rec.get("mimeType") != gdrive_mod.GOOGLE_DOC_MIME:
+                    return self._json_resp(404, {"error": {"message": "Document not found"}})
+                doc_text = self.docs.get(doc_id, "")
+                utf16_len = len((doc_text + "\n").encode("utf-16-le")) // 2
+                return self._json_resp(
+                    200,
+                    {
+                        "documentId": doc_id,
+                        "title": rec.get("name"),
+                        "body": {
+                            "content": [
+                                {
+                                    "startIndex": 1,
+                                    "endIndex": utf16_len + 1,
+                                    "paragraph": {
+                                        "elements": [
+                                            {"textRun": {"content": doc_text + "\n"}},
+                                        ]
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                )
+
         if url == f"{gdrive_mod.GOOGLE_DRIVE_API_BASE}/files" and method == "GET":
             q = (params or {}).get("q", "")
             items = []
@@ -720,14 +787,19 @@ class FakeGoogleTransport:
         if url == f"{gdrive_mod.GOOGLE_DRIVE_API_BASE}/files" and method == "POST":
             fid = self._new_id()
             body = json_data or {}
+            mime_type = body.get("mimeType", DRIVE_FOLDER_MIME)
             rec = {
                 "id": fid,
                 "name": body.get("name", "unnamed"),
-                "mimeType": body.get("mimeType", DRIVE_FOLDER_MIME),
+                "mimeType": mime_type,
                 "parents": list(body.get("parents") or []),
                 "trashed": False,
                 "appProperties": body.get("appProperties") or {},
-                "webViewLink": f"https://drive.google.com/drive/folders/{fid}",
+                "webViewLink": (
+                    f"https://docs.google.com/document/d/{fid}/edit"
+                    if mime_type == gdrive_mod.GOOGLE_DOC_MIME
+                    else f"https://drive.google.com/drive/folders/{fid}"
+                ),
                 "owners": [{"emailAddress": "owner@example.com", "displayName": "Owner"}],
             }
             self.files[fid] = rec
@@ -1144,6 +1216,263 @@ class TestGoogleDriveAndScheduler(unittest.TestCase):
                 self.assertEqual((await verify_resp.text()).strip(), "google-site-verification: googleverifyTok_999.html")
 
         asyncio.run(_verify_routes())
+
+    def test_hybrid_live_doc_incremental_overflow_and_auto_add(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            transport = FakeGoogleTransport()
+            sender1 = SimpleNamespace(id=1, first_name="Alice", last_name="", username="alice")
+
+            class MutableFakeClient:
+                def __init__(self, entity, messages):
+                    self.entity = entity
+                    self.messages = messages
+
+                async def get_entity(self, target):
+                    return self.entity
+
+                async def iter_messages(self, entity, min_id=0, reverse=True, limit=None):
+                    ordered = sorted(self.messages, key=lambda m: m.id, reverse=not reverse)
+                    count = 0
+                    for m in ordered:
+                        if reverse and min_id and m.id <= min_id:
+                            continue
+                        yield m
+                        count += 1
+                        if limit is not None and count >= limit:
+                            break
+
+            messages = [
+                FakeTelethonMessage(1, "Initial history post one", 1794300000, sender=sender1),
+                FakeTelethonMessage(2, "Initial history post two", 1794303600, sender=sender1),
+            ]
+            entity = Channel(9001, "livechan", "Live Channel")
+            fake_client = MutableFakeClient(entity, messages)
+
+            class FakeManager:
+                def has_credentials(self):
+                    return True
+
+                def has_saved_session(self):
+                    return True
+
+                def is_locked(self):
+                    return False
+
+                def get_cached_status(self):
+                    return SimpleNamespace(
+                        connected=True,
+                        has_credentials=True,
+                        has_session=True,
+                        display_name="Owner (@owner)",
+                        last_error="",
+                    )
+
+                async def sync_chat(self, username, archive_dir, progress_callback=None):
+                    return await sync_single_chat(
+                        fake_client,
+                        username,
+                        out_dir=archive_dir,
+                        progress_callback=progress_callback,
+                    )
+
+            cfg_local = self._make_cfg(tmp_dir)
+            cfg_local.GOOGLE_DOC_MAX_CHARS = 420
+            cfg_local.GOOGLE_DOC_MAX_WORDS = 400_000
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+            store = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            gm = GoogleDriveManager(cfg_local, transport=transport)
+            auth_url = gm.start_oauth(111)
+            state_tok = parse_qs(urlparse(auth_url).query)["state"][0]
+            asyncio.run(gm.complete_oauth(111, f"http://127.0.0.1/?code=c1&state={state_tok}"))
+
+            class StubBot:
+                def __init__(self):
+                    self.sent = []
+
+                async def send_message(self, chat_id, text, reply_markup=None, **kwargs):
+                    idx = len(self.sent)
+                    self.sent.append([chat_id, text, reply_markup])
+                    parent = self
+
+                    class Msg:
+                        message_id = idx + 1
+                        chat = SimpleNamespace(id=chat_id)
+
+                        async def edit_text(self, text: str = "", reply_markup=None, **kw):
+                            parent.sent[idx][1] = text
+                            parent.sent[idx][2] = reply_markup
+
+                        async def delete(self):
+                            pass
+
+                    return Msg()
+
+            class DummyState:
+                async def clear(self):
+                    pass
+
+            stub_bot = StubBot()
+            tm = FakeManager()
+
+            async def _run():
+                # 1. Добавление нового канала сразу запускает выгрузку .md + создание _live Google Doc
+                added = await bot._finish_add_chat(
+                    stub_bot,
+                    111,
+                    "@livechan",
+                    DummyState(),
+                    active_telethon=tm,
+                    active_gdrive=gm,
+                    active_chat_store=store,
+                    active_cfg=cfg_local,
+                )
+                self.assertTrue(added)
+
+                entry = store.get_chat("livechan")
+                self.assertEqual(entry["archive_exported_last_id"], 2)
+                self.assertEqual(entry["live_doc_last_id"], 2)
+                self.assertEqual(entry["live_doc_part"], 1)
+                doc1_id = entry["live_doc_id"]
+                self.assertIsNotNone(doc1_id)
+                md_files_before = [f for f in transport.files.values() if f.get("name", "").endswith(".md")]
+                self.assertEqual(len(md_files_before), 1)
+                self.assertIn(b"Initial history post two", transport.contents[md_files_before[0]["id"]])
+                self.assertIn("livechan_live", entry["live_doc_name"])
+                self.assertIn("Добавьте в Google NotebookLM", "\n".join(item[1] for item in stub_bot.sent))
+
+                # 2. Последующая синхронизация при отсутствии новых постов НЕ трогает Drive/Docs зря
+                calls_before_noop = len(transport.calls)
+                outcome_noop = await bot._sync_one_chat_pipeline(
+                    "livechan",
+                    active_telethon=tm,
+                    active_gdrive=gm,
+                    active_chat_store=store,
+                    active_cfg=cfg_local,
+                )
+                self.assertTrue(outcome_noop.ok)
+                self.assertTrue(outcome_noop.live_sync_mode)
+                self.assertEqual(outcome_noop.new_messages, 0)
+                self.assertFalse(any("batchUpdate" in u for _, u, _ in transport.calls[calls_before_noop:]))
+
+                # 3a. Небольшое новое сообщение дописывается В ТОТ ЖЕ Google Doc без смены file_id и без перезаписи .md
+                messages.append(
+                    FakeTelethonMessage(3, "Short update three", 1794370000, sender=sender1),
+                )
+                calls_before_small = len(transport.calls)
+                outcome_small = await bot._sync_one_chat_pipeline(
+                    "livechan",
+                    active_telethon=tm,
+                    active_gdrive=gm,
+                    active_chat_store=store,
+                    active_cfg=cfg_local,
+                )
+                self.assertTrue(outcome_small.ok)
+                self.assertFalse(outcome_small.initial_setup_done)
+                self.assertIsNotNone(outcome_small.live_result)
+                self.assertEqual(outcome_small.new_messages, 1)
+                self.assertEqual(store.get_chat("livechan")["live_doc_id"], doc1_id)
+                self.assertFalse(any(d.created for d in outcome_small.live_result.docs_touched))
+                self.assertFalse(
+                    any("upload/drive/v3" in u for _, u, _ in transport.calls[calls_before_small:])
+                )
+                self.assertIn("Short update three", transport.docs[doc1_id])
+                self.assertNotIn("Создан новый Google Документ", bot.format_chat_sync_report(outcome_small))
+
+                # 3b. Большой поток новых сообщений переполняет GOOGLE_DOC_MAX_CHARS -> создаёт _part2/_part3 (+ уведомление!)
+                messages.extend(
+                    [
+                        FakeTelethonMessage(4, "Delta update four " + ("beta " * 18), 1794380300, sender=sender1),
+                        FakeTelethonMessage(5, "Delta update five " + ("gamma " * 18), 1794380600, sender=sender1),
+                    ]
+                )
+                calls_before_delta = len(transport.calls)
+                outcome_delta = await bot._sync_one_chat_pipeline(
+                    "livechan",
+                    active_telethon=tm,
+                    active_gdrive=gm,
+                    active_chat_store=store,
+                    active_cfg=cfg_local,
+                )
+                self.assertTrue(outcome_delta.ok)
+                self.assertFalse(outcome_delta.initial_setup_done)
+                self.assertIsNotNone(outcome_delta.live_result)
+                self.assertEqual(outcome_delta.new_messages, 2)
+                self.assertFalse(
+                    any("upload/drive/v3" in u for _, u, _ in transport.calls[calls_before_delta:])
+                )
+                entry2 = store.get_chat("livechan")
+                self.assertGreaterEqual(entry2["live_doc_part"], 2)
+                self.assertEqual(entry2["live_doc_last_id"], 5)
+                self.assertNotEqual(entry2["live_doc_id"], doc1_id)
+                created_names = [d.name for d in outcome_delta.live_result.docs_touched if d.created]
+                self.assertIn("livechan_live_part2", created_names)
+                self.assertTrue(entry2["live_doc_name"].startswith("livechan_live_part"))
+                combined_docs_text = "\n".join(transport.docs.values())
+                self.assertIn("### #3", combined_docs_text)
+                self.assertIn("### #4", combined_docs_text)
+                self.assertIn("### #5", combined_docs_text)
+                self.assertEqual(combined_docs_text.count("### #3"), 1)
+                self.assertEqual(combined_docs_text.count("### #5"), 1)
+                delta_report = bot.format_chat_sync_report(outcome_delta)
+                self.assertIn("Создан новый Google Документ", delta_report)
+                self.assertIn("livechan_live_part2", delta_report)
+
+                # 4. Отключение Google Docs API -> понятная ошибка с кнопкой
+                transport.docs_api_disabled = True
+                messages.append(
+                    FakeTelethonMessage(6, "Should fail docs disabled", 1794384000, sender=sender1)
+                )
+                outcome_disabled = await bot._sync_one_chat_pipeline(
+                    "livechan",
+                    active_telethon=tm,
+                    active_gdrive=gm,
+                    active_chat_store=store,
+                    active_cfg=cfg_local,
+                )
+                self.assertFalse(outcome_disabled.ok)
+                self.assertTrue(outcome_disabled.fatal_auth)
+                self.assertEqual(outcome_disabled.error_type, "gdocs_enable")
+                kb_disabled = bot._build_error_action_keyboard("gdocs_enable")
+                self.assertIsNotNone(kb_disabled)
+                self.assertIn("docs.googleapis.com", kb_disabled.inline_keyboard[0][0].url)
+
+                # 5. Восстановление если текущий live-документ удалён (trashed=True) + ротация по лимиту слов
+                transport.docs_api_disabled = False
+                trashed_id = store.get_chat("livechan")["live_doc_id"]
+                transport.files[trashed_id]["trashed"] = True
+                cfg_local.GOOGLE_DOC_MAX_CHARS = 500_000
+                cfg_local.GOOGLE_DOC_MAX_WORDS = 35
+                messages.append(
+                    FakeTelethonMessage(
+                        7,
+                        "Recovered word one two three four five six seven eight nine ten eleven twelve",
+                        1794387600,
+                        sender=sender1,
+                    )
+                )
+                outcome_recover = await bot._sync_one_chat_pipeline(
+                    "livechan",
+                    active_telethon=tm,
+                    active_gdrive=gm,
+                    active_chat_store=store,
+                    active_cfg=cfg_local,
+                )
+                self.assertTrue(outcome_recover.ok)
+                self.assertIsNotNone(outcome_recover.live_result)
+                self.assertGreaterEqual(len(outcome_recover.live_result.docs_touched), 2)
+                entry3 = store.get_chat("livechan")
+                self.assertNotEqual(entry3["live_doc_id"], trashed_id)
+                self.assertEqual(entry3["live_doc_last_id"], 7)
+                recovered_text = "\n".join(
+                    transport.docs[d.file_id] for d in outcome_recover.live_result.docs_touched
+                )
+                self.assertIn("Should fail docs disabled", recovered_text)
+                self.assertIn("Recovered word one", transport.docs[entry3["live_doc_id"]])
+                self.assertEqual(recovered_text.count("### #6"), 1)
+                self.assertEqual(recovered_text.count("### #7"), 1)
+
+            asyncio.run(_run())
 
 
 if __name__ == "__main__":

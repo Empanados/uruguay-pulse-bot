@@ -4,17 +4,19 @@ from dataclasses import dataclass, field
 from email.generator import _make_boundary
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 from pathlib import Path
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import aiohttp
 
 from src.atomic_io import atomic_write_json
 from src.config import BotConfig
+from src.notebook_export import LiveDocEntry, render_live_doc_header
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,10 @@ GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_OAUTH_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 GOOGLE_DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 GOOGLE_DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
+GOOGLE_DOCS_API_BASE = "https://docs.googleapis.com/v1"
+GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
+GOOGLE_DOC_HARD_CHAR_CAP = 1_000_000
+GOOGLE_DOC_INSERT_CHUNK_CHARS = 150_000
 GOOGLE_DESKTOP_REDIRECT_URI = "http://localhost"
 DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
 MARKDOWN_MIME = "text/markdown"
@@ -41,6 +47,10 @@ class GDriveNotAuthorizedError(RuntimeError):
 
 class GDriveApiError(RuntimeError):
     """Ошибка взаимодействия с Google Drive / OAuth API."""
+
+
+class GDocsApiDisabledError(GDriveApiError):
+    """Google Docs API не включён в проекте Google Cloud."""
 
 
 @dataclass
@@ -131,6 +141,137 @@ class GDriveUploadResult:
     chat_folder_url: str
     files: List[GDriveUploadedFile] = field(default_factory=list)
     trashed_stale_count: int = 0
+
+
+@dataclass
+class GDriveLiveDoc:
+    file_id: str
+    name: str
+    url: str
+    part_number: int
+    created: bool = True
+    added_entries: int = 0
+    added_chars: int = 0
+    added_words: int = 0
+    first_msg_id: int = 0
+    last_msg_id: int = 0
+    doc_chars: int = 0
+    doc_words: int = 0
+
+
+@dataclass
+class GDriveLiveSyncResult:
+    root_folder_id: str
+    root_folder_name: str
+    root_folder_url: str
+    chat_folder_id: str
+    chat_folder_url: str
+    active_doc_id: str
+    active_doc_name: str
+    active_doc_url: str
+    active_doc_part: int
+    last_committed_msg_id: int
+    appended_entries: int
+    appended_words: int
+    docs_touched: List[GDriveLiveDoc] = field(default_factory=list)
+    active_doc_chars: int = 0
+    active_doc_words: int = 0
+
+
+def _google_doc_char_len(text: str) -> int:
+    """Количество UTF-16 кодовых единиц (как в индексации Google Docs)."""
+    if not text:
+        return 0
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _is_docs_api_disabled_message(text: str) -> bool:
+    low = (text or "").lower()
+    return (
+        "docs.googleapis.com" in low
+        or "accessnotconfigured" in low
+        or "service_disabled" in low
+        or ("google docs api" in low and ("disabled" in low or "not been used" in low))
+    )
+
+
+def _extract_google_doc_text(doc_payload: Dict[str, Any]) -> Tuple[str, int]:
+    """Извлекает текст тела Google Документа и оценивает его UTF-16 длину."""
+    parts: List[str] = []
+    max_end_index = 1
+
+    def _walk_elements(elements: Any) -> None:
+        nonlocal max_end_index
+        if not isinstance(elements, list):
+            return
+        for el in elements:
+            if not isinstance(el, dict):
+                continue
+            end_idx = el.get("endIndex")
+            if isinstance(end_idx, int) and end_idx > max_end_index:
+                max_end_index = end_idx
+            para = el.get("paragraph")
+            if isinstance(para, dict):
+                for pe in para.get("elements") or []:
+                    if isinstance(pe, dict):
+                        text_run = pe.get("textRun")
+                        if isinstance(text_run, dict):
+                            content = text_run.get("content")
+                            if isinstance(content, str):
+                                parts.append(content)
+            table = el.get("table")
+            if isinstance(table, dict):
+                for row in table.get("tableRows") or []:
+                    if isinstance(row, dict):
+                        for cell in row.get("tableCells") or []:
+                            if isinstance(cell, dict):
+                                _walk_elements(cell.get("content"))
+            toc = el.get("tableOfContents")
+            if isinstance(toc, dict):
+                _walk_elements(toc.get("content"))
+
+    body = doc_payload.get("body")
+    if isinstance(body, dict):
+        _walk_elements(body.get("content"))
+
+    full_text = "".join(parts)
+    utf16_len = max(_google_doc_char_len(full_text), max(0, max_end_index - 1))
+    return full_text, utf16_len
+
+
+def _split_text_chunks(text: str, max_chars: int = GOOGLE_DOC_INSERT_CHUNK_CHARS) -> List[str]:
+    """Режет большой текст по границам строк на безопасные части для batchUpdate."""
+    if not text:
+        return []
+    if _google_doc_char_len(text) <= max_chars:
+        return [text]
+
+    chunks: List[str] = []
+    buf: List[str] = []
+    buf_len = 0
+    for line in text.splitlines(keepends=True):
+        line_len = _google_doc_char_len(line)
+        if line_len > max_chars:
+            if buf:
+                chunks.append("".join(buf))
+                buf = []
+                buf_len = 0
+            start = 0
+            while start < len(line):
+                step = max(1, max_chars // 2)
+                chunks.append(line[start : start + step])
+                start += step
+            continue
+        if buf and (buf_len + line_len) > max_chars:
+            chunks.append("".join(buf))
+            buf = [line]
+            buf_len = line_len
+        else:
+            buf.append(line)
+            buf_len += line_len
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
 
 
 def _drive_escape_q(value: str) -> str:
@@ -819,6 +960,336 @@ class GoogleDriveManager:
                 raise GDriveApiError(_extract_drive_error_message(put_resp))
 
         raise GDriveApiError(f"Неожиданный конец загрузки файла {file_path.name}.")
+
+    async def _docs_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_data: Optional[Dict[str, Any]] = None,
+        expected_statuses: Tuple[int, ...] = (200,),
+    ) -> HttpResponse:
+        url = f"{GOOGLE_DOCS_API_BASE}{path}"
+        try:
+            return await self._drive_request(
+                method,
+                url,
+                json_data=json_data,
+                expected_statuses=expected_statuses,
+            )
+        except GDriveApiError as exc:
+            if _is_docs_api_disabled_message(str(exc)):
+                raise GDocsApiDisabledError(
+                    "Google Docs API отключён в вашем проекте Google Cloud. "
+                    "Откройте https://console.cloud.google.com/apis/library/docs.googleapis.com и нажмите Enable."
+                ) from exc
+            raise
+
+    async def _get_live_doc_metrics(self, doc_id: str) -> Tuple[int, int]:
+        """Возвращает (utf16_chars, words) текущего содержимого Google Документа."""
+        resp = await self._docs_request("GET", f"/documents/{doc_id}")
+        payload = resp.json()
+        full_text, utf16_len = _extract_google_doc_text(payload)
+        word_count = len(full_text.split())
+        return utf16_len, word_count
+
+    async def _append_text_to_doc(self, doc_id: str, text: str) -> None:
+        """Последовательно дописывает текст в конец тела Google Документа."""
+        for chunk in _split_text_chunks(text, GOOGLE_DOC_INSERT_CHUNK_CHARS):
+            if not chunk:
+                continue
+            await self._docs_request(
+                "POST",
+                f"/documents/{doc_id}:batchUpdate",
+                json_data={
+                    "requests": [
+                        {
+                            "insertText": {
+                                "text": chunk,
+                                "endOfSegmentLocation": {"segmentId": ""},
+                            }
+                        }
+                    ]
+                },
+            )
+
+    @staticmethod
+    def live_doc_name_for_part(username: str, part_number: int) -> str:
+        clean_name = username.lstrip("@").strip() or "chat"
+        return f"{clean_name}_live" if part_number <= 1 else f"{clean_name}_live_part{part_number}"
+
+    @staticmethod
+    def live_doc_url(doc_id: str, web_view_link: Optional[str] = None) -> str:
+        return web_view_link or f"https://docs.google.com/document/d/{doc_id}/edit"
+
+    async def _create_live_doc_in_folder(
+        self,
+        *,
+        chat_folder_id: str,
+        doc_name: str,
+        header_text: str,
+        part_number: int,
+    ) -> GDriveLiveDoc:
+        """Создаёт нативный Google Документ в папке чата и записывает в него шапку."""
+        create_resp = await self._drive_request(
+            "POST",
+            f"{GOOGLE_DRIVE_API_BASE}/files",
+            params={"fields": "id, name, webViewLink"},
+            json_data={
+                "name": doc_name,
+                "mimeType": GOOGLE_DOC_MIME,
+                "parents": [chat_folder_id],
+            },
+        )
+        created = create_resp.json()
+        doc_id = str(created.get("id") or "").strip()
+        if not doc_id:
+            raise GDriveApiError("Google Drive не вернул ID созданного Google Документа.")
+        doc_url = self.live_doc_url(doc_id, created.get("webViewLink"))
+        try:
+            if header_text:
+                await self._append_text_to_doc(doc_id, header_text)
+        except Exception:
+            try:
+                await self._drive_request(
+                    "PATCH",
+                    f"{GOOGLE_DRIVE_API_BASE}/files/{doc_id}",
+                    json_data={"trashed": True},
+                    expected_statuses=(200, 204, 404),
+                )
+            except Exception:
+                pass
+            raise
+
+        hdr_chars = _google_doc_char_len(header_text) + 1
+        hdr_words = len(header_text.split())
+        return GDriveLiveDoc(
+            file_id=doc_id,
+            name=str(created.get("name") or doc_name),
+            url=doc_url,
+            part_number=part_number,
+            created=True,
+            doc_chars=hdr_chars,
+            doc_words=hdr_words,
+        )
+
+    async def create_initial_live_doc(
+        self,
+        *,
+        username: str,
+        title: str,
+        baseline_msg_id: int = 0,
+        part_number: int = 1,
+        prev_doc_name: str = "",
+    ) -> GDriveLiveSyncResult:
+        """Создаёт стартовый (или новый) live Google Документ в папке чата на Диске."""
+        clean_name = username.lstrip("@").strip() or "chat"
+        root_meta = await self.ensure_root_folder()
+        root_id = str(root_meta["id"])
+        root_name = str(root_meta.get("name") or self.cfg.GOOGLE_DRIVE_FOLDER_NAME)
+        root_url = self._folder_url(root_id, root_meta.get("webViewLink"))
+
+        chat_folder_meta = await self.ensure_chat_subfolder(root_id, clean_name)
+        chat_folder_id = str(chat_folder_meta["id"])
+        chat_folder_url = self._folder_url(chat_folder_id, chat_folder_meta.get("webViewLink"))
+
+        doc_name = self.live_doc_name_for_part(clean_name, part_number)
+        header_text = render_live_doc_header(
+            clean_name,
+            title,
+            part_number=part_number,
+            baseline_msg_id=baseline_msg_id,
+            prev_doc_name=prev_doc_name,
+        )
+        doc_info = await self._create_live_doc_in_folder(
+            chat_folder_id=chat_folder_id,
+            doc_name=doc_name,
+            header_text=header_text,
+            part_number=part_number,
+        )
+        return GDriveLiveSyncResult(
+            root_folder_id=root_id,
+            root_folder_name=root_name,
+            root_folder_url=root_url,
+            chat_folder_id=chat_folder_id,
+            chat_folder_url=chat_folder_url,
+            active_doc_id=doc_info.file_id,
+            active_doc_name=doc_info.name,
+            active_doc_url=doc_info.url,
+            active_doc_part=part_number,
+            last_committed_msg_id=baseline_msg_id,
+            appended_entries=0,
+            appended_words=0,
+            docs_touched=[doc_info],
+            active_doc_chars=doc_info.doc_chars,
+            active_doc_words=doc_info.doc_words,
+        )
+
+    async def append_entries_to_live_docs(
+        self,
+        *,
+        username: str,
+        title: str,
+        entries: List[LiveDocEntry],
+        current_doc_id: Optional[str],
+        current_doc_name: Optional[str] = None,
+        current_doc_url: Optional[str] = None,
+        current_doc_part: int = 1,
+        prev_last_msg_id: int = 0,
+        max_chars: Optional[int] = None,
+        max_words: Optional[int] = None,
+        on_doc_committed: Optional[Callable[[GDriveLiveDoc, int], Any]] = None,
+    ) -> GDriveLiveSyncResult:
+        """Дописывает новые сообщения в активный Google Документ и ротирует его при переполнении."""
+        clean_name = username.lstrip("@").strip() or "chat"
+        char_limit = max_chars if max_chars is not None else self.cfg.GOOGLE_DOC_MAX_CHARS
+        word_limit = max_words if max_words is not None else self.cfg.GOOGLE_DOC_MAX_WORDS
+
+        root_meta = await self.ensure_root_folder()
+        root_id = str(root_meta["id"])
+        root_name = str(root_meta.get("name") or self.cfg.GOOGLE_DRIVE_FOLDER_NAME)
+        root_url = self._folder_url(root_id, root_meta.get("webViewLink"))
+
+        chat_folder_meta = await self.ensure_chat_subfolder(root_id, clean_name)
+        chat_folder_id = str(chat_folder_meta["id"])
+        chat_folder_url = self._folder_url(chat_folder_id, chat_folder_meta.get("webViewLink"))
+
+        async def _notify_commit(doc_info: GDriveLiveDoc, committed_id: int) -> None:
+            if on_doc_committed is None:
+                return
+            res = on_doc_committed(doc_info, committed_id)
+            if inspect.isawaitable(res):
+                await res
+
+        docs_touched: List[GDriveLiveDoc] = []
+        active_part = max(1, int(current_doc_part or 1))
+        active_doc: Optional[GDriveLiveDoc] = None
+        last_committed_id = int(prev_last_msg_id or 0)
+
+        if current_doc_id:
+            meta = await self._get_file_metadata(
+                current_doc_id,
+                fields="id, name, trashed, mimeType, webViewLink",
+            )
+            if meta and not meta.get("trashed") and meta.get("mimeType") == GOOGLE_DOC_MIME:
+                doc_chars, doc_words = await self._get_live_doc_metrics(str(meta["id"]))
+                active_doc = GDriveLiveDoc(
+                    file_id=str(meta["id"]),
+                    name=str(meta.get("name") or current_doc_name or self.live_doc_name_for_part(clean_name, active_part)),
+                    url=self.live_doc_url(str(meta["id"]), meta.get("webViewLink") or current_doc_url),
+                    part_number=active_part,
+                    created=False,
+                    doc_chars=doc_chars,
+                    doc_words=doc_words,
+                )
+            else:
+                # Предыдущий live-документ был удалён/перемещён в корзину — создаём новый том.
+                active_part = active_part + 1
+
+        if active_doc is None:
+            next_name = self.live_doc_name_for_part(clean_name, active_part)
+            header_text = render_live_doc_header(
+                clean_name,
+                title,
+                part_number=active_part,
+                baseline_msg_id=last_committed_id,
+                prev_doc_name=current_doc_name or "",
+            )
+            active_doc = await self._create_live_doc_in_folder(
+                chat_folder_id=chat_folder_id,
+                doc_name=next_name,
+                header_text=header_text,
+                part_number=active_part,
+            )
+            docs_touched.append(active_doc)
+            await _notify_commit(active_doc, last_committed_id)
+
+        remaining = list(entries)
+        total_appended = 0
+        total_words = 0
+
+        while remaining:
+            batch: List[LiveDocEntry] = []
+            batch_chars = 0
+            batch_words = 0
+            just_created_empty = active_doc.created and active_doc.added_entries == 0
+
+            for entry in remaining:
+                e_chars = _google_doc_char_len(entry.text)
+                e_words = entry.word_count
+                next_chars = active_doc.doc_chars + batch_chars + e_chars
+                next_words = active_doc.doc_words + batch_words + e_words
+
+                exceeds_soft = (next_chars > char_limit) or (next_words > word_limit)
+                exceeds_hard = next_chars > GOOGLE_DOC_HARD_CHAR_CAP
+                if exceeds_hard or (exceeds_soft and (batch or not just_created_empty)):
+                    break
+
+                batch.append(entry)
+                batch_chars += e_chars
+                batch_words += e_words
+
+            if batch:
+                chunk_text = "".join(e.text for e in batch)
+                await self._append_text_to_doc(active_doc.file_id, chunk_text)
+                active_doc.doc_chars += batch_chars
+                active_doc.doc_words += batch_words
+                active_doc.added_entries += len(batch)
+                active_doc.added_chars += batch_chars
+                active_doc.added_words += batch_words
+                if active_doc.first_msg_id == 0:
+                    active_doc.first_msg_id = batch[0].msg_id
+                active_doc.last_msg_id = batch[-1].msg_id
+
+                if not any(d.file_id == active_doc.file_id for d in docs_touched):
+                    docs_touched.append(active_doc)
+
+                last_committed_id = batch[-1].msg_id
+                total_appended += len(batch)
+                total_words += batch_words
+                remaining = remaining[len(batch) :]
+                await _notify_commit(active_doc, last_committed_id)
+
+            if remaining:
+                prev_name = active_doc.name
+                active_part += 1
+                next_name = self.live_doc_name_for_part(clean_name, active_part)
+                header_text = render_live_doc_header(
+                    clean_name,
+                    title,
+                    part_number=active_part,
+                    baseline_msg_id=last_committed_id,
+                    prev_doc_name=prev_name,
+                )
+                active_doc = await self._create_live_doc_in_folder(
+                    chat_folder_id=chat_folder_id,
+                    doc_name=next_name,
+                    header_text=header_text,
+                    part_number=active_part,
+                )
+                docs_touched.append(active_doc)
+                await _notify_commit(active_doc, last_committed_id)
+
+        if not docs_touched:
+            docs_touched.append(active_doc)
+
+        return GDriveLiveSyncResult(
+            root_folder_id=root_id,
+            root_folder_name=root_name,
+            root_folder_url=root_url,
+            chat_folder_id=chat_folder_id,
+            chat_folder_url=chat_folder_url,
+            active_doc_id=active_doc.file_id,
+            active_doc_name=active_doc.name,
+            active_doc_url=active_doc.url,
+            active_doc_part=active_part,
+            last_committed_msg_id=last_committed_id,
+            appended_entries=total_appended,
+            appended_words=total_words,
+            docs_touched=docs_touched,
+            active_doc_chars=active_doc.doc_chars,
+            active_doc_words=active_doc.doc_words,
+        )
 
     async def sync_chat_markdown_files(
         self,

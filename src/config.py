@@ -104,6 +104,8 @@ class BotConfig:
 
     NOTEBOOKLM_MAX_WORDS: int = 350_000
     NOTEBOOKLM_MAX_BYTES: int = 30 * 1024 * 1024  # 30 MiB (безопасно для NotebookLM и загрузки в Drive)
+    GOOGLE_DOC_MAX_CHARS: int = 900_000  # Безопасно ниже жёсткого лимита Google Docs API (~1.02M символов)
+    GOOGLE_DOC_MAX_WORDS: int = 400_000  # Безопасно ниже лимита NotebookLM (500k слов на один источник)
 
     BOT_MODE: str = ""
     WEBHOOK_URL: str = ""
@@ -158,6 +160,12 @@ class BotConfig:
             NOTEBOOKLM_MAX_WORDS=max(1_000, _parse_int(os.getenv("NOTEBOOKLM_MAX_WORDS", ""), 350_000)),
             NOTEBOOKLM_MAX_BYTES=max(
                 100_000, _parse_int(os.getenv("NOTEBOOKLM_MAX_BYTES", ""), 30 * 1024 * 1024)
+            ),
+            GOOGLE_DOC_MAX_CHARS=max(
+                100, _parse_int(os.getenv("GOOGLE_DOC_MAX_CHARS", ""), 900_000)
+            ),
+            GOOGLE_DOC_MAX_WORDS=max(
+                100, _parse_int(os.getenv("GOOGLE_DOC_MAX_WORDS", ""), 400_000)
             ),
             BOT_MODE=os.getenv("BOT_MODE", "").strip().lower(),
             WEBHOOK_URL=os.getenv("WEBHOOK_URL", "").strip(),

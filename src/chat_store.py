@@ -163,6 +163,12 @@ class ChatListStore:
             "last_sync_at": None,
             "total_messages": None,
             "last_message_id": 0,
+            "archive_exported_last_id": 0,
+            "live_doc_id": None,
+            "live_doc_url": None,
+            "live_doc_name": None,
+            "live_doc_part": 0,
+            "live_doc_last_id": 0,
         }
         archive_path = self.archive_dir / f"{norm}.json"
         if archive_path.exists():
@@ -190,6 +196,45 @@ class ChatListStore:
         if delete_archive:
             (self.archive_dir / f"{norm}.json").unlink(missing_ok=True)
         return norm, removed
+
+    def update_live_doc_state(
+        self,
+        username: str,
+        *,
+        archive_exported_last_id: Optional[int] = None,
+        live_doc_id: Optional[str] = None,
+        live_doc_url: Optional[str] = None,
+        live_doc_name: Optional[str] = None,
+        live_doc_part: Optional[int] = None,
+        live_doc_last_id: Optional[int] = None,
+    ) -> None:
+        """Атомарно обновляет состояние live Google Doc и экспортированного архива для чата."""
+        norm = clean_chat_reference(username)
+        data = self._load_raw()
+        chats = list(data.get("chats", []))
+        updated = False
+        for item in chats:
+            if item.get("username") != norm:
+                continue
+            if archive_exported_last_id is not None:
+                prev_arch = int(item.get("archive_exported_last_id") or 0)
+                item["archive_exported_last_id"] = max(prev_arch, int(archive_exported_last_id))
+            if live_doc_id is not None:
+                item["live_doc_id"] = str(live_doc_id)
+            if live_doc_url is not None:
+                item["live_doc_url"] = str(live_doc_url)
+            if live_doc_name is not None:
+                item["live_doc_name"] = str(live_doc_name)
+            if live_doc_part is not None:
+                item["live_doc_part"] = int(live_doc_part)
+            if live_doc_last_id is not None:
+                prev_live = int(item.get("live_doc_last_id") or 0)
+                item["live_doc_last_id"] = max(prev_live, int(live_doc_last_id))
+            updated = True
+            break
+        if updated:
+            data["chats"] = chats
+            _atomic_write_json(self.list_path, data)
 
     def update_chat_stats(self, username: str, sync_result: Dict[str, Any]) -> None:
         norm = clean_chat_reference(username)
