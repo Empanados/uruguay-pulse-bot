@@ -1009,6 +1009,76 @@ class TestGoogleDriveAndScheduler(unittest.TestCase):
             self.assertIn("чатов: 1/1", summary)
             self.assertTrue(any("Автовыгрузка по расписанию" in m["text"] for m in fake_bot.sent_messages))
 
+    def test_gdrive_panel_and_guide_views(self):
+        unconfigured_text, unconfigured_kb = bot.build_gdrive_panel_view(
+            bot.GDriveStatus(configured=False, authorized=False)
+        )
+        self.assertIn("GOOGLE_CLIENT_ID", unconfigured_text)
+        self.assertIn("GOOGLE_CLIENT_SECRET", unconfigured_text)
+        self.assertIn("Desktop app", unconfigured_text)
+        self.assertIn("In production", unconfigured_text)
+        unconf_cbs = [btn.callback_data for row in unconfigured_kb.inline_keyboard for btn in row if btn.callback_data]
+        self.assertIn("gd:guide:1", unconf_cbs)
+        self.assertIn("menu:gdrive", unconf_cbs)
+
+        unauth_text, unauth_kb = bot.build_gdrive_panel_view(
+            bot.GDriveStatus(configured=True, authorized=False, error="invalid_grant")
+        )
+        self.assertIn("drive.file", unauth_text)
+        self.assertIn("http://localhost/?code=...", unauth_text)
+        unauth_cbs = [btn.callback_data for row in unauth_kb.inline_keyboard for btn in row if btn.callback_data]
+        self.assertIn("gd:connect", unauth_cbs)
+        self.assertIn("gd:guide:4", unauth_cbs)
+
+        auth_text, auth_kb = bot.build_gdrive_panel_view(
+            bot.GDriveStatus(
+                configured=True,
+                authorized=True,
+                owner_email="me@example.com",
+                root_folder_name="tg-sum-bot",
+                root_folder_url="https://drive.google.com/drive/folders/root1",
+            )
+        )
+        self.assertIn("me@example.com", auth_text)
+        self.assertIn("chats", auth_text)
+        auth_cbs = [btn.callback_data for row in auth_kb.inline_keyboard for btn in row if btn.callback_data]
+        self.assertIn("gd:guide:4", auth_cbs)
+        self.assertIn("gd:check_folder", auth_cbs)
+
+        combined_guide_text = []
+        for step in (1, 2, 3, 4):
+            text, kb = bot.build_gdrive_guide_view(step, folder_name="tg-sum-bot")
+            self.assertLess(len(text), 4096)
+            self.assertIn(f"Шаг {step} из 4", text)
+            combined_guide_text.append(text)
+            cbs = [btn.callback_data for row in kb.inline_keyboard for btn in row if btn.callback_data]
+            self.assertIn("menu:gdrive", cbs)
+            if step > 1:
+                self.assertIn(f"gd:guide:{step - 1}", cbs)
+            if step < 4:
+                self.assertIn(f"gd:guide:{step + 1}", cbs)
+
+        full_guide = "\n".join(combined_guide_text)
+        for token in (
+            "Google Drive API",
+            "In production",
+            "Desktop app",
+            "GOOGLE_CLIENT_ID",
+            "GOOGLE_CLIENT_SECRET",
+            "http://localhost/?code=...",
+            "drive.file",
+            "chats",
+        ):
+            self.assertIn(token, full_guide)
+
+        # Fallback out-of-range step clamps safely to step 1
+        fallback_text, _ = bot.build_gdrive_guide_view(99)
+        self.assertIn("Шаг 1 из 4", fallback_text)
+
+        setup_kb = bot._build_error_action_keyboard("gdrive_setup")
+        self.assertIsNotNone(setup_kb)
+        self.assertEqual(setup_kb.inline_keyboard[0][0].callback_data, "gd:guide:1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -310,7 +310,7 @@ def build_main_menu_text(
 
     gd_status = active_gdrive.get_cached_status()
     if not gd_status.configured:
-        gd_line = "🔴 Google Диск не настроен (нет <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>)"
+        gd_line = "🔴 Google Диск не настроен — откройте <b>☁️ Google Диск</b> для пошаговой инструкции"
     elif gd_status.authorized:
         folder_name = html.escape(gd_status.root_folder_name or cfg.GOOGLE_DRIVE_FOLDER_NAME)
         if gd_status.root_folder_url:
@@ -410,23 +410,47 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
 
 
 def build_gdrive_panel_view(status: GDriveStatus) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит экран настроек Google Диска с понятной подсказкой под текущее состояние."""
+    folder_raw = status.root_folder_name or cfg.GOOGLE_DRIVE_FOLDER_NAME
+    folder_safe = html.escape(folder_raw)
+
     if not status.configured:
         text = (
-            "🔴 <b>Google Диск не настроен</b>\n\n"
-            "Задайте переменные окружения <code>GOOGLE_CLIENT_ID</code> и "
-            "<code>GOOGLE_CLIENT_SECRET</code> (Desktop OAuth client из Google Cloud Console)."
+            "🔴 <b>Google Диск пока не подключён к серверу</b>\n\n"
+            "Бот ещё не видит переменные окружения <code>GOOGLE_CLIENT_ID</code> и "
+            "<code>GOOGLE_CLIENT_SECRET</code>.\n"
+            "Их нужно один раз создать в Google Cloud Console и добавить в Railway:\n\n"
+            "1️⃣ Включить <b>Google Drive API</b> в личном Google Cloud проекте\n"
+            "2️⃣ Настроить <b>OAuth consent screen / Audience</b> (External → <b>In production</b>, "
+            "чтобы доступ не отключался через 7 дней)\n"
+            "3️⃣ Создать OAuth Client с типом <b>Desktop app</b> и добавить "
+            "<code>GOOGLE_CLIENT_ID</code> + <code>GOOGLE_CLIENT_SECRET</code> в <b>Railway → Variables</b>\n"
+            "4️⃣ Дождаться перезапуска (~1 мин), вернуться сюда и войти в Google\n\n"
+            "👇 Нажмите на инструкцию ниже — там есть прямые ссылки и каждый клик разобран по шагам:"
         )
         kb = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")]]
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📖 Пошаговая инструкция (шаг 1 из 4)", callback_data="gd:guide:1")],
+                [
+                    InlineKeyboardButton(
+                        text="🔗 Google Cloud Credentials",
+                        url="https://console.cloud.google.com/apis/credentials",
+                    ),
+                    InlineKeyboardButton(text="🔗 Railway", url="https://railway.app/dashboard"),
+                ],
+                [
+                    InlineKeyboardButton(text="🔄 Проверить переменные", callback_data="menu:gdrive"),
+                    InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh"),
+                ],
+            ]
         )
         return text, kb
 
     if status.authorized and not status.error:
-        folder_name = html.escape(status.root_folder_name or cfg.GOOGLE_DRIVE_FOLDER_NAME)
         folder_link = (
-            f'<a href="{html.escape(status.root_folder_url)}">{folder_name}</a>'
+            f'<a href="{html.escape(status.root_folder_url)}">{folder_safe}</a>'
             if status.root_folder_url
-            else f"<code>{folder_name}</code>"
+            else f"<code>{folder_safe}</code>"
         )
         email_line = f"\n• Аккаунт: <code>{html.escape(status.owner_email)}</code>" if status.owner_email else ""
         text = (
@@ -442,6 +466,7 @@ def build_gdrive_panel_view(status: GDriveStatus) -> tuple[str, InlineKeyboardMa
             inline_keyboard=[
                 [InlineKeyboardButton(text="📂 Проверить / создать папку", callback_data="gd:check_folder")],
                 [InlineKeyboardButton(text="🔄 Переподключить Google", callback_data="gd:connect")],
+                [InlineKeyboardButton(text="📖 Подсказка (папка chats / OAuth)", callback_data="gd:guide:4")],
                 [InlineKeyboardButton(text="🚪 Отключить Google Диск", callback_data="gd:logout")],
                 [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")],
             ]
@@ -454,16 +479,146 @@ def build_gdrive_panel_view(status: GDriveStatus) -> tuple[str, InlineKeyboardMa
         f"{err_hint}\n"
         "Все выгруженные <code>.md</code> файлы сохраняются прямо на ваш Google Диск "
         "в отдельные подпапки по каждому чату (в переписку Telegram файлы не отправляются).\n\n"
-        "Используется безопасное разрешение <code>drive.file</code>: бот не имеет доступа к остальным "
-        "файлам на вашем Диске и работает только со своей папкой."
+        "Используется безопасное разрешение <code>drive.file</code>: бот не видит остальные файлы на вашем Диске.\n\n"
+        "<b>Как подключиться:</b>\n"
+        "1. Нажмите <b>🔐 Подключить Google Диск</b> и откройте ссылку в браузере.\n"
+        "2. На предупреждении «Приложение не проверено» нажмите <b>Дополнительно → Перейти</b> и поставьте галочку <code>drive.file</code>.\n"
+        "3. Браузер откроет <code>http://localhost/?code=...</code> с ошибкой сайта — <b>это нормально</b>: "
+        "скопируйте <b>всю ссылку</b> из адресной строки и пришлите сюда."
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🔐 Подключить Google Диск", callback_data="gd:connect")],
+            [InlineKeyboardButton(text="📖 Подробная инструкция (шаги 1–4)", callback_data="gd:guide:4")],
             [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")],
         ]
     )
     return text, kb
+
+
+def build_gdrive_guide_view(
+    step: int = 1,
+    folder_name: Optional[str] = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит интерактивный пошаговый гайд (шаги 1–4) по настройке Google Диска."""
+    normalized_step = step if 1 <= step <= 4 else 1
+    safe_folder = html.escape(folder_name or cfg.GOOGLE_DRIVE_FOLDER_NAME)
+
+    steps: Dict[int, tuple[str, List[List[InlineKeyboardButton]]]] = {
+        1: (
+            "📖 <b>Инструкция Google Диск — Шаг 1 из 4</b>\n"
+            "<b>Проект в Google Cloud и включение Drive API</b>\n\n"
+            "1. Откройте Google Cloud Console под <b>вашим личным Google-аккаунтом</b> "
+            "(тем же, где находится ваш Google Диск).\n"
+            "2. Вверху слева нажмите на выбор проекта → <b>New Project</b> → введите имя "
+            "(например, <code>tg-sum-bot</code>) → <b>Create</b>.\n"
+            "   <i>(Банковская карта и биллинг НЕ нужны — для Drive API всё бесплатно.)</i>\n"
+            "3. Убедитесь, что новый проект выбран вверху, перейдите по кнопке ниже и нажмите "
+            "синюю кнопку <b>Enable</b> (Включить) для <b>Google Drive API</b>.\n\n"
+            "Когда увидите статус <i>API Enabled / Manage</i> — переходите к Шагу 2.",
+            [
+                [
+                    InlineKeyboardButton(
+                        text="🔗 1. Включить Google Drive API",
+                        url="https://console.cloud.google.com/apis/library/drive.googleapis.com",
+                    )
+                ]
+            ],
+        ),
+        2: (
+            "📖 <b>Инструкция Google Диск — Шаг 2 из 4</b>\n"
+            "<b>Экран доступа и защита от 7-дневного сброса</b>\n\n"
+            "1. Откройте по кнопке ниже экран согласия (<b>Google Auth Platform → Overview / Audience</b> "
+            "или <b>APIs &amp; Services → OAuth consent screen</b>).\n"
+            "2. Если просит создать конфигурацию (<b>Get started</b>):\n"
+            "   • App name: <code>tg-sum-bot</code>\n"
+            "   • User support email: выберите ваш email\n"
+            "   • Audience: выберите <b>External</b> → укажите ваш email в контактах → Save / Create.\n"
+            "3. <b>ВАЖНО (чтобы токен не отключался каждые 7 дней):</b>\n"
+            "   Откройте вкладку <b>Audience</b> → посмотрите <i>Publishing status</i>. "
+            "Если там <b>Testing</b> — нажмите <b>Publish App</b> и переведите в <b>In production</b>.\n\n"
+            "<i>Проходить проверку Google (Verification) НЕ нужно — для одного личного аккаунта достаточно In production.</i>",
+            [
+                [
+                    InlineKeyboardButton(
+                        text="🔗 2. Открыть Audience / Экран согласия",
+                        url="https://console.cloud.google.com/apis/credentials/consent",
+                    )
+                ]
+            ],
+        ),
+        3: (
+            "📖 <b>Инструкция Google Диск — Шаг 3 из 4</b>\n"
+            "<b>Ключи Desktop app и переменные в Railway</b>\n\n"
+            "1. Откройте <b>Credentials</b> (или <b>Google Auth Platform → Clients</b>) → "
+            "<b>+ Create Credentials → OAuth client ID</b> (либо <b>+ Create Client</b>).\n"
+            "2. В поле <b>Application type</b> обязательно выберите <b>Desktop app</b>!\n"
+            "   <i>(НЕ Web application — иначе вход через localhost выдаст ошибку redirect_uri_mismatch.)</i>\n"
+            "3. Name: любое (например <code>tg-sum-bot</code>) → <b>Create</b>.\n"
+            "4. Скопируйте оба значения (если секрет не показался сразу — откройте созданный клиент в списке):\n"
+            "   • <code>GOOGLE_CLIENT_ID</code> = <i>Client ID (...apps.googleusercontent.com)</i>\n"
+            "   • <code>GOOGLE_CLIENT_SECRET</code> = <i>Client secret (GOCSPX-...)</i>\n"
+            "5. В <b>Railway → ваш сервис → Variables</b> добавьте обе переменные с этими точными именами, "
+            "нажмите <b>Deploy / Apply changes</b> и через ~1 мин проверьте статус кнопкой ниже.",
+            [
+                [
+                    InlineKeyboardButton(
+                        text="🔗 3. Google Cloud Credentials",
+                        url="https://console.cloud.google.com/apis/credentials",
+                    ),
+                    InlineKeyboardButton(text="🔗 Railway Dashboard", url="https://railway.app/dashboard"),
+                ],
+                [InlineKeyboardButton(text="🔄 Проверить переменные в боте", callback_data="menu:gdrive")],
+            ],
+        ),
+        4: (
+            "📖 <b>Инструкция Google Диск — Шаг 4 из 4</b>\n"
+            "<b>Вход в Telegram и перенос папки в chats</b>\n\n"
+            "1. Откройте панель Google Диска кнопкой ниже и нажмите <b>🔐 Подключить Google Диск</b>.\n"
+            "2. Перейдите по ссылке входа и выберите ваш личный Google-аккаунт.\n"
+            "3. <b>Если появится «Google hasn't verified this app» / «Приложение не проверено»:</b>\n"
+            "   нажмите <b>Advanced</b> (Дополнительно) → <b>Go to ... (unsafe)</b>.\n"
+            "4. На экране прав <b>поставьте галочку</b> доступа к файлам приложения "
+            "(<code>drive.file</code>) и нажмите <b>Continue</b>.\n"
+            "5. Браузер откроет <code>http://localhost/?code=...</code> с ошибкой подключения "
+            "(<code>ERR_CONNECTION_REFUSED</code>) — <b>это нормально!</b>\n"
+            "   Скопируйте <b>всю ссылку из адресной строки</b> (на телефоне нажмите на адресную строку и "
+            "«Копировать», даже если видно только <code>localhost</code>) и отправьте боту.\n\n"
+            f"📂 <b>Как положить в chats:</b> бот создаст папку <code>{safe_folder}</code> "
+            f"(внутри <code>{safe_folder}/&lt;чат&gt;/&lt;чат&gt;.md</code>). После подключения перетащите "
+            f"папку <code>{safe_folder}</code> внутрь вашей <b>chats</b> на Диске — привязка по ID сохранится!",
+            [],
+        ),
+    }
+
+    text, step_rows = steps[normalized_step]
+    rows: List[List[InlineKeyboardButton]] = list(step_rows)
+
+    nav_row: List[InlineKeyboardButton] = []
+    if normalized_step > 1:
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"⬅️ Шаг {normalized_step - 1}",
+                callback_data=f"gd:guide:{normalized_step - 1}",
+            )
+        )
+    if normalized_step < 4:
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"Шаг {normalized_step + 1} ➡️",
+                callback_data=f"gd:guide:{normalized_step + 1}",
+            )
+        )
+    if nav_row:
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(text="☁️ Панель Google Диска", callback_data="menu:gdrive"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="menu:refresh"),
+        ]
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKeyboardMarkup]:
@@ -726,6 +881,10 @@ def _build_error_action_keyboard(error_type: str) -> Optional[InlineKeyboardMark
         return InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="🔑 Войти в Telegram", callback_data="menu:auth")]]
         )
+    if error_type == "gdrive_setup":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="📖 Как настроить Google Диск", callback_data="gd:guide:1")]]
+        )
     if error_type == "gdrive_auth":
         return InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="☁️ Подключить Google Диск", callback_data="menu:gdrive")]]
@@ -836,9 +995,9 @@ async def _sync_one_chat_pipeline(
         return ChatSyncOutcome(
             ok=False,
             username=username,
-            error="Google Диск не настроен (нет GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).",
+            error="Google Диск не настроен (нет GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET). Откройте /gdrive для инструкции.",
             fatal_auth=True,
-            error_type="gdrive_auth",
+            error_type="gdrive_setup",
         )
     if not gm.has_authorized_token():
         return ChatSyncOutcome(
@@ -948,7 +1107,9 @@ async def perform_single_download(
         await send_safe_message(
             bot,
             tg_chat_id,
-            "🔴 Google Диск не настроен (нет <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>).",
+            "🔴 Google Диск не настроен (нет <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>).\n"
+            "Откройте /gdrive или нажмите кнопку ниже — внутри есть пошаговая инструкция.",
+            reply_markup=_build_error_action_keyboard("gdrive_setup"),
         )
         return False
     if not gm.has_authorized_token():
@@ -1054,7 +1215,9 @@ async def perform_batch_sync(
         if not gm.has_credentials():
             await _broadcast_error(
                 f"❌ <b>{html.escape(trigger_label)}</b>: Google Диск не настроен "
-                "(нет <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>)."
+                "(нет <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>).\n"
+                "Откройте /gdrive или нажмите кнопку ниже для пошаговой настройки.",
+                err_type="gdrive_setup",
             )
             return "error", "Google Диск не настроен"
 
@@ -1516,6 +1679,24 @@ async def cb_menu_gdrive(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("gd:guide:"))
+async def cb_gdrive_guide(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    raw_step = (callback.data or "").removeprefix("gd:guide:")
+    try:
+        step = int(raw_step)
+    except ValueError:
+        step = 1
+    if callback.message:
+        text, markup = build_gdrive_guide_view(step)
+        await _safe_edit_text(callback.message, text, reply_markup=markup)
+    await callback.answer()
+
+
 @router.callback_query(F.data == "gd:connect")
 async def cb_gdrive_connect(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
@@ -1539,13 +1720,17 @@ async def cb_gdrive_connect(callback: CallbackQuery, state: FSMContext) -> None:
         await send_safe_message(
             callback.message.bot,
             callback.message.chat.id,
-            "🔐 <b>Подключение Google Диска</b>\n\n"
-            "1. Нажмите <b>🔗 Открыть вход Google</b> и подтвердите доступ <code>drive.file</code>.\n"
-            "   <i>(Если появится экран «Приложение не проверено Google», нажмите «Дополнительно → Перейти».)</i>\n"
-            "2. После согласия браузер откроет страницу <code>localhost</code> с ошибкой подключения — "
-            "<b>это нормально</b>.\n"
-            "3. Скопируйте <b>полную ссылку из адресной строки</b> (<code>http://localhost/?code=...</code>) "
-            "и отправьте её сюда (сообщение будет сразу удалено).",
+            "🔐 <b>Подключение Google Диска — пошагово</b>\n\n"
+            "1. Нажмите <b>🔗 Открыть вход Google</b> и выберите ваш личный Google-аккаунт.\n"
+            "2. Если появится экран <i>«Google hasn't verified this app / Приложение не проверено»</i>:\n"
+            "   нажмите <b>Advanced</b> (Дополнительно) → <b>Go to ... (unsafe)</b>.\n"
+            "3. На экране разрешений обязательно <b>поставьте галочку</b> доступа к файлам приложения "
+            "(<code>drive.file</code>) и нажмите <b>Continue</b>.\n"
+            "4. Браузер перейдёт на <code>http://localhost/?code=...</code> и покажет ошибку подключения "
+            "(<code>ERR_CONNECTION_REFUSED</code> / «Не удаётся получить доступ к сайту») — <b>это нормально!</b>\n"
+            "5. Нажмите на адресную строку браузера, скопируйте <b>всю ссылку целиком</b> "
+            "(на телефоне нажмите «Копировать», даже если видно только <code>localhost</code>) "
+            "и отправьте её ответным сообщением сюда — сообщение с кодом сразу удалится.",
             reply_markup=kb,
         )
     await callback.answer()
@@ -2243,10 +2428,17 @@ async def fsm_gdrive_oauth_code(message: Message, state: FSMContext) -> None:
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🔄 Запросить новую ссылку", callback_data="gd:connect")],
+                [InlineKeyboardButton(text="📖 Подробная инструкция", callback_data="gd:guide:4")],
                 [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")],
             ]
         )
-        msg_text = f"❌ Не удалось подключить Google Диск:\n{err}\n\nПопробуйте вставить ссылку ещё раз или отправьте /cancel."
+        msg_text = (
+            f"❌ Не удалось подключить Google Диск:\n{err}\n\n"
+            "💡 Убедитесь, что:\n"
+            "• вставили <b>всю ссылку целиком</b> (<code>http://localhost/?code=...</code>), а не слово <code>localhost</code>;\n"
+            "• в Google Cloud тип клиента — <b>Desktop app</b>, а статус Audience — <b>In production</b>.\n\n"
+            "Попробуйте вставить ссылку ещё раз, запросите новую или отправьте /cancel."
+        )
         if wait_msg is not None:
             await _safe_edit_text(wait_msg, msg_text, reply_markup=kb)
         else:
