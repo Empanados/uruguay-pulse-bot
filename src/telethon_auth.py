@@ -1,0 +1,400 @@
+import asyncio
+from dataclasses import dataclass
+import io
+import os
+from pathlib import Path
+import re
+import tempfile
+from typing import Any, Callable, Dict, Optional, Tuple
+
+import segno
+
+from src.chat_downloader import sync_single_chat
+from src.config import BotConfig
+
+
+class TelethonNotConfiguredError(RuntimeError):
+    """Не заданы TG_API_ID или TG_API_HASH."""
+
+
+class TelethonNotAuthorizedError(RuntimeError):
+    """Пользовательская сессия Telethon не авторизована."""
+
+
+class PendingAuthNotFoundError(RuntimeError):
+    """Активный процесс авторизации не найден или истёк."""
+
+
+@dataclass
+class AuthStatus:
+    configured_creds: bool
+    has_session: bool
+    authorized: bool
+    source: str = "none"  # "file" | "env" | "none"
+    user_id: Optional[int] = None
+    username: Optional[str] = None
+    full_name: Optional[str] = None
+    phone: Optional[str] = None
+    error: Optional[str] = None
+
+
+@dataclass
+class PendingAuthSession:
+    user_id: int
+    mode: str  # "phone" | "qr"
+    client: Any
+    phone: str = ""
+    phone_code_hash: str = ""
+    qr_login: Any = None
+    needs_2fa: bool = False
+
+
+def render_qr_png(url: str) -> bytes:
+    """Рендерит QR-код в PNG байты в памяти без тяжёлых внешних зависимостей."""
+    buf = io.BytesIO()
+    segno.make(url).save(buf, kind="png", scale=10, border=4)
+    return buf.getvalue()
+
+
+def _me_to_dict(me: Any) -> Dict[str, Any]:
+    first = getattr(me, "first_name", None) or ""
+    last = getattr(me, "last_name", None) or ""
+    full_name = " ".join(p for p in (first, last) if p).strip()
+    return {
+        "user_id": getattr(me, "id", None),
+        "username": getattr(me, "username", None),
+        "full_name": full_name or getattr(me, "username", None) or str(getattr(me, "id", "")),
+        "phone": getattr(me, "phone", None),
+    }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+class TelethonManager:
+    """Управляет StringSession Telethon, интерактивным входом из бота и выгрузкой чатов."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        client_factory: Optional[Callable[[str], Any]] = None,
+    ) -> None:
+        self.config = config
+        self._client_factory = client_factory
+        self._op_lock = asyncio.Lock()
+        self._pending: Dict[int, PendingAuthSession] = {}
+
+    def has_credentials(self) -> bool:
+        return bool(self.config.TG_API_ID and self.config.TG_API_HASH)
+
+    def _require_credentials(self) -> Tuple[int, str]:
+        if not self.config.TG_API_ID or not self.config.TG_API_HASH:
+            raise TelethonNotConfiguredError(
+                "Не заданы TG_API_ID / TG_API_HASH в переменных окружения."
+            )
+        return int(self.config.TG_API_ID), self.config.TG_API_HASH
+
+    def get_session_string(self) -> Tuple[str, str]:
+        session_file = self.config.TELETHON_SESSION_FILE
+        if session_file.exists():
+            saved = session_file.read_text(encoding="utf-8").strip()
+            if saved:
+                return saved, "file"
+        if self.config.TG_SESSION_STRING:
+            return self.config.TG_SESSION_STRING.strip(), "env"
+        return "", "none"
+
+    def has_saved_session(self) -> bool:
+        session_str, _ = self.get_session_string()
+        return bool(session_str)
+
+    def save_session_string(self, session_str: str) -> None:
+        cleaned = session_str.strip()
+        if not cleaned:
+            raise ValueError("Пустая строка сессии Telethon.")
+        _atomic_write_text(self.config.TELETHON_SESSION_FILE, cleaned)
+
+    def clear_session(self) -> None:
+        self.config.TELETHON_SESSION_FILE.unlink(missing_ok=True)
+
+    def _build_client(self, session_str: str = "") -> Any:
+        if self._client_factory is not None:
+            return self._client_factory(session_str)
+
+        api_id, api_hash = self._require_credentials()
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+
+        return TelegramClient(
+            StringSession(session_str),
+            api_id,
+            api_hash,
+            device_model="tg-sum-bot",
+            system_version="Railway",
+            app_version="1.0.0",
+        )
+
+    def is_locked(self) -> bool:
+        return self._op_lock.locked()
+
+    async def check_status(self) -> AuthStatus:
+        if not self.has_credentials():
+            return AuthStatus(
+                configured_creds=False,
+                has_session=False,
+                authorized=False,
+                source="none",
+                error="Не заданы TG_API_ID / TG_API_HASH",
+            )
+
+        session_str, source = self.get_session_string()
+        if not session_str:
+            return AuthStatus(
+                configured_creds=True,
+                has_session=False,
+                authorized=False,
+                source="none",
+            )
+
+        async with self._op_lock:
+            client = self._build_client(session_str)
+            try:
+                await client.connect()
+                authorized = await client.is_user_authorized()
+                if not authorized:
+                    return AuthStatus(
+                        configured_creds=True,
+                        has_session=True,
+                        authorized=False,
+                        source=source,
+                        error="Сессия истекла или была завершена",
+                    )
+                me = await client.get_me()
+                info = _me_to_dict(me)
+                return AuthStatus(
+                    configured_creds=True,
+                    has_session=True,
+                    authorized=True,
+                    source=source,
+                    user_id=info["user_id"],
+                    username=info["username"],
+                    full_name=info["full_name"],
+                    phone=info["phone"],
+                )
+            except Exception as e:
+                return AuthStatus(
+                    configured_creds=True,
+                    has_session=True,
+                    authorized=False,
+                    source=source,
+                    error=str(e),
+                )
+            finally:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+    async def sync_chat(
+        self,
+        username: str,
+        archive_dir: Optional[Path] = None,
+        limit: Optional[int] = None,
+        progress_callback: Optional[Callable[[int, int], Any]] = None,
+    ) -> Dict[str, Any]:
+        self._require_credentials()
+        session_str, _ = self.get_session_string()
+        if not session_str:
+            raise TelethonNotAuthorizedError(
+                "Telegram-аккаунт для выгрузки не авторизован. Выполните вход через /auth."
+            )
+
+        target_dir = Path(archive_dir) if archive_dir else self.config.CHATS_ARCHIVE_DIR
+        async with self._op_lock:
+            client = self._build_client(session_str)
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    raise TelethonNotAuthorizedError(
+                        "Сессия Telegram недействительна. Выполните повторный вход через /auth."
+                    )
+                return await sync_single_chat(
+                    client=client,
+                    username=username,
+                    out_dir=target_dir,
+                    limit=limit,
+                    progress_callback=progress_callback,
+                )
+            finally:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+    async def cancel_pending_auth(self, user_id: int) -> None:
+        pending = self._pending.pop(user_id, None)
+        if pending is not None:
+            try:
+                await pending.client.disconnect()
+            except Exception:
+                pass
+
+    async def _finalize_pending_auth(self, user_id: int, pending: PendingAuthSession) -> Dict[str, Any]:
+        me = await pending.client.get_me()
+        session_str = pending.client.session.save()
+        self.save_session_string(session_str)
+        self._pending.pop(user_id, None)
+        try:
+            await pending.client.disconnect()
+        except Exception:
+            pass
+        return _me_to_dict(me)
+
+    async def start_phone_auth(self, user_id: int, raw_phone: str) -> str:
+        self._require_credentials()
+        phone = re.sub(r"[\s\-()]", "", raw_phone.strip())
+        if not phone.startswith("+"):
+            phone = f"+{phone}"
+        if not re.fullmatch(r"\+\d{7,16}", phone):
+            raise ValueError(
+                "Некорректный формат номера. Укажите номер в международном формате, например: +59899123456"
+            )
+
+        await self.cancel_pending_auth(user_id)
+        client = self._build_client("")
+        try:
+            await client.connect()
+            sent = await client.send_code_request(phone)
+        except Exception:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            raise
+
+        self._pending[user_id] = PendingAuthSession(
+            user_id=user_id,
+            mode="phone",
+            client=client,
+            phone=phone,
+            phone_code_hash=sent.phone_code_hash,
+        )
+        return phone
+
+    async def submit_phone_code(
+        self, user_id: int, raw_code: str
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        from telethon.errors import SessionPasswordNeededError
+
+        pending = self._pending.get(user_id)
+        if pending is None or pending.mode != "phone":
+            raise PendingAuthNotFoundError("Активный запрос кода не найден. Начните вход заново через /auth.")
+
+        code = re.sub(r"\D", "", raw_code)
+        if not code:
+            raise ValueError("Не удалось распознать цифры кода. Пример: 1 2 3 4 5")
+
+        try:
+            await pending.client.sign_in(
+                phone=pending.phone,
+                code=code,
+                phone_code_hash=pending.phone_code_hash,
+            )
+        except SessionPasswordNeededError:
+            pending.needs_2fa = True
+            return "2fa_required", None
+
+        info = await self._finalize_pending_auth(user_id, pending)
+        return "ok", info
+
+    async def submit_2fa_password(self, user_id: int, password: str) -> Dict[str, Any]:
+        pending = self._pending.get(user_id)
+        if pending is None or not pending.needs_2fa:
+            raise PendingAuthNotFoundError("Запрос 2FA-пароля не найден. Начните вход заново через /auth.")
+
+        await pending.client.sign_in(password=password)
+        return await self._finalize_pending_auth(user_id, pending)
+
+    async def start_qr_auth(self, user_id: int) -> Tuple[bytes, str]:
+        self._require_credentials()
+        await self.cancel_pending_auth(user_id)
+        client = self._build_client("")
+        try:
+            await client.connect()
+            qr = await client.qr_login()
+            png_bytes = render_qr_png(qr.url)
+        except Exception:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            raise
+
+        self._pending[user_id] = PendingAuthSession(
+            user_id=user_id,
+            mode="qr",
+            client=client,
+            qr_login=qr,
+        )
+        return png_bytes, qr.url
+
+    async def wait_qr_auth(
+        self, user_id: int, timeout: float = 28.0
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        from telethon.errors import SessionPasswordNeededError
+
+        pending = self._pending.get(user_id)
+        if pending is None or pending.mode != "qr" or pending.qr_login is None:
+            raise PendingAuthNotFoundError("QR-сессия не найдена. Запустите /auth заново.")
+
+        try:
+            await pending.qr_login.wait(timeout=timeout)
+        except asyncio.TimeoutError:
+            return "timeout", None
+        except SessionPasswordNeededError:
+            pending.needs_2fa = True
+            return "2fa_required", None
+
+        info = await self._finalize_pending_auth(user_id, pending)
+        return "ok", info
+
+    async def logout(self, revoke_remote: bool = False) -> bool:
+        had_file = self.config.TELETHON_SESSION_FILE.exists()
+        if revoke_remote and self.has_credentials():
+            session_str, _ = self.get_session_string()
+            if session_str:
+                async with self._op_lock:
+                    client = self._build_client(session_str)
+                    try:
+                        await client.connect()
+                        if await client.is_user_authorized():
+                            await client.log_out()
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            await client.disconnect()
+                        except Exception:
+                            pass
+        self.clear_session()
+        return had_file

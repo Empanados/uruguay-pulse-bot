@@ -1,75 +1,132 @@
 import os
-from datetime import timedelta
+from dataclasses import dataclass, field
 from pathlib import Path
-from dotenv import load_dotenv
+from typing import List, Optional
 
-load_dotenv()
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Telegram Bot settings
-TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-_raw_allowed = os.getenv("ALLOWED_USER_IDS", "").strip()
-ALLOWED_USER_IDS: set[int] = {
-    int(uid.strip()) for uid in _raw_allowed.split(",") if uid.strip().isdigit()
-}
-_raw_admin = os.getenv("ADMIN_USER_ID", "").strip()
-ADMIN_USER_ID: int | None = int(_raw_admin) if _raw_admin.isdigit() else None
-NOTIFY_ON_STARTUP: bool = os.getenv("NOTIFY_ON_STARTUP", "true").strip().lower() in ("1", "true", "yes")
 
-# Local Hybrid Store settings (Railway volume friendly)
-STORAGE_DIR = Path(os.getenv("STORAGE_DIR", str(BASE_DIR / "storage")))
-STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-SQLITE_DB_PATH = STORAGE_DIR / "hybrid_index.db"
-VECTORS_NPZ_PATH = STORAGE_DIR / "embeddings.npz"
+def _resolve_path(raw: str, base_dir: Path = BASE_DIR) -> Path:
+    path = Path(raw)
+    return path if path.is_absolute() else (base_dir / path)
 
-# Data directory for uploaded dumps (inside STORAGE_DIR by default so 1 volume persists both index and dumps)
-DATA_DIR = Path(os.getenv("DATA_DIR", str(STORAGE_DIR / "data")))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-# Dump & Channel settings (compatible with DmitriiK/telegram_rag_search/src/config.py)
-_default_dump = DATA_DIR / "result.json"
-if not _default_dump.exists() and (BASE_DIR / "data" / "result.json").exists():
-    _default_dump = BASE_DIR / "data" / "result.json"
-messages_dump_path: str = os.getenv("DUMP_FILE_PATH", str(_default_dump))
-chat_description: str = os.getenv("CHANNEL_DESCRIPTION", "Информационный Telegram-канал")
-channel_username: str = os.getenv("CHANNEL_USERNAME", "").strip().lstrip("@")
-telegram_group_id: int | None = None
+def _parse_int(raw: str, default: int) -> int:
+    try:
+        return int(raw.strip())
+    except (ValueError, AttributeError):
+        return default
 
-# Grouping & Topic Tree settings (from DmitriiK/telegram_rag_search)
-# Distance in timedelta for topic candidate messages around a matched post
-near_messages_time_delta = timedelta(hours=2)
-# Number of adjacent messages before and after to consider as topic family candidates
-near_messages_number_of_messages_delta = 3
 
-# Consecutive short posts merging interval (< 3 minutes by default)
-merge_consecutive_seconds: int = int(os.getenv("MERGE_CONSECUTIVE_SECONDS", "180"))
-merge_max_chars: int = int(os.getenv("MERGE_MAX_CHARS", "2500"))
+def _parse_optional_int(raw: str) -> Optional[int]:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
 
-# Local Multilingual Embedding Model (FastEmbed)
-EMBEDDING_MODEL: str = os.getenv(
-    "EMBEDDING_MODEL",
-    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
-)
-# Auto-unload ONNX embedder after idle seconds (0 disables auto-unload)
-EMBEDDER_IDLE_TTL_SECONDS: int = int(os.getenv("EMBEDDER_IDLE_TTL_SECONDS", "300"))
 
-# Bot transport mode: "" (auto: webhook if WEBHOOK_URL is set, else polling), "polling", or "webhook"
-BOT_MODE: str = os.getenv("BOT_MODE", "").strip().lower()
-WEBHOOK_URL: str = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
-_raw_wh_path = os.getenv("WEBHOOK_PATH", "/webhook").strip() or "/webhook"
-WEBHOOK_PATH: str = _raw_wh_path if _raw_wh_path.startswith("/") else f"/{_raw_wh_path}"
-WEBHOOK_SECRET: str = os.getenv("WEBHOOK_SECRET", "").strip()
-PORT: int = int(os.getenv("PORT", "8080"))
-POLLING_TIMEOUT: int = int(os.getenv("POLLING_TIMEOUT", "30"))
+def _parse_int_list(raw: str) -> List[int]:
+    result: List[int] = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        try:
+            result.append(int(cleaned))
+        except ValueError:
+            continue
+    return result
 
-# LLM Provider settings ("gemini" or "ollama")
-LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
 
-# Google Gemini API settings
-GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview").strip()
+@dataclass
+class BotConfig:
+    """Настройки Telegram-бота для инкрементальной выгрузки чатов в .md."""
 
-# Ollama settings
-OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/")
-OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "qwen2.5:7b").strip()
+    base_dir: Path = BASE_DIR
+    TELEGRAM_BOT_TOKEN: str = ""
+    ALLOWED_USER_IDS: List[int] = field(default_factory=list)
+    ADMIN_USER_ID: Optional[int] = None
+    NOTIFY_ON_STARTUP: bool = True
+
+    TG_API_ID: Optional[int] = None
+    TG_API_HASH: str = ""
+    TG_SESSION_STRING: str = ""
+
+    STORAGE_DIR: Path = field(default_factory=lambda: BASE_DIR / "storage")
+    CHATS_SEED_PATH: Path = field(default_factory=lambda: BASE_DIR / "chats.txt")
+    CHATS_LIST_PATH: Path = field(default_factory=lambda: BASE_DIR / "storage" / "chats_list.json")
+    CHATS_ARCHIVE_DIR: Path = field(default_factory=lambda: BASE_DIR / "storage" / "chats")
+    EXPORTS_DIR: Path = field(default_factory=lambda: BASE_DIR / "storage" / "exports")
+    TELETHON_SESSION_FILE: Path = field(
+        default_factory=lambda: BASE_DIR / "storage" / "telethon_session.txt"
+    )
+
+    NOTEBOOKLM_MAX_WORDS: int = 350_000
+    NOTEBOOKLM_MAX_BYTES: int = 30 * 1024 * 1024  # 30 MiB (безопасно для NotebookLM и TG Bot API 50 MB)
+
+    BOT_MODE: str = ""
+    WEBHOOK_URL: str = ""
+    WEBHOOK_PATH: str = "/webhook"
+    WEBHOOK_SECRET: str = ""
+    PORT: int = 8080
+    POLLING_TIMEOUT: int = 30
+
+    @classmethod
+    def from_env(cls, env_file: Optional[Path] = BASE_DIR / ".env") -> "BotConfig":
+        if env_file is not None and env_file.exists():
+            load_dotenv(env_file, override=False)
+        else:
+            load_dotenv(override=False)
+
+        storage_dir = _resolve_path(os.getenv("STORAGE_DIR", "storage"))
+        chats_seed = _resolve_path(os.getenv("TG_CHATS_CONFIG", "chats.txt"))
+        raw_archive_dir = os.getenv("TG_CHATS_OUTPUT_DIR", "").strip()
+        archive_dir = _resolve_path(raw_archive_dir) if raw_archive_dir else (storage_dir / "chats")
+
+        webhook_path = os.getenv("WEBHOOK_PATH", "/webhook").strip() or "/webhook"
+        if not webhook_path.startswith("/"):
+            webhook_path = f"/{webhook_path}"
+
+        return cls(
+            base_dir=BASE_DIR,
+            TELEGRAM_BOT_TOKEN=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+            ALLOWED_USER_IDS=_parse_int_list(os.getenv("ALLOWED_USER_IDS", "")),
+            ADMIN_USER_ID=_parse_optional_int(os.getenv("ADMIN_USER_ID", "")),
+            NOTIFY_ON_STARTUP=os.getenv("NOTIFY_ON_STARTUP", "true").strip().lower() == "true",
+            TG_API_ID=_parse_optional_int(os.getenv("TG_API_ID", "")),
+            TG_API_HASH=os.getenv("TG_API_HASH", "").strip(),
+            TG_SESSION_STRING=os.getenv("TG_SESSION_STRING", "").strip(),
+            STORAGE_DIR=storage_dir,
+            CHATS_SEED_PATH=chats_seed,
+            CHATS_LIST_PATH=storage_dir / "chats_list.json",
+            CHATS_ARCHIVE_DIR=archive_dir,
+            EXPORTS_DIR=storage_dir / "exports",
+            TELETHON_SESSION_FILE=storage_dir / "telethon_session.txt",
+            NOTEBOOKLM_MAX_WORDS=max(1_000, _parse_int(os.getenv("NOTEBOOKLM_MAX_WORDS", ""), 350_000)),
+            NOTEBOOKLM_MAX_BYTES=max(
+                100_000, _parse_int(os.getenv("NOTEBOOKLM_MAX_BYTES", ""), 30 * 1024 * 1024)
+            ),
+            BOT_MODE=os.getenv("BOT_MODE", "").strip().lower(),
+            WEBHOOK_URL=os.getenv("WEBHOOK_URL", "").strip(),
+            WEBHOOK_PATH=webhook_path,
+            WEBHOOK_SECRET=os.getenv("WEBHOOK_SECRET", "").strip(),
+            PORT=_parse_int(os.getenv("PORT", ""), 8080),
+            POLLING_TIMEOUT=max(5, _parse_int(os.getenv("POLLING_TIMEOUT", ""), 30)),
+        )
+
+    def ensure_dirs(self) -> None:
+        self.STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+        self.CHATS_ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+        self.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    def validate(self) -> None:
+        if not self.TELEGRAM_BOT_TOKEN:
+            raise ValueError("Не задан TELEGRAM_BOT_TOKEN.")
+
+
+config = BotConfig.from_env()

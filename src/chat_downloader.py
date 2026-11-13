@@ -1,0 +1,522 @@
+import asyncio
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import inspect
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
+
+_USERNAME_URL_RE = re.compile(
+    r"^(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([A-Za-z0-9_]+)(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
+_VALID_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,}$")
+
+
+def normalize_username(raw: str) -> str:
+    """
+    Normalizes a target chat entry from config into a clean Telegram public username (without @).
+    Supports '@username', 'username', 'https://t.me/username', and inline '# comment'.
+    Returns '' for blank/comment-only lines.
+    """
+    cleaned = raw.split("#", 1)[0].strip()
+    if not cleaned:
+        return ""
+
+    url_match = _USERNAME_URL_RE.match(cleaned)
+    if url_match:
+        username = url_match.group(1)
+    else:
+        username = cleaned.lstrip("@").strip()
+
+    if not _VALID_USERNAME_RE.match(username):
+        raise ValueError(
+            f"Некорректный публичный юзернейм '{raw.strip()}'. "
+            "Ожидается @username, username или ссылка https://t.me/username."
+        )
+    return username
+
+
+def parse_chats_config(config_path: Path) -> List[str]:
+    """Reads and deduplicates public chat/channel usernames from a config file."""
+    path = Path(config_path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Файл со списком чатов не найден: {path}. "
+            "Создайте его и добавьте юзернеймы чатов/каналов (по одному на строке)."
+        )
+
+    usernames: List[str] = []
+    seen_lower: Set[str] = set()
+    with open(path, "r", encoding="utf-8") as f:
+        for line_no, line in enumerate(f, start=1):
+            stripped = line.split("#", 1)[0].strip()
+            if not stripped:
+                continue
+            try:
+                uname = normalize_username(stripped)
+            except ValueError as e:
+                logger.warning(f"Строка {line_no} в {path.name} пропущена: {e}")
+                continue
+            key = uname.lower()
+            if key not in seen_lower:
+                seen_lower.add(key)
+                usernames.append(uname)
+    return usernames
+
+
+def extract_text_entities(message: Any) -> Tuple[str, List[Dict[str, str]]]:
+    """
+    Extracts plain text and Telegram Desktop-compatible text_entities from a Telethon message.
+    Handles UTF-16 code unit offsets safely when emojis/surrogates are present.
+    """
+    raw_text = getattr(message, "message", None) or ""
+    if not raw_text.strip():
+        return "", []
+
+    entities = getattr(message, "entities", None) or []
+    if not entities:
+        return raw_text.strip(), [{"type": "plain", "text": raw_text.strip()}]
+
+    utf16_bytes = raw_text.encode("utf-16-le")
+    total_units = len(utf16_bytes) // 2
+
+    def _slice_utf16(start_u: int, end_u: int) -> str:
+        s = max(0, min(start_u, total_units))
+        e = max(s, min(end_u, total_units))
+        return utf16_bytes[s * 2 : e * 2].decode("utf-16-le", errors="replace")
+
+    def _map_entity_type(ent: Any) -> Tuple[str, Optional[str]]:
+        cls_name = type(ent).__name__
+        if cls_name == "MessageEntityTextUrl":
+            return "text_link", getattr(ent, "url", None)
+        mapping = {
+            "MessageEntityUrl": "link",
+            "MessageEntityMention": "mention",
+            "MessageEntityMentionName": "mention_name",
+            "MessageEntityHashtag": "hashtag",
+            "MessageEntityCashtag": "cashtag",
+            "MessageEntityBotCommand": "bot_command",
+            "MessageEntityEmail": "email",
+            "MessageEntityPhone": "phone",
+            "MessageEntityBold": "bold",
+            "MessageEntityItalic": "italic",
+            "MessageEntityCode": "code",
+            "MessageEntityPre": "pre",
+            "MessageEntityStrike": "strikethrough",
+            "MessageEntityUnderline": "underline",
+            "MessageEntitySpoiler": "spoiler",
+        }
+        return mapping.get(cls_name, "plain"), None
+
+    sorted_ents = sorted(entities, key=lambda e: (getattr(e, "offset", 0), -getattr(e, "length", 0)))
+    result_entities: List[Dict[str, str]] = []
+    cursor = 0
+
+    for ent in sorted_ents:
+        offset = int(getattr(ent, "offset", 0))
+        length = int(getattr(ent, "length", 0))
+        if length <= 0 or offset < cursor or offset >= total_units:
+            continue
+
+        if offset > cursor:
+            plain_chunk = _slice_utf16(cursor, offset)
+            if plain_chunk:
+                result_entities.append({"type": "plain", "text": plain_chunk})
+
+        end = min(offset + length, total_units)
+        ent_text = _slice_utf16(offset, end)
+        if ent_text:
+            ent_type, href = _map_entity_type(ent)
+            item: Dict[str, str] = {"type": ent_type, "text": ent_text}
+            if href:
+                item["href"] = href
+            result_entities.append(item)
+        cursor = end
+
+    if cursor < total_units:
+        tail = _slice_utf16(cursor, total_units)
+        if tail:
+            result_entities.append({"type": "plain", "text": tail})
+
+    if not result_entities:
+        result_entities = [{"type": "plain", "text": raw_text.strip()}]
+
+    return raw_text.strip(), result_entities
+
+
+def extract_author(message: Any, chat_title: str, chat_id: int) -> Tuple[Optional[str], Optional[str]]:
+    """Extracts author display name and canonical from_id without extra network RPC calls."""
+    post_author = getattr(message, "post_author", None)
+    sender = getattr(message, "sender", None)
+
+    if sender is not None:
+        first_name = getattr(sender, "first_name", None)
+        last_name = getattr(sender, "last_name", None)
+        title = getattr(sender, "title", None)
+        username = getattr(sender, "username", None)
+        sid = getattr(sender, "id", None)
+
+        if title is not None:
+            author_name = f"{title} ({post_author})" if post_author else title
+            from_id = f"channel{abs(int(sid))}" if sid is not None else f"channel{abs(int(chat_id))}"
+            return author_name, from_id
+
+        full_name = " ".join(p for p in (first_name, last_name) if p).strip()
+        if not full_name:
+            full_name = f"@{username}" if username else (f"User {sid}" if sid is not None else chat_title)
+        from_id = f"user{sid}" if sid is not None else None
+        return full_name, from_id
+
+    sender_id = getattr(message, "sender_id", None)
+    if sender_id is not None:
+        sid = int(sender_id)
+        if sid < 0:
+            name = f"{chat_title} ({post_author})" if post_author else chat_title
+            return name, f"channel{abs(sid)}"
+        return post_author or f"User {sid}", f"user{sid}"
+
+    name = f"{chat_title} ({post_author})" if post_author else chat_title
+    return name, f"channel{abs(int(chat_id))}"
+
+
+def serialize_message(
+    message: Any,
+    username: str,
+    chat_title: str,
+    chat_id: int,
+) -> Optional[Dict[str, Any]]:
+    """
+    Converts a Telethon Message into a structured JSON dict (text + metadata only, zero media downloads).
+    Returns None for service messages or messages without text content.
+    """
+    if getattr(message, "action", None) is not None:
+        return None
+
+    text, text_entities = extract_text_entities(message)
+    if not text:
+        return None
+
+    msg_dt: Optional[datetime] = getattr(message, "date", None)
+    if msg_dt is None:
+        msg_dt = datetime.now(timezone.utc)
+    elif msg_dt.tzinfo is None:
+        msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+    else:
+        msg_dt = msg_dt.astimezone(timezone.utc)
+
+    from_name, from_id = extract_author(message, chat_title=chat_title, chat_id=chat_id)
+    reply_obj = getattr(message, "reply_to", None)
+    reply_to_id = getattr(reply_obj, "reply_to_msg_id", None) if reply_obj is not None else None
+
+    media = getattr(message, "media", None)
+    media_type = None
+    if media is not None and type(media).__name__ != "MessageMediaWebPage":
+        media_type = type(media).__name__
+
+    msg_id = int(message.id)
+    payload: Dict[str, Any] = {
+        "id": msg_id,
+        "type": "message",
+        "date": msg_dt.isoformat(),
+        "date_unixtime": str(int(msg_dt.timestamp())),
+        "from": from_name,
+        "from_id": from_id,
+        "reply_to_message_id": int(reply_to_id) if reply_to_id is not None else None,
+        "link": f"https://t.me/{username}/{msg_id}",
+        "text": text,
+        "text_entities": text_entities,
+    }
+    if media_type:
+        payload["media_skipped"] = media_type
+    return payload
+
+
+def load_chat_archive(archive_path: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Set[int], int]:
+    """
+    Loads existing chat archive JSON for incremental syncing.
+    Returns (metadata_dict, messages_list, seen_ids_set, last_message_id).
+    """
+    if not archive_path.exists():
+        return {}, [], set(), 0
+
+    with open(archive_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    messages = list(data.get("messages") or [])
+    seen_ids: Set[int] = set()
+    deduped_messages: List[Dict[str, Any]] = []
+    max_msg_id = 0
+    for m in messages:
+        mid = int(m["id"])
+        if mid not in seen_ids:
+            seen_ids.add(mid)
+            deduped_messages.append(m)
+            if mid > max_msg_id:
+                max_msg_id = mid
+
+    recorded_last_id = int(data.get("last_message_id") or 0)
+    last_message_id = max(recorded_last_id, max_msg_id)
+    return data, deduped_messages, seen_ids, last_message_id
+
+
+def save_chat_archive_atomic(
+    archive_path: Path,
+    chat_id: int,
+    chat_title: str,
+    chat_type: str,
+    username: str,
+    last_message_id: int,
+    messages: List[Dict[str, Any]],
+) -> None:
+    """Atomically writes the structured chat JSON archive to disk."""
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    messages_sorted = sorted(messages, key=lambda m: int(m["id"]))
+    payload = {
+        "name": chat_title,
+        "type": chat_type,
+        "id": int(chat_id),
+        "username": username,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "last_message_id": int(last_message_id),
+        "total_messages": len(messages_sorted),
+        "messages": messages_sorted,
+    }
+    tmp_path = archive_path.with_suffix(".json.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, archive_path)
+
+
+def export_markdown_copy(
+    md_path: Path,
+    chat_title: str,
+    username: str,
+    messages: List[Dict[str, Any]],
+) -> None:
+    """Optionally writes a readable Markdown copy alongside the primary JSON archive."""
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    messages_sorted = sorted(messages, key=lambda m: int(m["id"]))
+    tmp_path = md_path.with_suffix(".md.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(f"# {chat_title} (@{username})\n\n")
+        f.write(f"Всего текстовых сообщений: {len(messages_sorted)}\n\n---\n\n")
+        for m in messages_sorted:
+            date_str = str(m.get("date", ""))[:19].replace("T", " ")
+            author = m.get("from") or username
+            link = m.get("link") or ""
+            reply_id = m.get("reply_to_message_id")
+            reply_part = f" | ответ на #{reply_id}" if reply_id else ""
+            f.write(f"### [{m['id']}]({link}) · {date_str} · {author}{reply_part}\n\n")
+            f.write(f"{m.get('text', '')}\n\n---\n\n")
+    os.replace(tmp_path, md_path)
+
+
+def resolve_telegram_credentials(env_file: Optional[Path] = None) -> Tuple[int, str]:
+    """Reads TG_API_ID / API_ID and TG_API_HASH / API_HASH from environment/.env."""
+    if env_file is not None and env_file.exists():
+        load_dotenv(dotenv_path=env_file, override=False)
+    else:
+        load_dotenv(override=False)
+
+    raw_id = (os.getenv("TG_API_ID") or os.getenv("API_ID") or "").strip()
+    raw_hash = (os.getenv("TG_API_HASH") or os.getenv("API_HASH") or "").strip()
+
+    if not raw_id or not raw_hash:
+        raise RuntimeError(
+            "Не заданы TG_API_ID и TG_API_HASH в файле .env!\n"
+            "1. Откройте https://my.telegram.org -> 'API development tools' и создайте приложение.\n"
+            "2. Впишите полученные значения в файл .env:\n"
+            "   TG_API_ID=12345678\n"
+            "   TG_API_HASH=abcdef0123456789abcdef0123456789"
+        )
+    if not raw_id.isdigit():
+        raise ValueError(f"TG_API_ID должен быть целым числом, получено: {raw_id!r}")
+    return int(raw_id), raw_hash
+
+
+def _detect_chat_type(entity: Any) -> str:
+    cls_name = type(entity).__name__
+    if cls_name == "Channel":
+        return "public_supergroup" if getattr(entity, "megagroup", False) else "public_channel"
+    if cls_name == "Chat":
+        return "group"
+    return "personal_chat"
+
+
+async def sync_single_chat(
+    client: Any,
+    username: str,
+    out_dir: Path,
+    limit: Optional[int] = None,
+    checkpoint_every: int = 500,
+    also_md: bool = False,
+    progress_callback: Optional[Callable[[int, int], Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Incrementally downloads text messages for a single public chat/channel by username.
+    Never downloads media files.
+    """
+    from telethon.errors import FloodWaitError
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    file_slug = username.lower()
+    archive_path = out_dir / f"{file_slug}.json"
+    _, existing_messages, seen_ids, min_id = load_chat_archive(archive_path)
+
+    entity = await client.get_entity(username)
+    canonical_username = getattr(entity, "username", None) or username
+    chat_title = getattr(entity, "title", None) or (
+        " ".join(p for p in (getattr(entity, "first_name", None), getattr(entity, "last_name", None)) if p).strip()
+        or canonical_username
+    )
+    chat_id = int(entity.id)
+    chat_type = _detect_chat_type(entity)
+
+    mode_label = f"дозагрузка (min_id > {min_id})" if min_id > 0 else "полная первичная выгрузка"
+    logger.info(f"📥 @{canonical_username} ({chat_title}): {mode_label}...")
+
+    new_count = 0
+    scanned_count = 0
+    highest_seen_id = min_id
+    last_flushed_id = min_id
+
+    iter_kwargs: Dict[str, Any] = {"min_id": min_id, "reverse": True}
+    if limit is not None and limit > 0:
+        iter_kwargs["limit"] = limit
+
+    while True:
+        try:
+            async for message in client.iter_messages(entity, **iter_kwargs):
+                scanned_count += 1
+                msg_id = int(message.id)
+                if msg_id > highest_seen_id:
+                    highest_seen_id = msg_id
+
+                serialized = serialize_message(
+                    message=message,
+                    username=canonical_username,
+                    chat_title=chat_title,
+                    chat_id=chat_id,
+                )
+                if serialized is not None and msg_id not in seen_ids:
+                    seen_ids.add(msg_id)
+                    existing_messages.append(serialized)
+                    new_count += 1
+
+                if checkpoint_every > 0 and scanned_count % checkpoint_every == 0 and highest_seen_id > last_flushed_id:
+                    save_chat_archive_atomic(
+                        archive_path=archive_path,
+                        chat_id=chat_id,
+                        chat_title=chat_title,
+                        chat_type=chat_type,
+                        username=canonical_username,
+                        last_message_id=highest_seen_id,
+                        messages=existing_messages,
+                    )
+                    last_flushed_id = highest_seen_id
+                    logger.info(
+                        f"   ↳ @{canonical_username}: обработано {scanned_count}, "
+                        f"новых текстовых: {new_count} (чекпоинт id={highest_seen_id})"
+                    )
+                    if progress_callback is not None:
+                        cb_res = progress_callback(scanned_count, new_count)
+                        if inspect.isawaitable(cb_res):
+                            await cb_res
+            break
+        except FloodWaitError as e:
+            wait_sec = int(getattr(e, "seconds", 5)) + 1
+            logger.warning(f"⏳ FloodWait от Telegram для @{canonical_username}: жду {wait_sec} сек...")
+            if highest_seen_id > last_flushed_id:
+                save_chat_archive_atomic(
+                    archive_path=archive_path,
+                    chat_id=chat_id,
+                    chat_title=chat_title,
+                    chat_type=chat_type,
+                    username=canonical_username,
+                    last_message_id=highest_seen_id,
+                    messages=existing_messages,
+                )
+                last_flushed_id = highest_seen_id
+            iter_kwargs["min_id"] = highest_seen_id
+            await asyncio.sleep(wait_sec)
+
+    save_chat_archive_atomic(
+        archive_path=archive_path,
+        chat_id=chat_id,
+        chat_title=chat_title,
+        chat_type=chat_type,
+        username=canonical_username,
+        last_message_id=highest_seen_id,
+        messages=existing_messages,
+    )
+    if also_md:
+        export_markdown_copy(
+            md_path=out_dir / f"{file_slug}.md",
+            chat_title=chat_title,
+            username=canonical_username,
+            messages=existing_messages,
+        )
+
+    return {
+        "username": canonical_username,
+        "title": chat_title,
+        "type": chat_type,
+        "file": str(archive_path),
+        "new_messages": new_count,
+        "scanned": scanned_count,
+        "total_messages": len(existing_messages),
+        "last_message_id": highest_seen_id,
+    }
+
+
+async def sync_all_chats(
+    config_path: Path,
+    out_dir: Path,
+    session_path: Path,
+    api_id: int,
+    api_hash: str,
+    limit: Optional[int] = None,
+    also_md: bool = False,
+) -> List[Dict[str, Any]]:
+    """Connects via Telethon session and incrementally syncs all chats listed in config_path."""
+    from telethon import TelegramClient
+
+    usernames = parse_chats_config(config_path)
+    if not usernames:
+        raise ValueError(f"Список чатов в {config_path} пуст! Добавьте хотя бы один @username.")
+
+    session_path.parent.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    results: List[Dict[str, Any]] = []
+    client = TelegramClient(str(session_path), api_id, api_hash)
+    await client.start()
+    try:
+        for uname in usernames:
+            try:
+                res = await sync_single_chat(
+                    client=client,
+                    username=uname,
+                    out_dir=out_dir,
+                    limit=limit,
+                    also_md=also_md,
+                )
+                results.append(res)
+                logger.info(
+                    f"✅ @{res['username']}: +{res['new_messages']} новых "
+                    f"(всего в файле: {res['total_messages']}, файл: {res['file']})"
+                )
+            except Exception as e:
+                logger.error(f"❌ Ошибка при выгрузке @{uname}: {e}")
+                results.append({"username": uname, "error": str(e)})
+    finally:
+        await client.disconnect()
+
+    return results
