@@ -372,7 +372,7 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"📥 Скачать @{uname}{badge}",
+                        text=f"🔄 Синхронизировать @{uname}{badge}",
                         callback_data=f"dl:{uname}",
                     )
                 ]
@@ -381,14 +381,14 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"📥 Выбрать чат для скачивания ({len(chats)})",
+                    text=f"🔄 Выбрать чат для синхронизации ({len(chats)})",
                     callback_data="menu:download",
                 )
             ]
         )
 
     if len(chats) > 1:
-        rows.append([InlineKeyboardButton(text="📦 Скачать все чаты", callback_data="dl:__all__")])
+        rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
 
     rows.append(
         [
@@ -736,10 +736,10 @@ def build_download_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
         total = item.get("total_messages")
         badge = f" ({total} сообщ.)" if total is not None else ""
         rows.append(
-            [InlineKeyboardButton(text=f"📥 @{uname}{badge}", callback_data=f"dl:{uname}")]
+            [InlineKeyboardButton(text=f"🔄 Синхронизировать @{uname}{badge}", callback_data=f"dl:{uname}")]
         )
     if len(chats) > 1:
-        rows.append([InlineKeyboardButton(text="📦 Скачать все чаты", callback_data="dl:__all__")])
+        rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1586,7 +1586,7 @@ async def cb_menu_download(callback: CallbackQuery) -> None:
         else:
             await _safe_edit_text(
                 callback.message,
-                "📥 Выберите чат для скачивания и конвертации в <code>.md</code> (NotebookLM):",
+                "🔄 Выберите чат для синхронизации в <code>.md</code> на Google Диск:",
                 reply_markup=build_download_keyboard(chats),
             )
     await callback.answer()
@@ -1670,13 +1670,13 @@ async def cb_download_chat(callback: CallbackQuery) -> None:
         return
 
     target = (callback.data or "").split(":", 1)[1]
-    await callback.answer("Запускаю выгрузку...")
+    await callback.answer("Запускаю синхронизацию...")
 
     if target == "__all__":
         await perform_batch_sync(
             callback.message.bot,
             notify_chat_ids=[callback.message.chat.id],
-            trigger_label="📦 Ручная выгрузка всех чатов",
+            trigger_label="🔄 Ручная синхронизация всех чатов",
             interactive_chat_id=callback.message.chat.id,
         )
         return

@@ -546,12 +546,28 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
 
                 kb = bot.build_main_menu_keyboard(chats)
                 flat_callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+                flat_texts = [btn.text for row in kb.inline_keyboard for btn in row]
                 self.assertIn("dl:uruguays", flat_callbacks)
+                self.assertNotIn("dl:__all__", flat_callbacks)
+                self.assertTrue(any("Синхронизировать @uruguays" in t for t in flat_texts))
                 self.assertIn("menu:add", flat_callbacks)
                 self.assertIn("menu:remove", flat_callbacks)
                 self.assertIn("menu:gdrive", flat_callbacks)
                 self.assertIn("menu:schedule", flat_callbacks)
                 self.assertIn("menu:auth", flat_callbacks)
+
+                multi_chats = [
+                    {"username": "uruguays", "title": "Уругвай"},
+                    {"username": "chan2", "title": "Второй"},
+                ]
+                multi_kb = bot.build_main_menu_keyboard(multi_chats)
+                multi_btns = [(btn.text, btn.callback_data) for row in multi_kb.inline_keyboard for btn in row]
+                self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), multi_btns)
+
+                dl_kb = bot.build_download_keyboard(multi_chats)
+                dl_btns = [(btn.text, btn.callback_data) for row in dl_kb.inline_keyboard for btn in row]
+                self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), dl_btns)
+                self.assertIn(("🔄 Синхронизировать @uruguays", "dl:uruguays"), dl_btns)
 
                 kp_kb = bot.build_code_keypad_keyboard(3, 5)
                 kp_cbs = [btn.callback_data for row in kp_kb.inline_keyboard for btn in row]
