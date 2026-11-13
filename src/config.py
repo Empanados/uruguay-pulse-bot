@@ -1,7 +1,7 @@
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Set
 
 from dotenv import load_dotenv
 
@@ -119,10 +119,24 @@ class BotConfig:
             POLLING_TIMEOUT=max(5, _parse_int(os.getenv("POLLING_TIMEOUT", ""), 30)),
         )
 
+    def get_allowed_user_ids(self) -> Set[int]:
+        allowed = set(self.ALLOWED_USER_IDS)
+        if self.ADMIN_USER_ID is not None:
+            allowed.add(self.ADMIN_USER_ID)
+        return allowed
+
     def ensure_dirs(self) -> None:
-        self.STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-        self.CHATS_ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
-        self.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        for directory in (self.STORAGE_DIR, self.CHATS_ARCHIVE_DIR, self.EXPORTS_DIR):
+            directory.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
+        if self.TELETHON_SESSION_FILE.exists():
+            try:
+                os.chmod(self.TELETHON_SESSION_FILE, 0o600)
+            except OSError:
+                pass
 
     def validate(self) -> None:
         if not self.TELEGRAM_BOT_TOKEN:

@@ -28,7 +28,7 @@ Telegram-бот и CLI-утилита на базе **aiogram 3 + Telethon** д�
 - `TELEGRAM_BOT_TOKEN` — токен бота от `@BotFather` (обязательно для запуска бота)
 - `TG_API_ID` и `TG_API_HASH` — ключи Telegram Client API с https://my.telegram.org
 - `STORAGE_DIR` — папка персистентного хранилища (локально `storage`, на Railway Volume `/app/storage`)
-- `ALLOWED_USER_IDS` — опционально, список Telegram `user_id` через запятую для ограничения доступа к боту
+- `ALLOWED_USER_IDS` / `ADMIN_USER_ID` — список разрешённых Telegram `user_id` (или ID владельца) для доступа к боту в личном чате; если не заданы — доступ закрыт для всех (fail-closed)
 - `TG_SESSION_STRING` — опционально, готовая строка сессии Telethon (альтернатива входу через `/auth`)
 
 ## Локальный запуск

@@ -3,12 +3,13 @@ import html
 import logging
 import os
 from pathlib import Path
+import secrets
 import time
-from typing import Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ChatAction, ParseMode
+from aiogram.enums import ChatAction, ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
@@ -16,12 +17,16 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
     BufferedInputFile,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    TelegramObject,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
@@ -74,11 +79,69 @@ class BotStates(StatesGroup):
     waiting_auth_2fa = State()
 
 
-def is_user_allowed(user_id: int, bot_cfg: Optional[BotConfig] = None) -> bool:
+def is_user_allowed(
+    user_id: int,
+    bot_cfg: Optional[BotConfig] = None,
+    chat_type: Optional[str] = None,
+) -> bool:
+    """Строгая fail-closed проверка владельца и приватного типа чата."""
     active_cfg = bot_cfg or cfg
-    if not active_cfg.ALLOWED_USER_IDS:
-        return True
-    return user_id in active_cfg.ALLOWED_USER_IDS
+    allowed_ids = active_cfg.get_allowed_user_ids()
+    if not allowed_ids:
+        return False
+    if chat_type is not None and str(chat_type).lower() != ChatType.PRIVATE:
+        return False
+    return user_id in allowed_ids
+
+
+class OwnerAccessMiddleware(BaseMiddleware):
+    """Централизованная защита всех сообщений и callback-кнопок от посторонних и групповых чатов."""
+
+    def __init__(self, cfg_provider: Optional[Callable[[], BotConfig]] = None) -> None:
+        super().__init__()
+        self._cfg_provider = cfg_provider or (lambda: cfg)
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: Dict[str, Any],
+    ) -> Any:
+        from_user = getattr(event, "from_user", None)
+        chat = getattr(event, "chat", None)
+        if chat is None and isinstance(event, CallbackQuery) and event.message is not None:
+            chat = event.message.chat
+
+        user_id = getattr(from_user, "id", None)
+        chat_type = getattr(chat, "type", None)
+        chat_id = getattr(chat, "id", None)
+
+        if user_id is None or chat_type is None or not is_user_allowed(
+            user_id,
+            bot_cfg=self._cfg_provider(),
+            chat_type=chat_type,
+        ):
+            username = getattr(from_user, "username", None)
+            logger.warning(
+                "⛔ Заблокирован несанкционированный доступ: user_id=%s username=%s chat_id=%s chat_type=%s",
+                user_id,
+                username,
+                chat_id,
+                chat_type,
+            )
+            if isinstance(event, CallbackQuery):
+                try:
+                    await event.answer("⛔ Доступ запрещён", show_alert=True)
+                except Exception:
+                    pass
+            return None
+
+        return await handler(event, data)
+
+
+_access_middleware = OwnerAccessMiddleware()
+router.message.middleware(_access_middleware)
+router.callback_query.middleware(_access_middleware)
 
 
 def resolve_webhook_url(bot_cfg: Optional[BotConfig] = None) -> str:
@@ -1359,24 +1422,31 @@ async def fallback_message(message: Message) -> None:
 # ==========================================
 
 async def configure_bot_commands(bot: Bot) -> None:
-    await bot.set_my_commands(
-        [
-            BotCommand(command="start", description="Главное меню и список чатов"),
-            BotCommand(command="download", description="Скачать чат в .md для NotebookLM"),
-            BotCommand(command="add", description="Добавить чат в список"),
-            BotCommand(command="remove", description="Удалить чат из списка"),
-            BotCommand(command="auth", description="Войти в Telegram-аккаунт"),
-            BotCommand(command="cancel", description="Отменить текущее действие"),
-        ]
-    )
+    commands = [
+        BotCommand(command="start", description="Главное меню и список чатов"),
+        BotCommand(command="download", description="Скачать чат в .md для NotebookLM"),
+        BotCommand(command="add", description="Добавить чат в список"),
+        BotCommand(command="remove", description="Удалить чат из списка"),
+        BotCommand(command="auth", description="Войти в Telegram-аккаунт"),
+        BotCommand(command="cancel", description="Отменить текущее действие"),
+    ]
+    for scope in (BotCommandScopeDefault(), BotCommandScopeAllGroupChats()):
+        try:
+            await bot.delete_my_commands(scope=scope)
+        except Exception:
+            pass
+
+    for uid in sorted(cfg.get_allowed_user_ids()):
+        try:
+            await bot.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=uid))
+        except Exception as e:
+            logger.warning(f"Не удалось назначить команды для user_id={uid}: {e}")
 
 
 async def notify_users_on_startup(bot: Bot) -> None:
     if not cfg.NOTIFY_ON_STARTUP:
         return
-    targets = set(cfg.ALLOWED_USER_IDS)
-    if cfg.ADMIN_USER_ID:
-        targets.add(cfg.ADMIN_USER_ID)
+    targets = cfg.get_allowed_user_ids()
     if not targets:
         return
 
@@ -1389,10 +1459,11 @@ async def notify_users_on_startup(bot: Bot) -> None:
 
 async def run_webhook_server(bot: Bot, dp: Dispatcher, webhook_base_url: str) -> None:
     webhook_url = f"{webhook_base_url}{cfg.WEBHOOK_PATH}"
+    webhook_secret = cfg.WEBHOOK_SECRET or secrets.token_urlsafe(32)
     app = web.Application()
 
     async def health(_request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok", "mode": "webhook"})
+        return web.json_response({"status": "ok"})
 
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
@@ -1400,14 +1471,15 @@ async def run_webhook_server(bot: Bot, dp: Dispatcher, webhook_base_url: str) ->
     SimpleRequestHandler(
         dispatcher=dp,
         bot=bot,
-        secret_token=cfg.WEBHOOK_SECRET or None,
+        secret_token=webhook_secret,
     ).register(app, path=cfg.WEBHOOK_PATH)
     setup_application(app, dp, bot=bot)
 
     await configure_bot_commands(bot)
     await bot.set_webhook(
         url=webhook_url,
-        secret_token=cfg.WEBHOOK_SECRET or None,
+        secret_token=webhook_secret,
+        allowed_updates=["message", "callback_query"],
         drop_pending_updates=False,
     )
     logger.info(f"🚀 Webhook установлен: {webhook_url} (слушаю порт {cfg.PORT})")
@@ -1423,9 +1495,29 @@ async def run_webhook_server(bot: Bot, dp: Dispatcher, webhook_base_url: str) ->
         await runner.cleanup()
 
 
+def _purge_stale_exports() -> None:
+    if not cfg.EXPORTS_DIR.exists():
+        return
+    for md_file in cfg.EXPORTS_DIR.glob("*.md"):
+        try:
+            md_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 async def main() -> None:
     cfg.validate()
     cfg.ensure_dirs()
+    _purge_stale_exports()
+
+    allowed_ids = cfg.get_allowed_user_ids()
+    if not allowed_ids:
+        logger.critical(
+            "⚠️ ALLOWED_USER_IDS и ADMIN_USER_ID не заданы — доступ к боту полностью заблокирован (fail-closed)!"
+        )
+    else:
+        logger.info(f"🔒 Режим личного бота: доступ разрешён только user_id={sorted(allowed_ids)}")
+
     chats = chat_store.list_chats()
     logger.info(
         f"🚀 Запуск бота. Отслеживаемых чатов: {len(chats)} "
@@ -1452,7 +1544,11 @@ async def main() -> None:
             logger.info(
                 f"🚀 Бот запущен (режим long-polling, polling_timeout={cfg.POLLING_TIMEOUT}s)!"
             )
-            await dp.start_polling(bot, polling_timeout=cfg.POLLING_TIMEOUT)
+            await dp.start_polling(
+                bot,
+                polling_timeout=cfg.POLLING_TIMEOUT,
+                allowed_updates=["message", "callback_query"],
+            )
     finally:
         await bot.session.close()
 

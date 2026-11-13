@@ -482,8 +482,38 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertEqual(loaded.ADMIN_USER_ID, 111)
                 self.assertEqual(loaded.TG_API_ID, 12345)
                 self.assertEqual(bot.resolve_webhook_url(loaded), "https://example.up.railway.app")
-                self.assertTrue(bot.is_user_allowed(111, loaded))
-                self.assertFalse(bot.is_user_allowed(999, loaded))
+                self.assertTrue(bot.is_user_allowed(111, loaded, chat_type="private"))
+                self.assertFalse(bot.is_user_allowed(111, loaded, chat_type="group"))
+                self.assertFalse(bot.is_user_allowed(999, loaded, chat_type="private"))
+
+                # Fail-closed: пустой ALLOWED_USER_IDS + пустой ADMIN_USER_ID блокирует всех
+                empty_cfg = BotConfig(TELEGRAM_BOT_TOKEN="tok")
+                self.assertFalse(bot.is_user_allowed(111, empty_cfg, chat_type="private"))
+
+                # Middleware отклоняет посторонних и групповые чаты до вызова handler
+                called = []
+
+                async def dummy_handler(ev, data):
+                    called.append(ev)
+                    return "ok"
+
+                mw = bot.OwnerAccessMiddleware(cfg_provider=lambda: loaded)
+                unauth_msg = SimpleNamespace(
+                    from_user=SimpleNamespace(id=999, username="stranger"),
+                    chat=SimpleNamespace(id=999, type="private"),
+                )
+                group_msg = SimpleNamespace(
+                    from_user=SimpleNamespace(id=111, username="owner"),
+                    chat=SimpleNamespace(id=-1001, type="supergroup"),
+                )
+                owner_msg = SimpleNamespace(
+                    from_user=SimpleNamespace(id=111, username="owner"),
+                    chat=SimpleNamespace(id=111, type="private"),
+                )
+                self.assertIsNone(asyncio.run(mw(dummy_handler, unauth_msg, {})))
+                self.assertIsNone(asyncio.run(mw(dummy_handler, group_msg, {})))
+                self.assertEqual(asyncio.run(mw(dummy_handler, owner_msg, {})), "ok")
+                self.assertEqual(len(called), 1)
 
                 mgr = TelethonManager(loaded)
                 chats = [{"username": "uruguays", "title": "Уругвай", "total_messages": 120, "last_sync_at": "2026-11-13"}]
