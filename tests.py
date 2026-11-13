@@ -14,7 +14,10 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bot
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 import src.gdrive_client as gdrive_mod
+from src.public_web import normalize_site_verification_token, register_public_routes
 from src.chat_downloader import (
     extract_text_entities,
     normalize_username,
@@ -1078,6 +1081,53 @@ class TestGoogleDriveAndScheduler(unittest.TestCase):
         setup_kb = bot._build_error_action_keyboard("gdrive_setup")
         self.assertIsNotNone(setup_kb)
         self.assertEqual(setup_kb.inline_keyboard[0][0].callback_data, "gd:guide:1")
+
+        step2_with_domain, _ = bot.build_gdrive_guide_view(2, public_base_url="https://demo-app.up.railway.app")
+        self.assertIn("https://demo-app.up.railway.app/", step2_with_domain)
+        self.assertIn("https://demo-app.up.railway.app/privacy", step2_with_domain)
+        self.assertIn("demo-app.up.railway.app", step2_with_domain)
+
+    def test_public_web_pages_and_routes(self):
+        self.assertEqual(normalize_site_verification_token("abcDEF_12345"), "abcDEF_12345")
+        self.assertEqual(normalize_site_verification_token("googleabcDEF_12345.html"), "abcDEF_12345")
+        self.assertEqual(
+            normalize_site_verification_token('<meta name="google-site-verification" content="abcDEF_12345" />'),
+            "abcDEF_12345",
+        )
+        self.assertEqual(normalize_site_verification_token("../evil"), "")
+
+        async def _verify_routes():
+            app = web.Application()
+            register_public_routes(
+                app,
+                site_verification='<meta name="google-site-verification" content="verifyTok_999" />',
+                contact_email="owner@example.com",
+                base_url="https://demo-app.up.railway.app",
+            )
+            async with TestClient(TestServer(app)) as client:
+                home_resp = await client.get("/")
+                self.assertEqual(home_resp.status, 200)
+                home_body = await home_resp.text()
+                self.assertIn("tg-sum-bot", home_body)
+                self.assertIn('href="/privacy"', home_body)
+                self.assertIn('content="verifyTok_999"', home_body)
+
+                privacy_resp = await client.get("/privacy")
+                self.assertEqual(privacy_resp.status, 200)
+                privacy_body = await privacy_resp.text()
+                self.assertIn("https://www.googleapis.com/auth/drive.file", privacy_body)
+                self.assertIn("Google API Services User Data Policy", privacy_body)
+                self.assertIn("owner@example.com", privacy_body)
+
+                health_resp = await client.get("/health")
+                self.assertEqual(health_resp.status, 200)
+                self.assertEqual(await health_resp.json(), {"status": "ok"})
+
+                verify_resp = await client.get("/googleverifyTok_999.html")
+                self.assertEqual(verify_resp.status, 200)
+                self.assertEqual((await verify_resp.text()).strip(), "google-site-verification: googleverifyTok_999.html")
+
+        asyncio.run(_verify_routes())
 
 
 if __name__ == "__main__":

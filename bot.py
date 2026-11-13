@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -44,6 +45,7 @@ from src.gdrive_client import (
     GoogleDriveManager,
 )
 from src.notebook_export import export_notebooklm_markdown
+from src.public_web import register_public_routes, start_public_web_server
 from src.scheduler import (
     TIME_PRESETS,
     WEEKDAY_SHORT_RU,
@@ -499,10 +501,25 @@ def build_gdrive_panel_view(status: GDriveStatus) -> tuple[str, InlineKeyboardMa
 def build_gdrive_guide_view(
     step: int = 1,
     folder_name: Optional[str] = None,
+    public_base_url: Optional[str] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Строит интерактивный пошаговый гайд (шаги 1–4) по настройке Google Диска."""
     normalized_step = step if 1 <= step <= 4 else 1
     safe_folder = html.escape(folder_name or cfg.GOOGLE_DRIVE_FOLDER_NAME)
+    resolved_base = (public_base_url if public_base_url is not None else resolve_webhook_url(cfg)).strip().rstrip("/")
+    parsed_host = (urlparse(resolved_base).hostname or "").strip() if resolved_base else ""
+    if resolved_base and parsed_host:
+        branding_domain_hint = (
+            "   • Вкладка <b>Branding → App domain / Authorized domains</b> (если просит для Publish):\n"
+            f"     - Home page: <code>{html.escape(resolved_base)}/</code>\n"
+            f"     - Privacy policy: <code>{html.escape(resolved_base)}/privacy</code>\n"
+            f"     - Authorized domains: <code>{html.escape(parsed_host)}</code>\n"
+            "     - Логотип (App logo) НЕ загружайте → нажмите <b>Save</b>.\n"
+        )
+    else:
+        branding_domain_hint = (
+            "   • На вкладке <b>Branding</b> заполните поля со <code>*</code>, логотип (App logo) НЕ загружайте → <b>Save</b>.\n"
+        )
 
     steps: Dict[int, tuple[str, List[List[InlineKeyboardButton]]]] = {
         1: (
@@ -531,13 +548,13 @@ def build_gdrive_guide_view(
             "1. Откройте по кнопке ниже экран согласия (<b>Google Auth Platform → Overview / Audience</b> "
             "или <b>APIs &amp; Services → OAuth consent screen</b>).\n"
             "2. Если просит создать конфигурацию (<b>Get started</b>):\n"
-            "   • App name: <code>tg-sum-bot</code>\n"
-            "   • User support email: выберите ваш email\n"
-            "   • Audience: выберите <b>External</b> → укажите ваш email в контактах → Save / Create.\n"
+            "   • App name: <code>tg-sum-bot</code> | User support &amp; Developer email: ваш email\n"
+            "   • Audience: выберите <b>External</b> → Save / Create.\n"
             "3. <b>ВАЖНО (чтобы токен не отключался каждые 7 дней):</b>\n"
-            "   Откройте вкладку <b>Audience</b> → посмотрите <i>Publishing status</i>. "
-            "Если там <b>Testing</b> — нажмите <b>Publish App</b> и переведите в <b>In production</b>.\n\n"
-            "<i>Проходить проверку Google (Verification) НЕ нужно — для одного личного аккаунта достаточно In production.</i>",
+            f"{branding_domain_hint}"
+            "   • Откройте вкладку <b>Audience</b> → нажмите <b>Publish App</b> и переведите статус из "
+            "<b>Testing</b> в <b>In production</b>.\n\n"
+            "<i>В Verification Center (Prepare for verification) ничего отправлять НЕ нужно — для личного входа достаточно In production.</i>",
             [
                 [
                     InlineKeyboardButton(
@@ -2564,11 +2581,12 @@ async def run_webhook_server(bot: Bot, dp: Dispatcher, webhook_base_url: str) ->
     webhook_secret = cfg.WEBHOOK_SECRET or secrets.token_urlsafe(32)
     app = web.Application()
 
-    async def health(_request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok"})
-
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
+    register_public_routes(
+        app,
+        site_verification=cfg.GOOGLE_SITE_VERIFICATION,
+        contact_email=cfg.PRIVACY_CONTACT_EMAIL,
+        base_url=webhook_base_url,
+    )
 
     SimpleRequestHandler(
         dispatcher=dp,
@@ -2643,6 +2661,7 @@ async def main() -> None:
     webhook_base_url = resolve_webhook_url(cfg)
     use_webhook = cfg.BOT_MODE == "webhook" or (cfg.BOT_MODE != "polling" and bool(webhook_base_url))
     scheduler_task: Optional[asyncio.Task] = None
+    public_web_runner: Optional[web.AppRunner] = None
 
     try:
         scheduler_task = asyncio.create_task(
@@ -2651,6 +2670,25 @@ async def main() -> None:
         if use_webhook and webhook_base_url:
             await run_webhook_server(bot, dp, webhook_base_url)
         else:
+            should_run_public_http = bool(
+                os.getenv("RAILWAY_ENVIRONMENT")
+                or os.getenv("RAILWAY_PUBLIC_DOMAIN")
+                or os.getenv("PORT")
+                or cfg.GOOGLE_SITE_VERIFICATION
+            )
+            if should_run_public_http:
+                public_web_runner = await start_public_web_server(
+                    host="0.0.0.0",
+                    port=cfg.PORT,
+                    site_verification=cfg.GOOGLE_SITE_VERIFICATION,
+                    contact_email=cfg.PRIVACY_CONTACT_EMAIL,
+                    base_url=webhook_base_url,
+                )
+                logger.info(
+                    f"🌐 Публичная страница и Privacy Policy доступны на порту {cfg.PORT}"
+                    + (f" ({webhook_base_url}/privacy)" if webhook_base_url else "")
+                )
+
             await configure_bot_commands(bot)
             await bot.delete_webhook(drop_pending_updates=False)
             await notify_users_on_startup(bot)
@@ -2663,6 +2701,8 @@ async def main() -> None:
                 allowed_updates=["message", "callback_query"],
             )
     finally:
+        if public_web_runner is not None:
+            await public_web_runner.cleanup()
         if scheduler_task is not None and not scheduler_task.done():
             scheduler_task.cancel()
             try:

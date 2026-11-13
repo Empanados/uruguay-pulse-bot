@@ -98,6 +98,8 @@ class BotConfig:
     GOOGLE_CLIENT_SECRET: str = ""
     GOOGLE_DRIVE_SCOPES: str = DEFAULT_GDRIVE_SCOPES
     GOOGLE_DRIVE_FOLDER_NAME: str = "tg-sum-bot"
+    GOOGLE_SITE_VERIFICATION: str = ""
+    PRIVACY_CONTACT_EMAIL: str = ""
     BOT_TIMEZONE: str = DEFAULT_BOT_TIMEZONE
 
     NOTEBOOKLM_MAX_WORDS: int = 350_000
@@ -150,6 +152,8 @@ class BotConfig:
             or DEFAULT_GDRIVE_SCOPES,
             GOOGLE_DRIVE_FOLDER_NAME=os.getenv("GOOGLE_DRIVE_FOLDER_NAME", "tg-sum-bot").strip()
             or "tg-sum-bot",
+            GOOGLE_SITE_VERIFICATION=os.getenv("GOOGLE_SITE_VERIFICATION", "").strip(),
+            PRIVACY_CONTACT_EMAIL=os.getenv("PRIVACY_CONTACT_EMAIL", "").strip(),
             BOT_TIMEZONE=normalize_timezone_name(os.getenv("BOT_TIMEZONE", DEFAULT_BOT_TIMEZONE)),
             NOTEBOOKLM_MAX_WORDS=max(1_000, _parse_int(os.getenv("NOTEBOOKLM_MAX_WORDS", ""), 350_000)),
             NOTEBOOKLM_MAX_BYTES=max(
