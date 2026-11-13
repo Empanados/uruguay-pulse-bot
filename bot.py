@@ -1,4 +1,6 @@
 import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import html
 import logging
 import os
@@ -6,10 +8,11 @@ from pathlib import Path
 import secrets
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ChatAction, ChatType, ParseMode
+from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
@@ -22,7 +25,6 @@ from aiogram.types import (
     BotCommandScopeDefault,
     BufferedInputFile,
     CallbackQuery,
-    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -33,7 +35,27 @@ from aiohttp import web
 
 from src.chat_store import ChatListStore
 from src.config import BotConfig, config as default_config
-from src.notebook_export import NotebookExportResult, export_notebooklm_markdown
+from src.gdrive_client import (
+    GDriveApiError,
+    GDriveNotAuthorizedError,
+    GDriveNotConfiguredError,
+    GDriveStatus,
+    GDriveUploadResult,
+    GoogleDriveManager,
+)
+from src.notebook_export import export_notebooklm_markdown
+from src.scheduler import (
+    TIME_PRESETS,
+    WEEKDAY_SHORT_RU,
+    ScheduleSettings,
+    ScheduleStore,
+    compute_next_run,
+    format_every_week_phrase,
+    format_schedule_line,
+    parse_time_hhmm,
+    scheduler_loop,
+    validate_timezone_name,
+)
 from src.telethon_auth import (
     PendingAuthNotFoundError,
     TelethonManager,
@@ -51,7 +73,7 @@ logger = logging.getLogger("tg-export-bot")
 
 router = Router()
 
-# Runtime singletons initialized in create_runtime() / main()
+# Runtime singletons
 cfg: BotConfig = default_config
 chat_store = ChatListStore(
     list_path=cfg.CHATS_LIST_PATH,
@@ -59,9 +81,12 @@ chat_store = ChatListStore(
     seed_path=cfg.CHATS_SEED_PATH,
 )
 telethon_mgr = TelethonManager(cfg)
+gdrive_mgr = GoogleDriveManager(cfg)
+schedule_store = ScheduleStore(cfg.SCHEDULE_CONFIG_PATH, default_timezone=cfg.BOT_TIMEZONE)
 _qr_wait_tasks: Dict[int, asyncio.Task] = {}
 _auth_ui_locks: Dict[int, asyncio.Lock] = {}
 _last_auth_phones: Dict[int, str] = {}
+_sync_pipeline_lock = asyncio.Lock()
 
 
 def _get_auth_ui_lock(user_id: int) -> asyncio.Lock:
@@ -77,6 +102,9 @@ class BotStates(StatesGroup):
     waiting_auth_phone = State()
     waiting_auth_code = State()
     waiting_auth_2fa = State()
+    waiting_gdrive_oauth_code = State()
+    waiting_schedule_time = State()
+    waiting_schedule_tz = State()
 
 
 def is_user_allowed(
@@ -158,8 +186,19 @@ def resolve_webhook_url(bot_cfg: Optional[BotConfig] = None) -> str:
 
 
 def format_telethon_error(exc: Exception) -> str:
-    """Преобразует исключения Telethon и хранилища в понятные сообщения на русском."""
-    if isinstance(exc, (TelethonNotConfiguredError, TelethonNotAuthorizedError, PendingAuthNotFoundError, ValueError)):
+    """Преобразует исключения Telethon, Google Drive и хранилища в понятные сообщения на русском."""
+    if isinstance(
+        exc,
+        (
+            TelethonNotConfiguredError,
+            TelethonNotAuthorizedError,
+            PendingAuthNotFoundError,
+            GDriveNotConfiguredError,
+            GDriveNotAuthorizedError,
+            GDriveApiError,
+            ValueError,
+        ),
+    ):
         return str(exc)
 
     name = type(exc).__name__
@@ -245,7 +284,23 @@ async def _safe_edit_text(
         pass
 
 
-def build_main_menu_text(chats: List[Dict], mgr: TelethonManager) -> str:
+def _format_bytes_human(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} Б"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} КБ"
+    return f"{num_bytes / (1024 * 1024):.2f} МБ"
+
+
+def build_main_menu_text(
+    chats: List[Dict],
+    mgr: TelethonManager,
+    gdrive: Optional[GoogleDriveManager] = None,
+    sched_store: Optional[ScheduleStore] = None,
+) -> str:
+    active_gdrive = gdrive or gdrive_mgr
+    active_sched = sched_store or schedule_store
+
     if not mgr.has_credentials():
         auth_line = "🔴 Telegram API не настроен (нет <code>TG_API_ID</code> / <code>TG_API_HASH</code>)"
     elif mgr.has_saved_session():
@@ -253,10 +308,28 @@ def build_main_menu_text(chats: List[Dict], mgr: TelethonManager) -> str:
     else:
         auth_line = "🟡 Требуется вход в Telegram-аккаунт (нажмите <b>🔑 Telegram-аккаунт</b>)"
 
+    gd_status = active_gdrive.get_cached_status()
+    if not gd_status.configured:
+        gd_line = "🔴 Google Диск не настроен (нет <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>)"
+    elif gd_status.authorized:
+        folder_name = html.escape(gd_status.root_folder_name or cfg.GOOGLE_DRIVE_FOLDER_NAME)
+        if gd_status.root_folder_url:
+            folder_ref = f'<a href="{html.escape(gd_status.root_folder_url)}">{folder_name}</a>'
+        else:
+            folder_ref = f"<code>{folder_name}</code>"
+        gd_line = f"🟢 Google Диск подключён (папка {folder_ref})"
+    else:
+        gd_line = "🟡 Требуется подключение Google Диска (нажмите <b>☁️ Google Диск</b>)"
+
+    sched_cfg = active_sched.load()
+    sched_line = f"⏰ <b>Автовыгрузка:</b> {html.escape(format_schedule_line(sched_cfg))}"
+
     lines = [
-        "📚 <b>Telegram → Google NotebookLM Экспортёр</b>",
+        "📚 <b>Telegram → Google Drive (NotebookLM) Экспортёр</b>",
         "",
         auth_line,
+        gd_line,
+        sched_line,
         "",
         f"📋 <b>Отслеживаемые чаты ({len(chats)}):</b>",
     ]
@@ -280,7 +353,8 @@ def build_main_menu_text(chats: List[Dict], mgr: TelethonManager) -> str:
     lines.extend(
         [
             "",
-            "💡 Выгружается только текст (без медиа) с инкрементальной докачкой и сохранением в <code>.md</code> для Google NotebookLM.",
+            "💡 Выгружается только текст (без медиа) в <code>.md</code> для NotebookLM. "
+            "Файлы сохраняются в подпапки на Google Диске, в чат приходит отчёт.",
         ]
     )
     return "\n".join(lines)
@@ -322,10 +396,164 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     )
     rows.append(
         [
+            InlineKeyboardButton(text="☁️ Google Диск", callback_data="menu:gdrive"),
+            InlineKeyboardButton(text="⏰ Расписание", callback_data="menu:schedule"),
+        ]
+    )
+    rows.append(
+        [
             InlineKeyboardButton(text="🔑 Telegram-аккаунт", callback_data="menu:auth"),
             InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:refresh"),
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_gdrive_panel_view(status: GDriveStatus) -> tuple[str, InlineKeyboardMarkup]:
+    if not status.configured:
+        text = (
+            "🔴 <b>Google Диск не настроен</b>\n\n"
+            "Задайте переменные окружения <code>GOOGLE_CLIENT_ID</code> и "
+            "<code>GOOGLE_CLIENT_SECRET</code> (Desktop OAuth client из Google Cloud Console)."
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")]]
+        )
+        return text, kb
+
+    if status.authorized and not status.error:
+        folder_name = html.escape(status.root_folder_name or cfg.GOOGLE_DRIVE_FOLDER_NAME)
+        folder_link = (
+            f'<a href="{html.escape(status.root_folder_url)}">{folder_name}</a>'
+            if status.root_folder_url
+            else f"<code>{folder_name}</code>"
+        )
+        email_line = f"\n• Аккаунт: <code>{html.escape(status.owner_email)}</code>" if status.owner_email else ""
+        text = (
+            "🟢 <b>Google Диск подключён (безопасный режим drive.file)</b>\n"
+            f"{email_line}\n"
+            f"• Корневая папка: {folder_link}\n"
+            "• Структура: <code>&lt;папка&gt;/&lt;username&gt;/&lt;username&gt;.md</code>\n\n"
+            "💡 Бот видит только созданную им папку и её подпапки. "
+            "При желании можете перетащить эту папку внутрь вашей папки <b>chats</b> на Google Диске — "
+            "привязка сохранится автоматически."
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📂 Проверить / создать папку", callback_data="gd:check_folder")],
+                [InlineKeyboardButton(text="🔄 Переподключить Google", callback_data="gd:connect")],
+                [InlineKeyboardButton(text="🚪 Отключить Google Диск", callback_data="gd:logout")],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")],
+            ]
+        )
+        return text, kb
+
+    err_hint = f"\n⚠️ <i>{html.escape(status.error)}</i>\n" if status.error else ""
+    text = (
+        "☁️ <b>Подключение Google Диска</b>\n"
+        f"{err_hint}\n"
+        "Все выгруженные <code>.md</code> файлы сохраняются прямо на ваш Google Диск "
+        "в отдельные подпапки по каждому чату (в переписку Telegram файлы не отправляются).\n\n"
+        "Используется безопасное разрешение <code>drive.file</code>: бот не имеет доступа к остальным "
+        "файлам на вашем Диске и работает только со своей папкой."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔐 Подключить Google Диск", callback_data="gd:connect")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")],
+        ]
+    )
+    return text, kb
+
+
+def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKeyboardMarkup]:
+    norm = settings.normalized()
+    now_utc = datetime.now(timezone.utc)
+    now_local = now_utc.astimezone(ZoneInfo(norm.timezone))
+    next_local = compute_next_run(norm, now_utc=now_utc)
+    phrase = format_every_week_phrase(norm.weekday, norm.hour, norm.minute)
+
+    lines = [
+        "⏰ <b>Настройка расписания автовыгрузки</b>",
+        "",
+        f"• Статус: {'🟢 <b>Включено</b>' if norm.enabled else '⏸ <b>Выключено</b>'}",
+        f"• График (на все чаты): <b>{html.escape(phrase)}</b>",
+        f"• Часовой пояс: <code>{html.escape(norm.timezone)}</code> (сейчас {now_local.strftime('%d.%m %H:%M')})",
+    ]
+    if norm.enabled:
+        lines.append(f"• Ближайший запуск: <b>{next_local.strftime('%d.%m.%Y %H:%M')}</b>")
+    if norm.last_run_at:
+        try:
+            last_dt = datetime.fromisoformat(norm.last_run_at.replace("Z", "+00:00")).astimezone(
+                ZoneInfo(norm.timezone)
+            )
+            last_str = last_dt.strftime("%d.%m.%Y %H:%M")
+        except ValueError:
+            last_str = norm.last_run_at
+        lines.append(f"• Последний автозапуск: {last_str} ({html.escape(norm.last_run_status or 'ok')})")
+        if norm.last_run_summary:
+            lines.append(f"  <i>{html.escape(norm.last_run_summary)}</i>")
+
+    day_row_1 = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if norm.weekday == wd else ''}{WEEKDAY_SHORT_RU[wd]}",
+            callback_data=f"sched:wd:{wd}",
+        )
+        for wd in range(4)
+    ]
+    day_row_2 = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if norm.weekday == wd else ''}{WEEKDAY_SHORT_RU[wd]}",
+            callback_data=f"sched:wd:{wd}",
+        )
+        for wd in range(4, 7)
+    ]
+
+    time_btns = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if (norm.hour == h and norm.minute == m) else ''}{h:02d}:{m:02d}",
+            callback_data=f"sched:time:{h:02d}:{m:02d}",
+        )
+        for h, m in TIME_PRESETS
+    ]
+
+    toggle_label = "⏸ Выключить расписание" if norm.enabled else "▶️ Включить расписание"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=toggle_label, callback_data="sched:toggle")],
+            day_row_1,
+            day_row_2,
+            time_btns[:3],
+            time_btns[3:],
+            [
+                InlineKeyboardButton(text="✏️ Своё время (ЧЧ:ММ)", callback_data="sched:time_custom"),
+                InlineKeyboardButton(text="🌍 Часовой пояс", callback_data="sched:tz_menu"),
+            ],
+            [InlineKeyboardButton(text="🚀 Запустить все чаты сейчас", callback_data="sched:run_now")],
+            [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")],
+        ]
+    )
+    return "\n".join(lines), kb
+
+
+def build_schedule_timezone_keyboard(current_tz: str) -> InlineKeyboardMarkup:
+    presets = [
+        ("🇺🇾 Монтевидео (UTC-3)", "America/Montevideo"),
+        ("🇦🇷 Буэнос-Айрес (UTC-3)", "America/Argentina/Buenos_Aires"),
+        ("🇷🇺 Москва (UTC+3)", "Europe/Moscow"),
+        ("🌐 UTC", "UTC"),
+    ]
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"{'✅ ' if current_tz == tz_id else ''}{label}",
+                callback_data=f"sched:tz:{tz_id}",
+            )
+        ]
+        for label, tz_id in presets
+    ]
+    rows.append([InlineKeyboardButton(text="✏️ Ввести пояс вручную", callback_data="sched:tz_custom")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад к расписанию", callback_data="menu:schedule")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -431,6 +659,7 @@ def _cancel_qr_task(user_id: int) -> None:
 
 async def _cleanup_all_pending_auth(user_id: int) -> None:
     _cancel_qr_task(user_id)
+    gdrive_mgr.cancel_pending_oauth(user_id)
     await telethon_mgr.cancel_pending_auth(user_id)
 
 
@@ -442,35 +671,262 @@ def _cleanup_export_files(files: List[Path]) -> None:
             pass
 
 
-async def _send_notebooklm_files(
+def is_sync_busy() -> bool:
+    return telethon_mgr.is_locked() or _sync_pipeline_lock.locked()
+
+
+async def _send_long_safe_message(
     bot: Bot,
     chat_id: int,
-    sync_result: Dict,
-    export_res: NotebookExportResult,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    max_len: int = 3900,
 ) -> None:
-    new_count = sync_result.get("new_messages", 0)
-    total_parts = len(export_res.files)
-    for idx, file_path in enumerate(export_res.files, start=1):
-        stat = export_res.part_stats[idx - 1]
-        await bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
-        caption: Optional[str] = None
-        if idx == total_parts:
-            part_note = f"\n• Частей: {total_parts}" if total_parts > 1 else ""
-            caption = (
-                f"✅ @{export_res.username} ({export_res.chat_title})\n"
-                f"• Новых сообщений: +{new_count}\n"
-                f"• Всего в архиве: {export_res.total_messages}\n"
-                f"• Слов в экспорте: {export_res.total_words}{part_note}\n"
-                f"• Период файла: {stat['period']}\n\n"
-                "📘 Загрузите .md файл(ы) в Google NotebookLM (Add sources → Upload)."
-            )
-            if len(caption) > 1000:
-                caption = caption[:997] + "..."
-        await bot.send_document(
-            chat_id=chat_id,
-            document=FSInputFile(file_path),
-            caption=caption,
+    if len(text) <= max_len:
+        await send_safe_message(bot, chat_id, text, reply_markup=reply_markup)
+        return
+
+    chunks: List[str] = []
+    current_lines: List[str] = []
+    cur_len = 0
+    for line in text.splitlines():
+        line_len = len(line) + 1
+        if current_lines and cur_len + line_len > max_len:
+            chunks.append("\n".join(current_lines))
+            current_lines = [line]
+            cur_len = line_len
+        else:
+            current_lines.append(line)
+            cur_len += line_len
+    if current_lines:
+        chunks.append("\n".join(current_lines))
+
+    for idx, chunk in enumerate(chunks):
+        is_last = idx == len(chunks) - 1
+        await send_safe_message(bot, chat_id, chunk, reply_markup=reply_markup if is_last else None)
+
+
+@dataclass
+class ChatSyncOutcome:
+    ok: bool
+    username: str
+    title: str = ""
+    new_messages: int = 0
+    total_messages: int = 0
+    total_words: int = 0
+    period: str = ""
+    drive_result: Optional[GDriveUploadResult] = None
+    error: str = ""
+    fatal_auth: bool = False
+    error_type: str = ""
+
+
+def _build_error_action_keyboard(error_type: str) -> Optional[InlineKeyboardMarkup]:
+    if error_type == "telethon_auth":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="🔑 Войти в Telegram", callback_data="menu:auth")]]
         )
+    if error_type == "gdrive_auth":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="☁️ Подключить Google Диск", callback_data="menu:gdrive")]]
+        )
+    return None
+
+
+def format_chat_sync_report(outcome: ChatSyncOutcome) -> str:
+    uname_safe = html.escape(outcome.username)
+    if not outcome.ok:
+        return f"❌ Не удалось выгрузить <b>@{uname_safe}</b>:\n{html.escape(outcome.error)}"
+
+    if outcome.total_messages == 0 or outcome.drive_result is None:
+        return (
+            f"ℹ️ <b>@{uname_safe}</b> ({html.escape(outcome.title or f'@{outcome.username}')})\n"
+            "Пока нет текстовых сообщений для выгрузки."
+        )
+
+    res = outcome.drive_result
+    title_safe = html.escape(outcome.title or f"@{outcome.username}")
+    lines = [
+        f"✅ <b>@{uname_safe}</b> ({title_safe})",
+        f"• Новых сообщений: <b>+{outcome.new_messages}</b>",
+        f"• Всего в архиве: {outcome.total_messages:,} | Слов: {outcome.total_words:,}".replace(",", " "),
+    ]
+    if outcome.period:
+        lines.append(f"• Период: {html.escape(outcome.period)}")
+    lines.append(
+        f'• Google Диск: <a href="{html.escape(res.chat_folder_url)}">{html.escape(res.root_folder_name)}/{uname_safe}</a>'
+    )
+    for item in res.files:
+        act = "создан" if item.action == "created" else "обновлён"
+        lines.append(
+            f'  ↳ <a href="{html.escape(item.url)}">{html.escape(item.name)}</a> '
+            f"({act}, {_format_bytes_human(item.size_bytes)})"
+        )
+    if res.trashed_stale_count:
+        lines.append(f"• Устаревших частей в корзину: {res.trashed_stale_count}")
+    return "\n".join(lines)
+
+
+def format_batch_sync_report(
+    trigger_label: str,
+    outcomes: List[ChatSyncOutcome],
+) -> tuple[str, str, str]:
+    """Возвращает (overall_status, short_summary, full_html_report)."""
+    ok_count = sum(1 for o in outcomes if o.ok)
+    err_count = len(outcomes) - ok_count
+    total_new = sum(o.new_messages for o in outcomes if o.ok)
+    total_files = sum(len(o.drive_result.files) for o in outcomes if o.drive_result is not None)
+
+    if err_count == 0:
+        status = "ok"
+        header_icon = "✅"
+    elif ok_count > 0:
+        status = "partial"
+        header_icon = "⚠️"
+    else:
+        status = "error"
+        header_icon = "❌"
+
+    short_summary = f"чатов: {ok_count}/{len(outcomes)}, +{total_new} сообщ., файлов: {total_files}"
+    root_url = next((o.drive_result.root_folder_url for o in outcomes if o.drive_result is not None), None)
+    root_name = next((o.drive_result.root_folder_name for o in outcomes if o.drive_result is not None), cfg.GOOGLE_DRIVE_FOLDER_NAME)
+
+    lines = [
+        f"{header_icon} <b>{html.escape(trigger_label)}</b>",
+        f"• Обработано чатов: <b>{ok_count}/{len(outcomes)}</b> (ошибок: {err_count})",
+        f"• Новых текстовых сообщений: <b>+{total_new}</b>",
+        f"• Обновлено .md файлов в Google Drive: <b>{total_files}</b>",
+    ]
+    if root_url:
+        lines.append(f'• Корневая папка: <a href="{html.escape(root_url)}">{html.escape(root_name)}</a>')
+    lines.append("")
+
+    for o in outcomes:
+        uname = html.escape(o.username)
+        if not o.ok:
+            lines.append(f"❌ <b>@{uname}</b>: {html.escape(o.error)}")
+        elif o.drive_result is None or o.total_messages == 0:
+            lines.append(f"ℹ️ <b>@{uname}</b>: текстовых сообщений пока нет")
+        else:
+            files_count = len(o.drive_result.files)
+            lines.append(
+                f'✅ <b>@{uname}</b>: +{o.new_messages} (всего {o.total_messages:,}, '
+                f'{files_count} файл., <a href="{html.escape(o.drive_result.chat_folder_url)}">папка</a>)'.replace(",", " ")
+            )
+
+    return status, short_summary, "\n".join(lines)
+
+
+async def _sync_one_chat_pipeline(
+    username: str,
+    *,
+    progress_callback: Optional[Callable[[int, int], Awaitable[None]]] = None,
+    stage_callback: Optional[Callable[[str, int, int], Awaitable[None]]] = None,
+    active_telethon: Optional[TelethonManager] = None,
+    active_gdrive: Optional[GoogleDriveManager] = None,
+    active_chat_store: Optional[ChatListStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+) -> ChatSyncOutcome:
+    tm = active_telethon or telethon_mgr
+    gm = active_gdrive or gdrive_mgr
+    cs = active_chat_store or chat_store
+    acfg = active_cfg or cfg
+
+    if not gm.has_credentials():
+        return ChatSyncOutcome(
+            ok=False,
+            username=username,
+            error="Google Диск не настроен (нет GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).",
+            fatal_auth=True,
+            error_type="gdrive_auth",
+        )
+    if not gm.has_authorized_token():
+        return ChatSyncOutcome(
+            ok=False,
+            username=username,
+            error="Сначала подключите Google Диск (/gdrive) — файлы выгружаются только туда.",
+            fatal_auth=True,
+            error_type="gdrive_auth",
+        )
+
+    export_files: List[Path] = []
+    try:
+        sync_res = await tm.sync_chat(
+            username=username,
+            archive_dir=acfg.CHATS_ARCHIVE_DIR,
+            progress_callback=progress_callback,
+        )
+        cs.update_chat_stats(username, sync_res)
+
+        if stage_callback is not None:
+            await stage_callback("export", 0, 0)
+
+        archive_path = Path(sync_res["file"])
+        export_res = await asyncio.to_thread(
+            export_notebooklm_markdown,
+            archive_path=archive_path,
+            export_dir=acfg.EXPORTS_DIR,
+            username=username,
+            chat_title=sync_res.get("title"),
+            max_words_per_file=acfg.NOTEBOOKLM_MAX_WORDS,
+            max_bytes_per_file=acfg.NOTEBOOKLM_MAX_BYTES,
+        )
+        export_files = list(export_res.files)
+        title = str(sync_res.get("title") or export_res.chat_title or f"@{username}")
+        new_msgs = int(sync_res.get("new_messages") or 0)
+
+        if export_res.total_messages == 0 or not export_files:
+            return ChatSyncOutcome(
+                ok=True,
+                username=username,
+                title=title,
+                new_messages=new_msgs,
+                total_messages=0,
+                total_words=0,
+            )
+
+        if stage_callback is not None:
+            await stage_callback("upload", len(export_files), export_res.total_words)
+
+        drive_res = await gm.sync_chat_markdown_files(username=username, files=export_files)
+        first_period = str(export_res.part_stats[0]["period"]).split(" — ", 1)[0]
+        last_period = str(export_res.part_stats[-1]["period"]).split(" — ", 1)[-1]
+        full_period = f"{first_period} — {last_period}"
+        return ChatSyncOutcome(
+            ok=True,
+            username=username,
+            title=title,
+            new_messages=new_msgs,
+            total_messages=export_res.total_messages,
+            total_words=export_res.total_words,
+            period=full_period,
+            drive_result=drive_res,
+        )
+    except TelethonNotAuthorizedError as e:
+        return ChatSyncOutcome(
+            ok=False,
+            username=username,
+            error=format_telethon_error(e),
+            fatal_auth=True,
+            error_type="telethon_auth",
+        )
+    except GDriveNotAuthorizedError as e:
+        return ChatSyncOutcome(
+            ok=False,
+            username=username,
+            error=format_telethon_error(e),
+            fatal_auth=True,
+            error_type="gdrive_auth",
+        )
+    except Exception as e:
+        return ChatSyncOutcome(
+            ok=False,
+            username=username,
+            error=format_telethon_error(e),
+            fatal_auth=False,
+        )
+    finally:
+        _cleanup_export_files(export_files)
 
 
 async def perform_single_download(
@@ -478,9 +934,32 @@ async def perform_single_download(
     tg_chat_id: int,
     username: str,
     status_message: Optional[Message] = None,
+    *,
+    active_telethon: Optional[TelethonManager] = None,
+    active_gdrive: Optional[GoogleDriveManager] = None,
+    active_chat_store: Optional[ChatListStore] = None,
+    active_cfg: Optional[BotConfig] = None,
 ) -> bool:
-    """Синхронизирует один чат через Telethon, собирает .md и отправляет в Telegram."""
+    """Синхронизирует один чат через Telethon, сохраняет .md на Google Диск и шлёт отчёт в Telegram."""
+    gm = active_gdrive or gdrive_mgr
     uname_safe = html.escape(username)
+
+    if not gm.has_credentials():
+        await send_safe_message(
+            bot,
+            tg_chat_id,
+            "🔴 Google Диск не настроен (нет <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>).",
+        )
+        return False
+    if not gm.has_authorized_token():
+        await send_safe_message(
+            bot,
+            tg_chat_id,
+            "🟡 Сначала подключите Google Диск — файлы выгружаются только туда.",
+            reply_markup=_build_error_action_keyboard("gdrive_auth"),
+        )
+        return False
+
     if status_message is None:
         status_message = await send_safe_message(
             bot,
@@ -502,72 +981,137 @@ async def perform_single_download(
             f"Просмотрено: {scanned:,} | Новых текстовых: {new_msgs:,}".replace(",", " "),
         )
 
-    export_files: List[Path] = []
-    try:
-        sync_res = await telethon_mgr.sync_chat(
-            username=username,
-            archive_dir=cfg.CHATS_ARCHIVE_DIR,
-            progress_callback=on_progress,
-        )
-        chat_store.update_chat_stats(username, sync_res)
-
-        if status_message is not None:
+    async def on_stage(stage: str, file_count: int, total_words: int) -> None:
+        if status_message is None:
+            return
+        if stage == "export":
             await _safe_edit_text(
                 status_message,
                 f"📝 Формирую <code>.md</code> для Google NotebookLM (<b>@{uname_safe}</b>)...",
             )
-
-        archive_path = Path(sync_res["file"])
-        export_res = await asyncio.to_thread(
-            export_notebooklm_markdown,
-            archive_path=archive_path,
-            export_dir=cfg.EXPORTS_DIR,
-            username=username,
-            chat_title=sync_res.get("title"),
-            max_words_per_file=cfg.NOTEBOOKLM_MAX_WORDS,
-            max_bytes_per_file=cfg.NOTEBOOKLM_MAX_BYTES,
-        )
-        export_files = list(export_res.files)
-
-        if export_res.total_messages == 0 or not export_files:
-            msg_text = f"ℹ️ В чате <b>@{uname_safe}</b> пока нет текстовых сообщений."
-            if status_message is not None:
-                await _safe_edit_text(status_message, msg_text)
-            else:
-                await send_safe_message(bot, tg_chat_id, msg_text)
-            return True
-
-        if status_message is not None:
+        elif stage == "upload":
             await _safe_edit_text(
                 status_message,
-                f"📤 Отправляю <code>.md</code> для <b>@{uname_safe}</b> "
-                f"({len(export_files)} файл., {export_res.total_words:,} слов)...".replace(",", " "),
+                f"☁️ Загружаю на Google Диск (<b>@{uname_safe}</b>: "
+                f"{file_count} файл., {total_words:,} слов)...".replace(",", " "),
             )
 
-        await _send_notebooklm_files(bot, tg_chat_id, sync_res, export_res)
+    async with _sync_pipeline_lock:
+        outcome = await _sync_one_chat_pipeline(
+            username,
+            progress_callback=on_progress,
+            stage_callback=on_stage,
+            active_telethon=active_telethon,
+            active_gdrive=active_gdrive,
+            active_chat_store=active_chat_store,
+            active_cfg=active_cfg,
+        )
+
+    report = format_chat_sync_report(outcome)
+    markup = _build_error_action_keyboard(outcome.error_type) if not outcome.ok else None
+    if status_message is not None and len(report) <= 3900:
+        await _safe_edit_text(status_message, report, reply_markup=markup)
+    else:
         if status_message is not None:
             try:
                 await status_message.delete()
             except Exception:
                 pass
-        return True
-    except Exception as e:
-        err_text = html.escape(format_telethon_error(e))
-        fail_msg = f"❌ Не удалось выгрузить <b>@{uname_safe}</b>:\n{err_text}"
-        markup = None
-        if isinstance(e, TelethonNotAuthorizedError):
-            markup = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="🔑 Войти в Telegram", callback_data="menu:auth")]
-                ]
+        await _send_long_safe_message(bot, tg_chat_id, report, reply_markup=markup)
+    return outcome.ok
+
+
+async def perform_batch_sync(
+    bot: Bot,
+    notify_chat_ids: List[int],
+    trigger_label: str,
+    *,
+    interactive_chat_id: Optional[int] = None,
+    active_telethon: Optional[TelethonManager] = None,
+    active_gdrive: Optional[GoogleDriveManager] = None,
+    active_chat_store: Optional[ChatListStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+) -> tuple[str, str]:
+    """Последовательно выгружает все чаты в подпапки Google Диска и рассылает отчёт в Telegram."""
+    tm = active_telethon or telethon_mgr
+    gm = active_gdrive or gdrive_mgr
+    cs = active_chat_store or chat_store
+    targets = sorted(set(notify_chat_ids))
+
+    async def _broadcast_error(msg: str, err_type: str = "") -> None:
+        kb = _build_error_action_keyboard(err_type)
+        for cid in targets:
+            await send_safe_message(bot, cid, msg, reply_markup=kb)
+
+    async with _sync_pipeline_lock:
+        chats = cs.list_chats()
+        if not chats:
+            note = f"ℹ️ <b>{html.escape(trigger_label)}</b>: список отслеживаемых чатов пуст."
+            for cid in targets:
+                await send_safe_message(bot, cid, note)
+            return "skipped", "список чатов пуст"
+
+        if not gm.has_credentials():
+            await _broadcast_error(
+                f"❌ <b>{html.escape(trigger_label)}</b>: Google Диск не настроен "
+                "(нет <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>)."
             )
+            return "error", "Google Диск не настроен"
+
+        if not gm.has_authorized_token():
+            await _broadcast_error(
+                f"⚠️ <b>{html.escape(trigger_label)}</b>: Google Диск не подключён. "
+                "Откройте /gdrive и авторизуйтесь.",
+                err_type="gdrive_auth",
+            )
+            return "error", "Google Диск не авторизован"
+
+        if not tm.has_credentials() or not tm.has_saved_session():
+            await _broadcast_error(
+                f"⚠️ <b>{html.escape(trigger_label)}</b>: Telegram-сессия не подключена. Откройте /auth.",
+                err_type="telethon_auth",
+            )
+            return "error", "Telegram-сессия не авторизована"
+
+        status_message: Optional[Message] = None
+        if interactive_chat_id is not None:
+            status_message = await send_safe_message(
+                bot,
+                interactive_chat_id,
+                f"⏳ <b>{html.escape(trigger_label)}</b>: запускаю выгрузку {len(chats)} чат(ов)...",
+            )
+
+        outcomes: List[ChatSyncOutcome] = []
+        total = len(chats)
+        for idx, item in enumerate(chats, start=1):
+            uname = item["username"]
+            if status_message is not None:
+                await _safe_edit_text(
+                    status_message,
+                    f"⏳ <b>{html.escape(trigger_label)}</b> [{idx}/{total}]: "
+                    f"обрабатываю <b>@{html.escape(uname)}</b>...",
+                )
+            outcome = await _sync_one_chat_pipeline(
+                uname,
+                active_telethon=tm,
+                active_gdrive=gm,
+                active_chat_store=cs,
+                active_cfg=active_cfg,
+            )
+            outcomes.append(outcome)
+            if not outcome.ok and outcome.fatal_auth:
+                break
+
         if status_message is not None:
-            await _safe_edit_text(status_message, fail_msg, reply_markup=markup)
-        else:
-            await send_safe_message(bot, tg_chat_id, fail_msg, reply_markup=markup)
-        return False
-    finally:
-        _cleanup_export_files(export_files)
+            try:
+                await status_message.delete()
+            except Exception:
+                pass
+
+    status, short_summary, full_report = format_batch_sync_report(trigger_label, outcomes)
+    for cid in targets:
+        await _send_long_safe_message(bot, cid, full_report)
+    return status, short_summary
 
 
 # ==========================================
@@ -701,7 +1245,7 @@ async def cmd_download(message: Message, command: CommandObject, state: FSMConte
         )
         return
 
-    if telethon_mgr.is_locked():
+    if is_sync_busy():
         await send_safe_message(
             message.bot,
             message.chat.id,
@@ -718,6 +1262,50 @@ async def cmd_download(message: Message, command: CommandObject, state: FSMConte
         return
 
     await perform_single_download(message.bot, message.chat.id, target)
+
+
+async def _show_gdrive_panel(
+    bot: Bot,
+    chat_id: int,
+    edit_target: Optional[Message] = None,
+) -> None:
+    status = await gdrive_mgr.check_status()
+    text, markup = build_gdrive_panel_view(status)
+    if edit_target is not None:
+        await _safe_edit_text(edit_target, text, reply_markup=markup)
+    else:
+        await send_safe_message(bot, chat_id, text, reply_markup=markup)
+
+
+async def _show_schedule_panel(
+    bot: Bot,
+    chat_id: int,
+    edit_target: Optional[Message] = None,
+) -> None:
+    settings = schedule_store.load()
+    text, markup = build_schedule_panel_view(settings)
+    if edit_target is not None:
+        await _safe_edit_text(edit_target, text, reply_markup=markup)
+    else:
+        await send_safe_message(bot, chat_id, text, reply_markup=markup)
+
+
+@router.message(Command("gdrive"))
+async def cmd_gdrive(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(message.from_user.id)
+    await _show_gdrive_panel(message.bot, message.chat.id)
+
+
+@router.message(Command("schedule"))
+async def cmd_schedule(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(message.from_user.id)
+    await _show_schedule_panel(message.bot, message.chat.id)
 
 
 async def _show_auth_panel(
@@ -897,7 +1485,7 @@ async def cb_download_chat(callback: CallbackQuery) -> None:
         await callback.answer()
         return
 
-    if telethon_mgr.is_locked():
+    if is_sync_busy():
         await callback.answer("Другая выгрузка уже выполняется, подождите.", show_alert=True)
         return
 
@@ -905,21 +1493,250 @@ async def cb_download_chat(callback: CallbackQuery) -> None:
     await callback.answer("Запускаю выгрузку...")
 
     if target == "__all__":
-        chats = chat_store.list_chats()
-        if not chats:
-            await send_safe_message(callback.message.bot, callback.message.chat.id, "Список чатов пуст.")
-            return
-        for item in chats:
-            ok = await perform_single_download(
-                callback.message.bot,
-                callback.message.chat.id,
-                item["username"],
-            )
-            if not ok and not telethon_mgr.has_saved_session():
-                break
+        await perform_batch_sync(
+            callback.message.bot,
+            notify_chat_ids=[callback.message.chat.id],
+            trigger_label="📦 Ручная выгрузка всех чатов",
+            interactive_chat_id=callback.message.chat.id,
+        )
         return
 
     await perform_single_download(callback.message.bot, callback.message.chat.id, target)
+
+
+@router.callback_query(F.data == "menu:gdrive")
+async def cb_menu_gdrive(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    if callback.message:
+        await _show_gdrive_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "gd:connect")
+async def cb_gdrive_connect(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    try:
+        auth_url = gdrive_mgr.start_oauth(callback.from_user.id)
+    except Exception as e:
+        await callback.answer(format_telethon_error(e), show_alert=True)
+        return
+
+    await state.set_state(BotStates.waiting_gdrive_oauth_code)
+    if callback.message:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔗 Открыть вход Google", url=auth_url)],
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="gd:cancel")],
+            ]
+        )
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "🔐 <b>Подключение Google Диска</b>\n\n"
+            "1. Нажмите <b>🔗 Открыть вход Google</b> и подтвердите доступ <code>drive.file</code>.\n"
+            "   <i>(Если появится экран «Приложение не проверено Google», нажмите «Дополнительно → Перейти».)</i>\n"
+            "2. После согласия браузер откроет страницу <code>localhost</code> с ошибкой подключения — "
+            "<b>это нормально</b>.\n"
+            "3. Скопируйте <b>полную ссылку из адресной строки</b> (<code>http://localhost/?code=...</code>) "
+            "и отправьте её сюда (сообщение будет сразу удалено).",
+            reply_markup=kb,
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "gd:check_folder")
+async def cb_gdrive_check_folder(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    try:
+        await gdrive_mgr.ensure_root_folder()
+        await callback.answer("Папка проверена и готова!")
+    except Exception as e:
+        await callback.answer(format_telethon_error(e)[:180], show_alert=True)
+    if callback.message:
+        await _show_gdrive_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+
+
+@router.callback_query(F.data == "gd:logout")
+async def cb_gdrive_logout(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    await gdrive_mgr.disconnect(revoke_remote=True)
+    await callback.answer("Google Диск отключён")
+    if callback.message:
+        await _show_gdrive_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+
+
+@router.callback_query(F.data == "gd:cancel")
+async def cb_gdrive_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    if callback.message:
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+        await _show_gdrive_panel(callback.message.bot, callback.message.chat.id)
+    await callback.answer("Отменено")
+
+
+@router.callback_query(F.data == "menu:schedule")
+async def cb_menu_schedule(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    if callback.message:
+        await _show_schedule_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "sched:toggle")
+async def cb_sched_toggle(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = schedule_store.load()
+    updated = schedule_store.update(enabled=not current.enabled)
+    if callback.message:
+        text, kb = build_schedule_panel_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer("Расписание включено" if updated.enabled else "Расписание выключено")
+
+
+@router.callback_query(F.data.startswith("sched:wd:"))
+async def cb_sched_weekday(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    raw_wd = (callback.data or "").split(":", 2)[2]
+    try:
+        wd = int(raw_wd)
+        updated = schedule_store.update(weekday=wd)
+    except ValueError as e:
+        await callback.answer(str(e), show_alert=True)
+        return
+    if callback.message:
+        text, kb = build_schedule_panel_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer(f"Выбран день: {WEEKDAY_SHORT_RU[updated.weekday]}")
+
+
+@router.callback_query(F.data == "sched:time_custom")
+async def cb_sched_time_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_schedule_time)
+    if callback.message:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "🕒 Введите время запуска в формате <b>ЧЧ:ММ</b> (например <code>09:30</code> или <code>21:00</code>).\n"
+            "Для отмены отправьте /cancel.",
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sched:time:"))
+async def cb_sched_time_preset(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    raw_hhmm = (callback.data or "").split(":", 2)[2]
+    try:
+        hour, minute = parse_time_hhmm(raw_hhmm)
+        updated = schedule_store.update(hour=hour, minute=minute)
+    except ValueError as e:
+        await callback.answer(str(e), show_alert=True)
+        return
+    if callback.message:
+        text, kb = build_schedule_panel_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer(f"Время: {updated.hour:02d}:{updated.minute:02d}")
+
+
+@router.callback_query(F.data == "sched:tz_menu")
+async def cb_sched_tz_menu(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = schedule_store.load()
+    if callback.message:
+        await _safe_edit_text(
+            callback.message,
+            f"🌍 Выберите часовой пояс для расписания\n"
+            f"Сейчас: <code>{html.escape(current.timezone)}</code>",
+            reply_markup=build_schedule_timezone_keyboard(current.timezone),
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "sched:tz_custom")
+async def cb_sched_tz_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_schedule_tz)
+    if callback.message:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "🌍 Отправьте IANA-название часового пояса (например <code>America/Montevideo</code> или <code>Europe/Madrid</code>).\n"
+            "Для отмены отправьте /cancel.",
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sched:tz:"))
+async def cb_sched_tz_select(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    tz_id = (callback.data or "").split(":", 2)[2]
+    try:
+        updated = schedule_store.update(timezone_name=tz_id)
+    except ValueError as e:
+        await callback.answer(str(e), show_alert=True)
+        return
+    if callback.message:
+        text, kb = build_schedule_panel_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer(f"Пояс: {updated.timezone}")
+
+
+@router.callback_query(F.data == "sched:run_now")
+async def cb_sched_run_now(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if not callback.message:
+        await callback.answer()
+        return
+    if is_sync_busy():
+        await callback.answer("Другая выгрузка уже выполняется, подождите.", show_alert=True)
+        return
+    await callback.answer("Запускаю массовую выгрузку...")
+    await perform_batch_sync(
+        callback.message.bot,
+        notify_chat_ids=[callback.message.chat.id],
+        trigger_label="🚀 Внеплановая выгрузка всех чатов",
+        interactive_chat_id=callback.message.chat.id,
+    )
 
 
 @router.callback_query(F.data == "menu:auth")
@@ -1404,6 +2221,97 @@ async def fsm_auth_2fa(message: Message, state: FSMContext) -> None:
     )
 
 
+@router.message(BotStates.waiting_gdrive_oauth_code)
+async def fsm_gdrive_oauth_code(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    raw_input = (message.text or "").strip()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    wait_msg = await send_safe_message(
+        message.bot,
+        message.chat.id,
+        "⏳ Проверяю код Google OAuth и создаю папку на Google Диске...",
+    )
+    try:
+        status = await gdrive_mgr.complete_oauth(message.from_user.id, raw_input)
+    except Exception as e:
+        err = html.escape(format_telethon_error(e))
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Запросить новую ссылку", callback_data="gd:connect")],
+                [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")],
+            ]
+        )
+        msg_text = f"❌ Не удалось подключить Google Диск:\n{err}\n\nПопробуйте вставить ссылку ещё раз или отправьте /cancel."
+        if wait_msg is not None:
+            await _safe_edit_text(wait_msg, msg_text, reply_markup=kb)
+        else:
+            await send_safe_message(message.bot, message.chat.id, msg_text, reply_markup=kb)
+        return
+
+    await state.clear()
+    panel_text, panel_kb = build_gdrive_panel_view(status)
+    full_text = f"✅ Google Диск успешно подключён!\n\n{panel_text}"
+    if wait_msg is not None:
+        await _safe_edit_text(wait_msg, full_text, reply_markup=panel_kb)
+    else:
+        await send_safe_message(message.bot, message.chat.id, full_text, reply_markup=panel_kb)
+
+
+@router.message(BotStates.waiting_schedule_time)
+async def fsm_schedule_time(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    try:
+        hour, minute = parse_time_hhmm(message.text or "")
+        updated = schedule_store.update(hour=hour, minute=minute)
+    except ValueError as e:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            f"⚠️ {html.escape(str(e))}\nПопробуйте снова (например <code>09:30</code>) или отправьте /cancel.",
+        )
+        return
+
+    await state.clear()
+    panel_text, panel_kb = build_schedule_panel_view(updated)
+    await send_safe_message(
+        message.bot,
+        message.chat.id,
+        f"✅ Время запуска обновлено на <b>{updated.hour:02d}:{updated.minute:02d}</b>.\n\n{panel_text}",
+        reply_markup=panel_kb,
+    )
+
+
+@router.message(BotStates.waiting_schedule_tz)
+async def fsm_schedule_tz(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    try:
+        tz_name = validate_timezone_name(message.text or "")
+        updated = schedule_store.update(timezone_name=tz_name)
+    except ValueError as e:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            f"⚠️ {html.escape(str(e))}\nПопробуйте снова или отправьте /cancel.",
+        )
+        return
+
+    await state.clear()
+    panel_text, panel_kb = build_schedule_panel_view(updated)
+    await send_safe_message(
+        message.bot,
+        message.chat.id,
+        f"✅ Часовой пояс обновлён на <code>{html.escape(updated.timezone)}</code>.\n\n{panel_text}",
+        reply_markup=panel_kb,
+    )
+
+
 @router.message()
 async def fallback_message(message: Message) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
@@ -1424,9 +2332,11 @@ async def fallback_message(message: Message) -> None:
 async def configure_bot_commands(bot: Bot) -> None:
     commands = [
         BotCommand(command="start", description="Главное меню и список чатов"),
-        BotCommand(command="download", description="Скачать чат в .md для NotebookLM"),
+        BotCommand(command="download", description="Выгрузить чат в Google Диск (.md)"),
         BotCommand(command="add", description="Добавить чат в список"),
         BotCommand(command="remove", description="Удалить чат из списка"),
+        BotCommand(command="gdrive", description="Настройки Google Диска"),
+        BotCommand(command="schedule", description="Расписание автовыгрузки"),
         BotCommand(command="auth", description="Войти в Telegram-аккаунт"),
         BotCommand(command="cancel", description="Отменить текущее действие"),
     ]
@@ -1531,10 +2441,21 @@ async def main() -> None:
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
+    async def _scheduled_run_callback(_slot_key: str) -> tuple[str, str]:
+        return await perform_batch_sync(
+            bot,
+            notify_chat_ids=sorted(cfg.get_allowed_user_ids()),
+            trigger_label="⏰ Автовыгрузка по расписанию",
+        )
+
     webhook_base_url = resolve_webhook_url(cfg)
     use_webhook = cfg.BOT_MODE == "webhook" or (cfg.BOT_MODE != "polling" and bool(webhook_base_url))
+    scheduler_task: Optional[asyncio.Task] = None
 
     try:
+        scheduler_task = asyncio.create_task(
+            scheduler_loop(schedule_store, _scheduled_run_callback, poll_interval_seconds=20.0)
+        )
         if use_webhook and webhook_base_url:
             await run_webhook_server(bot, dp, webhook_base_url)
         else:
@@ -1550,6 +2471,12 @@ async def main() -> None:
                 allowed_updates=["message", "callback_query"],
             )
     finally:
+        if scheduler_task is not None and not scheduler_task.done():
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except asyncio.CancelledError:
+                pass
         await bot.session.close()
 
 

@@ -2,14 +2,13 @@ import asyncio
 from dataclasses import dataclass
 import io
 import logging
-import os
 from pathlib import Path
 import re
-import tempfile
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import segno
 
+from src.atomic_io import atomic_write_text as _atomic_write_text
 from src.chat_downloader import sync_single_chat
 from src.config import BotConfig
 
@@ -81,29 +80,6 @@ def _me_to_dict(me: Any) -> Dict[str, Any]:
         "full_name": full_name or getattr(me, "username", None) or str(getattr(me, "id", "")),
         "phone": getattr(me, "phone", None),
     }
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 class TelethonManager:

@@ -9,6 +9,7 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "segno>=1.6.1",
     "telethon>=1.40.0",
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]

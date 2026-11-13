@@ -1,16 +1,20 @@
 import asyncio
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bot
+import src.gdrive_client as gdrive_mod
 from src.chat_downloader import (
     extract_text_entities,
     normalize_username,
@@ -20,7 +24,23 @@ from src.chat_downloader import (
 )
 from src.chat_store import ChatListStore, clean_chat_reference
 from src.config import BotConfig
+from src.gdrive_client import (
+    DRIVE_FOLDER_MIME,
+    GDriveApiError,
+    GDriveNotAuthorizedError,
+    GoogleDriveManager,
+    HttpResponse,
+    parse_oauth_callback_input,
+)
 from src.notebook_export import export_notebooklm_markdown, render_entities_markdown
+from src.scheduler import (
+    ScheduleStore,
+    compute_next_run,
+    get_due_slot,
+    parse_time_hhmm,
+    run_scheduler_tick,
+    validate_timezone_name,
+)
 from src.telethon_auth import TelethonManager, TelethonNotAuthorizedError
 
 
@@ -526,6 +546,8 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertIn("dl:uruguays", flat_callbacks)
                 self.assertIn("menu:add", flat_callbacks)
                 self.assertIn("menu:remove", flat_callbacks)
+                self.assertIn("menu:gdrive", flat_callbacks)
+                self.assertIn("menu:schedule", flat_callbacks)
                 self.assertIn("menu:auth", flat_callbacks)
 
                 kp_kb = bot.build_code_keypad_keyboard(3, 5)
@@ -536,6 +558,456 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertIn("kp:clear", kp_cbs)
                 self.assertIn("kp:submit", kp_cbs)
                 self.assertIn("auth:resend", kp_cbs)
+
+
+class FakeGoogleTransport:
+    """In-memory имитация Google OAuth 2.0 + Google Drive API v3 (включая multipart и resumable)."""
+
+    def __init__(self) -> None:
+        self.files = {}  # id -> dict metadata (JSON-serializable)
+        self.contents = {}  # id -> bytes
+        self.next_id = 1
+        self.access_token = "acc_1"
+        self.refresh_token = "ref_1"
+        self.revoke_invalid_grant = False
+        self.fail_next_401 = False
+        self.upload_sessions = {}
+        self.calls = []
+
+    def _new_id(self) -> str:
+        fid = f"id_{self.next_id}"
+        self.next_id += 1
+        return fid
+
+    @staticmethod
+    def _json_resp(status: int, payload, headers=None) -> HttpResponse:
+        return HttpResponse(
+            status=status,
+            headers=headers or {"content-type": "application/json"},
+            body=json.dumps(payload).encode("utf-8"),
+        )
+
+    @staticmethod
+    def _parse_multipart(content_type: str, body: bytes):
+        match = re.search(r"boundary=([^\s;]+)", content_type)
+        assert match is not None
+        boundary = match.group(1).strip('"').encode("ascii")
+        parts = body.split(b"--" + boundary)
+        meta_part = None
+        data_part = b""
+        for part in parts:
+            if b"\r\n\r\n" not in part:
+                continue
+            hdrs, payload = part.split(b"\r\n\r\n", 1)
+            payload = payload.removesuffix(b"\r\n")
+            if b"application/json" in hdrs:
+                meta_part = json.loads(payload.decode("utf-8"))
+            else:
+                data_part = payload
+        return meta_part or {}, data_part
+
+    def _require_auth(self, headers):
+        if self.fail_next_401:
+            self.fail_next_401 = False
+            return self._json_resp(401, {"error": {"message": "Invalid Credentials"}})
+        auth = (headers or {}).get("Authorization", "")
+        if auth != f"Bearer {self.access_token}":
+            return self._json_resp(401, {"error": {"message": "Unauthorized"}})
+        return None
+
+    async def request(self, method, url, *, headers=None, params=None, data=None, json_data=None):
+        self.calls.append((method, url, params))
+        if url == gdrive_mod.GOOGLE_OAUTH_TOKEN_URL:
+            qs = parse_qs((data or b"").decode("utf-8"))
+            grant = qs.get("grant_type", [""])[0]
+            if grant == "authorization_code":
+                return self._json_resp(
+                    200,
+                    {
+                        "access_token": self.access_token,
+                        "refresh_token": self.refresh_token,
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                        "scope": "https://www.googleapis.com/auth/drive.file",
+                    },
+                )
+            if grant == "refresh_token":
+                if self.revoke_invalid_grant:
+                    return self._json_resp(
+                        400, {"error": "invalid_grant", "error_description": "Token has been revoked."}
+                    )
+                self.access_token = f"acc_{self.next_id}"
+                self.next_id += 1
+                return self._json_resp(
+                    200,
+                    {"access_token": self.access_token, "expires_in": 3600, "token_type": "Bearer"},
+                )
+
+        if url == gdrive_mod.GOOGLE_OAUTH_REVOKE_URL:
+            return HttpResponse(status=200, headers={}, body=b"")
+
+        if url.startswith("https://upload.session/"):
+            sess = self.upload_sessions[url]
+            sess["buf"].extend(data or b"")
+            cr = (headers or {}).get("Content-Range", "")
+            if cr:
+                range_part, total_str = cr.replace("bytes ", "").split("/")
+                _, end_str = range_part.split("-")
+                if int(end_str) + 1 < int(total_str):
+                    return HttpResponse(status=308, headers={}, body=b"")
+            fid = sess["file_id"]
+            if fid is None:
+                fid = self._new_id()
+                self.files[fid] = {
+                    "id": fid,
+                    "name": sess["meta"]["name"],
+                    "mimeType": sess["meta"].get("mimeType", gdrive_mod.MARKDOWN_MIME),
+                    "parents": list(sess["meta"].get("parents") or []),
+                    "trashed": False,
+                    "appProperties": sess["meta"].get("appProperties") or {},
+                    "webViewLink": f"https://drive.google.com/file/d/{fid}/view",
+                }
+            rec = self.files[fid]
+            rec["name"] = sess["meta"].get("name", rec["name"])
+            raw_bytes = bytes(sess["buf"])
+            self.contents[fid] = raw_bytes
+            rec["size"] = str(len(raw_bytes))
+            return self._json_resp(200, rec)
+
+        auth_err = self._require_auth(headers)
+        if auth_err is not None:
+            return auth_err
+
+        if url == f"{gdrive_mod.GOOGLE_DRIVE_API_BASE}/files" and method == "GET":
+            q = (params or {}).get("q", "")
+            items = []
+            for item in self.files.values():
+                if "trashed = false" in q and item.get("trashed"):
+                    continue
+                if "appProperties has" in q and item.get("appProperties", {}).get("tg_sum_bot_root") != "1":
+                    continue
+                m_parent = re.search(r"'([^']+)' in parents", q)
+                if m_parent and m_parent.group(1) not in (item.get("parents") or []):
+                    continue
+                m_mime = re.search(r"mimeType = '([^']+)'", q)
+                if m_mime and item.get("mimeType") != m_mime.group(1):
+                    continue
+                m_name = re.search(r"name = '([^']+)'", q)
+                if m_name and item.get("name") != m_name.group(1):
+                    continue
+                items.append(item)
+            return self._json_resp(200, {"files": items})
+
+        if url == f"{gdrive_mod.GOOGLE_DRIVE_API_BASE}/files" and method == "POST":
+            fid = self._new_id()
+            body = json_data or {}
+            rec = {
+                "id": fid,
+                "name": body.get("name", "unnamed"),
+                "mimeType": body.get("mimeType", DRIVE_FOLDER_MIME),
+                "parents": list(body.get("parents") or []),
+                "trashed": False,
+                "appProperties": body.get("appProperties") or {},
+                "webViewLink": f"https://drive.google.com/drive/folders/{fid}",
+                "owners": [{"emailAddress": "owner@example.com", "displayName": "Owner"}],
+            }
+            self.files[fid] = rec
+            return self._json_resp(201, rec)
+
+        if url.startswith(f"{gdrive_mod.GOOGLE_DRIVE_API_BASE}/files/"):
+            fid = url.rsplit("/", 1)[-1]
+            rec = self.files.get(fid)
+            if rec is None:
+                return self._json_resp(404, {"error": {"message": "File not found"}})
+            if method == "GET":
+                return self._json_resp(200, rec)
+            if method == "PATCH":
+                for k, v in (json_data or {}).items():
+                    rec[k] = v
+                return self._json_resp(200, rec)
+
+        if url.startswith(f"{gdrive_mod.GOOGLE_DRIVE_UPLOAD_BASE}/files"):
+            upload_type = (params or {}).get("uploadType")
+            existing_id = None if url.endswith("/files") else url.rsplit("/", 1)[-1]
+            if upload_type == "multipart":
+                meta, file_bytes = self._parse_multipart((headers or {}).get("Content-Type", ""), data or b"")
+                fid = existing_id or self._new_id()
+                if fid not in self.files:
+                    self.files[fid] = {
+                        "id": fid,
+                        "name": meta["name"],
+                        "mimeType": meta.get("mimeType", gdrive_mod.MARKDOWN_MIME),
+                        "parents": list(meta.get("parents") or []),
+                        "trashed": False,
+                        "webViewLink": f"https://drive.google.com/file/d/{fid}/view",
+                    }
+                rec = self.files[fid]
+                rec["name"] = meta.get("name", rec["name"])
+                self.contents[fid] = file_bytes
+                rec["size"] = str(len(file_bytes))
+                return self._json_resp(200, rec)
+
+            if upload_type == "resumable":
+                sess_url = f"https://upload.session/{self._new_id()}"
+                self.upload_sessions[sess_url] = {
+                    "file_id": existing_id,
+                    "meta": dict(json_data or {}),
+                    "buf": bytearray(),
+                }
+                return HttpResponse(status=200, headers={"location": sess_url}, body=b"")
+
+        raise AssertionError(f"Unexpected mock request: {method} {url}")
+
+
+class TestGoogleDriveAndScheduler(unittest.TestCase):
+    def _make_cfg(self, tmp: str) -> BotConfig:
+        storage = Path(tmp) / "storage"
+        return BotConfig(
+            TELEGRAM_BOT_TOKEN="tok:123",
+            ALLOWED_USER_IDS=[111],
+            GOOGLE_CLIENT_ID="gid.apps.googleusercontent.com",
+            GOOGLE_CLIENT_SECRET="gsecret",
+            GOOGLE_DRIVE_FOLDER_NAME="tg-sum-bot",
+            BOT_TIMEZONE="America/Montevideo",
+            STORAGE_DIR=storage,
+            CHATS_SEED_PATH=Path(tmp) / "chats.txt",
+            CHATS_LIST_PATH=storage / "chats_list.json",
+            CHATS_ARCHIVE_DIR=storage / "chats",
+            EXPORTS_DIR=storage / "exports",
+            TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+            GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+            GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+            SCHEDULE_CONFIG_PATH=storage / "schedule_settings.json",
+        )
+
+    def test_oauth_parse_upsert_resumable_and_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._make_cfg(tmp)
+            cfg.ensure_dirs()
+            transport = FakeGoogleTransport()
+            now_holder = [1_700_000_000.0]
+            mgr = GoogleDriveManager(cfg, transport=transport, clock=lambda: now_holder[0])
+
+            auth_url = mgr.start_oauth(111)
+            parsed = parse_qs(urlparse(auth_url).query)
+            state = parsed["state"][0]
+            self.assertEqual(parsed["scope"][0], "https://www.googleapis.com/auth/drive.file")
+            self.assertEqual(parsed["access_type"][0], "offline")
+            self.assertEqual(parsed["code_challenge_method"][0], "S256")
+
+            with self.assertRaises(GDriveApiError):
+                parse_oauth_callback_input(f"http://localhost/?state=wrong&code=abc", expected_state=state)
+            with self.assertRaises(GDriveApiError):
+                parse_oauth_callback_input("http://localhost/?error=access_denied", expected_state=state)
+            self.assertEqual(
+                parse_oauth_callback_input(f"http://localhost/?state={state}&code=4/0A_code", expected_state=state),
+                "4/0A_code",
+            )
+
+            status = asyncio.run(mgr.complete_oauth(111, f"http://localhost/?state={state}&code=4/0A_code"))
+            self.assertTrue(status.authorized)
+            self.assertEqual(status.owner_email, "owner@example.com")
+            self.assertIsNotNone(status.root_folder_id)
+
+            # Первая загрузка создаёт <root>/uruguays/uruguays.md
+            f1 = Path(tmp) / "uruguays.md"
+            f1.write_text("# v1\nhello", encoding="utf-8")
+            res1 = asyncio.run(mgr.sync_chat_markdown_files("uruguays", [f1]))
+            self.assertEqual(len(res1.files), 1)
+            self.assertEqual(res1.files[0].action, "created")
+            first_file_id = res1.files[0].file_id
+
+            # Повторная загрузка с тем же именем обновляет тот же file_id (без дубликатов)
+            f1.write_text("# v2\nupdated content", encoding="utf-8")
+            res2 = asyncio.run(mgr.sync_chat_markdown_files("uruguays", [f1]))
+            self.assertEqual(res2.files[0].action, "updated")
+            self.assertEqual(res2.files[0].file_id, first_file_id)
+            self.assertEqual(transport.contents[first_file_id], b"# v2\nupdated content")
+
+            # Переход на 2 части: создаются part1/part2, а старый uruguays.md отправляется в корзину
+            p1 = Path(tmp) / "uruguays_part1_of_2.md"
+            p2 = Path(tmp) / "uruguays_part2_of_2.md"
+            p1.write_text("part one " * 5, encoding="utf-8")
+            p2.write_text("part two " * 5, encoding="utf-8")
+
+            # Заодно проверяем resumable upload и прозрачный рефреш токена по 401
+            transport.fail_next_401 = True
+            with (
+                patch.object(gdrive_mod, "MULTIPART_THRESHOLD_BYTES", 10),
+                patch.object(gdrive_mod, "RESUMABLE_CHUNK_SIZE", 12),
+            ):
+                res3 = asyncio.run(mgr.sync_chat_markdown_files("uruguays", [p1, p2]))
+            self.assertEqual([f.name for f in res3.files], ["uruguays_part1_of_2.md", "uruguays_part2_of_2.md"])
+            self.assertEqual(res3.trashed_stale_count, 1)
+            self.assertTrue(transport.files[first_file_id]["trashed"])
+            self.assertEqual(transport.contents[res3.files[0].file_id], p1.read_bytes())
+
+            # Отозванный refresh_token переводит статус в неавторизованный, но сохраняет root_folder_id
+            now_holder[0] += 5000.0
+            transport.revoke_invalid_grant = True
+            with self.assertRaises(GDriveNotAuthorizedError):
+                asyncio.run(mgr.get_access_token())
+            self.assertFalse(mgr.has_authorized_token())
+            self.assertEqual(mgr.get_cached_status().root_folder_id, status.root_folder_id)
+
+    def test_schedule_store_timezone_and_slot_guards(self):
+        self.assertEqual(parse_time_hhmm("9:05"), (9, 5))
+        self.assertEqual(parse_time_hhmm("21.30"), (21, 30))
+        with self.assertRaises(ValueError):
+            parse_time_hhmm("25:00")
+        self.assertEqual(validate_timezone_name("America/Montevideo"), "America/Montevideo")
+        with self.assertRaises(ValueError):
+            validate_timezone_name("Mars/Olympus")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ScheduleStore(Path(tmp) / "schedule.json", default_timezone="America/Montevideo")
+            # Понедельник (weekday=0) в 09:00 по Монтевидео (UTC-3 = 12:00 UTC)
+            # Допустим сейчас Пн 2026-11-09 08:30 UYT = 11:30 UTC
+            mon_0830_utc = datetime(2026, 11, 9, 11, 30, tzinfo=timezone.utc)
+            updated = store.update(enabled=True, weekday=0, hour=9, minute=0, now_utc=mon_0830_utc)
+            nxt = compute_next_run(updated, now_utc=mon_0830_utc)
+            self.assertEqual((nxt.year, nxt.month, nxt.day, nxt.hour, nxt.minute), (2026, 11, 9, 9, 0))
+            self.assertIsNone(get_due_slot(updated, now_utc=mon_0830_utc))
+
+            # В 09:05 UYT (12:05 UTC) слот наступает и тик выполняется ровно 1 раз
+            mon_0905_utc = datetime(2026, 11, 9, 12, 5, tzinfo=timezone.utc)
+            runs = []
+
+            async def on_run(slot_key: str):
+                runs.append(slot_key)
+                return "ok", "1/1"
+
+            ran_first = asyncio.run(run_scheduler_tick(store, on_run, now_utc=mon_0905_utc))
+            ran_second = asyncio.run(run_scheduler_tick(store, on_run, now_utc=mon_0905_utc))
+            self.assertTrue(ran_first)
+            self.assertFalse(ran_second)
+            self.assertEqual(len(runs), 1)
+            nxt_after = compute_next_run(store.load(), now_utc=mon_0905_utc)
+            self.assertEqual((nxt_after.day, nxt_after.hour, nxt_after.minute), (16, 9, 0))
+
+            # Граница полуночи Вс -> Пн: если расписание Вс 23:50 UYT, а сейчас Пн 00:05 UYT (через 15 мин), слот подхватывается
+            store2 = ScheduleStore(Path(tmp) / "schedule2.json", default_timezone="America/Montevideo")
+            sun_2000_utc = datetime(2026, 11, 8, 23, 0, tzinfo=timezone.utc)  # Вс 20:00 UYT
+            store2.update(enabled=True, weekday=6, hour=23, minute=50, now_utc=sun_2000_utc)
+            mon_0005_utc = datetime(2026, 11, 9, 3, 5, tzinfo=timezone.utc)  # Пн 00:05 UYT
+            due_mid = get_due_slot(store2.load(), now_utc=mon_0005_utc)
+            self.assertIsNotNone(due_mid)
+            assert due_mid is not None
+            self.assertIn("2026-11-08_23:50", due_mid[0])
+
+            # Защита от случайного ретро-запуска при настройке времени на "10 минут назад"
+            store3 = ScheduleStore(Path(tmp) / "schedule3.json", default_timezone="America/Montevideo")
+            store3.update(enabled=True, weekday=0, hour=9, minute=0, now_utc=datetime(2026, 11, 9, 12, 10, tzinfo=timezone.utc))
+            self.assertIsNone(get_due_slot(store3.load(), now_utc=datetime(2026, 11, 9, 12, 11, tzinfo=timezone.utc)))
+
+    def test_download_and_batch_upload_only_to_gdrive_without_telegram_files(self):
+        class FakeBot:
+            def __init__(self) -> None:
+                self.sent_messages = []
+
+            async def send_message(self, chat_id, text, **kwargs):
+                msg_id = len(self.sent_messages) + 1
+                self.sent_messages.append({"id": msg_id, "chat_id": chat_id, "text": text})
+                bot_ref = self
+
+                class _SentMsg:
+                    message_id = msg_id
+
+                    async def edit_text(self, text="", **kw):
+                        bot_ref.sent_messages[msg_id - 1]["text"] = text
+
+                    async def delete(self):
+                        return True
+
+                return _SentMsg()
+
+            async def send_document(self, *args, **kwargs):
+                raise AssertionError("send_document must NEVER be called when delivering to Google Drive")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = TestGoogleDriveAndScheduler._make_cfg(self, tmp)
+            cfg.ensure_dirs()
+            (Path(tmp) / "chats.txt").write_text("@uruguays\n", encoding="utf-8")
+            cstore = ChatListStore(cfg.CHATS_LIST_PATH, cfg.CHATS_ARCHIVE_DIR, cfg.CHATS_SEED_PATH)
+            transport = FakeGoogleTransport()
+            gmgr = GoogleDriveManager(cfg, transport=transport)
+            auth_url = gmgr.start_oauth(111)
+            state = parse_qs(urlparse(auth_url).query)["state"][0]
+            asyncio.run(gmgr.complete_oauth(111, f"http://localhost/?state={state}&code=ok_code"))
+
+            class FakeTmgr:
+                def has_credentials(self):
+                    return True
+
+                def has_saved_session(self):
+                    return True
+
+                async def sync_chat(self, username, archive_dir, progress_callback=None):
+                    archive_dir.mkdir(parents=True, exist_ok=True)
+                    arc = archive_dir / f"{username}.json"
+                    payload = {
+                        "id": 1,
+                        "name": "Уругвай Чат",
+                        "type": "public_supergroup",
+                        "username": username,
+                        "last_message_id": 10,
+                        "messages": [
+                            {
+                                "id": 10,
+                                "type": "message",
+                                "date": "2026-11-10T10:00:00+00:00",
+                                "date_unixtime": "1794304800",
+                                "from": "Tester",
+                                "text": "Привет из Уругвая",
+                                "text_entities": [{"type": "plain", "text": "Привет из Уругвая"}],
+                            }
+                        ],
+                    }
+                    arc.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                    return {
+                        "username": username,
+                        "title": "Уругвай Чат",
+                        "type": "public_supergroup",
+                        "new_messages": 1,
+                        "total_messages": 1,
+                        "last_message_id": 10,
+                        "file": str(arc),
+                    }
+
+            fake_bot = FakeBot()
+            ok = asyncio.run(
+                bot.perform_single_download(
+                    fake_bot,
+                    tg_chat_id=111,
+                    username="uruguays",
+                    active_telethon=FakeTmgr(),
+                    active_gdrive=gmgr,
+                    active_chat_store=cstore,
+                    active_cfg=cfg,
+                )
+            )
+            self.assertTrue(ok)
+            self.assertEqual(list(cfg.EXPORTS_DIR.glob("*.md")), [])
+            self.assertTrue(any(m["text"].startswith("✅ <b>@uruguays</b>") and "Google Диск" in m["text"] for m in fake_bot.sent_messages))
+
+            md_files = [f for f in transport.files.values() if f.get("name") == "uruguays.md" and not f.get("trashed")]
+            self.assertEqual(len(md_files), 1)
+            self.assertIn(b"uruguays", transport.contents[md_files[0]["id"]])
+
+            status, summary = asyncio.run(
+                bot.perform_batch_sync(
+                    fake_bot,
+                    notify_chat_ids=[111],
+                    trigger_label="⏰ Автовыгрузка по расписанию",
+                    active_telethon=FakeTmgr(),
+                    active_gdrive=gmgr,
+                    active_chat_store=cstore,
+                    active_cfg=cfg,
+                )
+            )
+            self.assertEqual(status, "ok")
+            self.assertIn("чатов: 1/1", summary)
+            self.assertTrue(any("Автовыгрузка по расписанию" in m["text"] for m in fake_bot.sent_messages))
 
 
 if __name__ == "__main__":

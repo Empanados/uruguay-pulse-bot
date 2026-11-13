@@ -2,10 +2,29 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Set
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_BOT_TIMEZONE = "America/Montevideo"
+DEFAULT_GDRIVE_SCOPES = "https://www.googleapis.com/auth/drive.file"
+
+
+def normalize_timezone_name(raw: str, default: str = DEFAULT_BOT_TIMEZONE) -> str:
+    """Проверяет IANA-название часового пояса и возвращает валидное имя."""
+    candidate = (raw or "").strip() or default
+    try:
+        ZoneInfo(candidate)
+        return candidate
+    except ZoneInfoNotFoundError:
+        if candidate != default:
+            try:
+                ZoneInfo(default)
+                return default
+            except ZoneInfoNotFoundError:
+                pass
+        return "UTC"
 
 
 def _resolve_path(raw: str, base_dir: Path = BASE_DIR) -> Path:
@@ -65,9 +84,24 @@ class BotConfig:
     TELETHON_SESSION_FILE: Path = field(
         default_factory=lambda: BASE_DIR / "storage" / "telethon_session.txt"
     )
+    GDRIVE_TOKEN_PATH: Path = field(
+        default_factory=lambda: BASE_DIR / "storage" / "gdrive_token.json"
+    )
+    GDRIVE_CONFIG_PATH: Path = field(
+        default_factory=lambda: BASE_DIR / "storage" / "gdrive_config.json"
+    )
+    SCHEDULE_CONFIG_PATH: Path = field(
+        default_factory=lambda: BASE_DIR / "storage" / "schedule_settings.json"
+    )
+
+    GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLIENT_SECRET: str = ""
+    GOOGLE_DRIVE_SCOPES: str = DEFAULT_GDRIVE_SCOPES
+    GOOGLE_DRIVE_FOLDER_NAME: str = "tg-sum-bot"
+    BOT_TIMEZONE: str = DEFAULT_BOT_TIMEZONE
 
     NOTEBOOKLM_MAX_WORDS: int = 350_000
-    NOTEBOOKLM_MAX_BYTES: int = 30 * 1024 * 1024  # 30 MiB (безопасно для NotebookLM и TG Bot API 50 MB)
+    NOTEBOOKLM_MAX_BYTES: int = 30 * 1024 * 1024  # 30 MiB (безопасно для NotebookLM и загрузки в Drive)
 
     BOT_MODE: str = ""
     WEBHOOK_URL: str = ""
@@ -107,6 +141,16 @@ class BotConfig:
             CHATS_ARCHIVE_DIR=archive_dir,
             EXPORTS_DIR=storage_dir / "exports",
             TELETHON_SESSION_FILE=storage_dir / "telethon_session.txt",
+            GDRIVE_TOKEN_PATH=storage_dir / "gdrive_token.json",
+            GDRIVE_CONFIG_PATH=storage_dir / "gdrive_config.json",
+            SCHEDULE_CONFIG_PATH=storage_dir / "schedule_settings.json",
+            GOOGLE_CLIENT_ID=os.getenv("GOOGLE_CLIENT_ID", "").strip(),
+            GOOGLE_CLIENT_SECRET=os.getenv("GOOGLE_CLIENT_SECRET", "").strip(),
+            GOOGLE_DRIVE_SCOPES=os.getenv("GOOGLE_DRIVE_SCOPES", DEFAULT_GDRIVE_SCOPES).strip()
+            or DEFAULT_GDRIVE_SCOPES,
+            GOOGLE_DRIVE_FOLDER_NAME=os.getenv("GOOGLE_DRIVE_FOLDER_NAME", "tg-sum-bot").strip()
+            or "tg-sum-bot",
+            BOT_TIMEZONE=normalize_timezone_name(os.getenv("BOT_TIMEZONE", DEFAULT_BOT_TIMEZONE)),
             NOTEBOOKLM_MAX_WORDS=max(1_000, _parse_int(os.getenv("NOTEBOOKLM_MAX_WORDS", ""), 350_000)),
             NOTEBOOKLM_MAX_BYTES=max(
                 100_000, _parse_int(os.getenv("NOTEBOOKLM_MAX_BYTES", ""), 30 * 1024 * 1024)
@@ -132,11 +176,17 @@ class BotConfig:
                 os.chmod(directory, 0o700)
             except OSError:
                 pass
-        if self.TELETHON_SESSION_FILE.exists():
-            try:
-                os.chmod(self.TELETHON_SESSION_FILE, 0o600)
-            except OSError:
-                pass
+        for sensitive_file in (
+            self.TELETHON_SESSION_FILE,
+            self.GDRIVE_TOKEN_PATH,
+            self.GDRIVE_CONFIG_PATH,
+            self.SCHEDULE_CONFIG_PATH,
+        ):
+            if sensitive_file.exists():
+                try:
+                    os.chmod(sensitive_file, 0o600)
+                except OSError:
+                    pass
 
     def validate(self) -> None:
         if not self.TELEGRAM_BOT_TOKEN:
