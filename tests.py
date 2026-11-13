@@ -139,13 +139,19 @@ class FakeAuthClient:
         return SimpleNamespace(id=777, username="tester", first_name="Test", last_name="User", phone="59899111222")
 
     async def send_code_request(self, phone: str):
-        return SimpleNamespace(phone_code_hash="hash_abc_123")
+        from telethon.tl import types
+
+        return SimpleNamespace(phone_code_hash="hash_abc_123", type=types.auth.SentCodeTypeApp(length=5))
 
     async def sign_in(self, phone=None, code=None, phone_code_hash=None, password=None):
         if password is not None:
             self.signed_in_password = password
             self.authorized = True
             return await self.get_me()
+        if str(code) == "00000":
+            from telethon.errors import PhoneCodeInvalidError
+
+            raise PhoneCodeInvalidError(request=None)
         if self.need_2fa:
             from telethon.errors import SessionPasswordNeededError
 
@@ -399,11 +405,36 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
             self.assertTrue(st0.configured_creds)
             self.assertFalse(st0.has_session)
 
-            # Телефон + код с пробелами -> 2FA -> сохранение сессии
-            phone = asyncio.run(mgr.start_phone_auth(user_id=1, raw_phone="598 99 123-456"))
-            self.assertEqual(phone, "+59899123456")
+            # Телефон + кнопочный PIN-пад -> неверный код (буфер сбрасывается, сессия живёт) -> верный код -> 2FA -> сохранение сессии
+            challenge = asyncio.run(mgr.start_phone_auth(user_id=1, raw_phone="598 99 123-456"))
+            self.assertEqual(challenge.phone, "+59899123456")
+            self.assertEqual(challenge.code_length, 5)
+            self.assertIn("Telegram", challenge.delivery)
 
-            outcome, info = asyncio.run(mgr.submit_phone_code(user_id=1, raw_code="1 2 3 4 5"))
+            # Набираем 00000 через кнопки и проверяем маскировку UI
+            for d in "00009":
+                mgr.press_code_digit(1, d)
+            entered_len, code_len, _ = mgr.backspace_code_digit(1)
+            self.assertEqual((entered_len, code_len), (4, 5))
+            entered_len, _, _ = mgr.press_code_digit(1, "0")
+            self.assertEqual(entered_len, 5)
+
+            pad_text = bot.build_code_keypad_text(challenge.delivery, entered_len, code_len)
+            self.assertIn("● ● ● ● ●", pad_text)
+            self.assertNotIn("00000", pad_text)
+
+            from telethon.errors import PhoneCodeInvalidError
+
+            with self.assertRaises(PhoneCodeInvalidError):
+                asyncio.run(mgr.submit_entered_phone_code(user_id=1))
+
+            # После неверного кода буфер очищен, но сессия жива для повторного ввода
+            entered_len_after, _, _, _ = mgr.get_phone_pad_state(1)
+            self.assertEqual(entered_len_after, 0)
+
+            for d in "12345":
+                mgr.press_code_digit(1, d)
+            outcome, info = asyncio.run(mgr.submit_entered_phone_code(user_id=1))
             self.assertEqual(outcome, "2fa_required")
             self.assertIsNone(info)
 
@@ -466,6 +497,15 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertIn("menu:add", flat_callbacks)
                 self.assertIn("menu:remove", flat_callbacks)
                 self.assertIn("menu:auth", flat_callbacks)
+
+                kp_kb = bot.build_code_keypad_keyboard(3, 5)
+                kp_cbs = [btn.callback_data for row in kp_kb.inline_keyboard for btn in row]
+                self.assertIn("kp:1", kp_cbs)
+                self.assertIn("kp:0", kp_cbs)
+                self.assertIn("kp:bksp", kp_cbs)
+                self.assertIn("kp:clear", kp_cbs)
+                self.assertIn("kp:submit", kp_cbs)
+                self.assertIn("auth:resend", kp_cbs)
 
 
 if __name__ == "__main__":

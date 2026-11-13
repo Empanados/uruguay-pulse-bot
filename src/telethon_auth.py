@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import dataclass
 import io
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,8 @@ import segno
 
 from src.chat_downloader import sync_single_chat
 from src.config import BotConfig
+
+logger = logging.getLogger(__name__)
 
 
 class TelethonNotConfiguredError(RuntimeError):
@@ -39,12 +42,24 @@ class AuthStatus:
 
 
 @dataclass
+class PhoneCodeChallenge:
+    phone: str
+    code_length: int
+    delivery: str
+    dc_id: Optional[int] = None
+
+
+@dataclass
 class PendingAuthSession:
     user_id: int
     mode: str  # "phone" | "qr"
     client: Any
     phone: str = ""
     phone_code_hash: str = ""
+    code_length: int = 5
+    delivery: str = ""
+    entered_digits: str = ""
+    submitting: bool = False
     qr_login: Any = None
     needs_2fa: bool = False
 
@@ -270,7 +285,7 @@ class TelethonManager:
             pass
         return _me_to_dict(me)
 
-    async def start_phone_auth(self, user_id: int, raw_phone: str) -> str:
+    async def start_phone_auth(self, user_id: int, raw_phone: str) -> PhoneCodeChallenge:
         self._require_credentials()
         phone = re.sub(r"[\s\-()]", "", raw_phone.strip())
         if not phone.startswith("+"):
@@ -285,45 +300,149 @@ class TelethonManager:
         try:
             await client.connect()
             sent = await client.send_code_request(phone)
-        except Exception:
+        except Exception as e:
+            logger.warning("send_code_request failed for user_id=%s (%s): %s", user_id, type(e).__name__, e)
             try:
                 await client.disconnect()
             except Exception:
                 pass
             raise
 
+        phone_code_hash = getattr(sent, "phone_code_hash", "") or ""
+        if not phone_code_hash:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            raise RuntimeError("Telegram не вернул phone_code_hash. Попробуйте ещё раз через минуту.")
+
+        sent_type = getattr(sent, "type", None)
+        sent_type_name = type(sent_type).__name__ if sent_type is not None else "Unknown"
+        raw_len = getattr(sent_type, "length", 5)
+        code_length = max(4, min(8, int(raw_len))) if raw_len else 5
+        delivery_map = {
+            "SentCodeTypeApp": "в приложение Telegram (служебный чат «Telegram»)",
+            "SentCodeTypeSms": "по SMS на номер телефона",
+            "SentCodeTypeCall": "голосовым звонком",
+            "SentCodeTypeFlashCall": "входящим звонком",
+            "SentCodeTypeMissedCall": "пропущенным звонком",
+            "SentCodeTypeFragmentSms": "через Fragment / SMS",
+            "SentCodeTypeEmailCode": "на привязанный e-mail",
+        }
+        delivery = delivery_map.get(sent_type_name, f"через {sent_type_name}")
+        dc_id = getattr(getattr(client, "session", None), "dc_id", None)
+        logger.info(
+            "send_code_request ok user_id=%s dc=%s type=%s code_len=%s",
+            user_id,
+            dc_id,
+            sent_type_name,
+            code_length,
+        )
+
         self._pending[user_id] = PendingAuthSession(
             user_id=user_id,
             mode="phone",
             client=client,
             phone=phone,
-            phone_code_hash=sent.phone_code_hash,
+            phone_code_hash=phone_code_hash,
+            code_length=code_length,
+            delivery=delivery,
         )
-        return phone
+        return PhoneCodeChallenge(
+            phone=phone,
+            code_length=code_length,
+            delivery=delivery,
+            dc_id=dc_id,
+        )
+
+    def get_phone_pad_state(self, user_id: int) -> Tuple[int, int, str, str]:
+        pending = self._pending.get(user_id)
+        if pending is None or pending.mode != "phone":
+            raise PendingAuthNotFoundError("Активный запрос кода не найден. Запросите новый код.")
+        return len(pending.entered_digits), pending.code_length, pending.delivery, pending.phone
+
+    def press_code_digit(self, user_id: int, digit: str) -> Tuple[int, int, str]:
+        pending = self._pending.get(user_id)
+        if pending is None or pending.mode != "phone":
+            raise PendingAuthNotFoundError("Активный запрос кода не найден. Запросите новый код.")
+        if len(digit) == 1 and "0" <= digit <= "9":
+            max_len = max(pending.code_length, 8)
+            if len(pending.entered_digits) < max_len:
+                pending.entered_digits += digit
+        return len(pending.entered_digits), pending.code_length, pending.delivery
+
+    def backspace_code_digit(self, user_id: int) -> Tuple[int, int, str]:
+        pending = self._pending.get(user_id)
+        if pending is None or pending.mode != "phone":
+            raise PendingAuthNotFoundError("Активный запрос кода не найден. Запросите новый код.")
+        pending.entered_digits = pending.entered_digits[:-1]
+        return len(pending.entered_digits), pending.code_length, pending.delivery
+
+    def clear_code_digits(self, user_id: int) -> Tuple[int, int, str]:
+        pending = self._pending.get(user_id)
+        if pending is None or pending.mode != "phone":
+            raise PendingAuthNotFoundError("Активный запрос кода не найден. Запросите новый код.")
+        pending.entered_digits = ""
+        return 0, pending.code_length, pending.delivery
+
+    async def submit_entered_phone_code(
+        self, user_id: int
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        pending = self._pending.get(user_id)
+        if pending is None or pending.mode != "phone":
+            raise PendingAuthNotFoundError("Активный запрос кода не найден. Запросите новый код.")
+        if not pending.entered_digits:
+            raise ValueError("Сначала наберите цифры кода кнопками.")
+        return await self.submit_phone_code(user_id, pending.entered_digits)
 
     async def submit_phone_code(
         self, user_id: int, raw_code: str
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
-        from telethon.errors import SessionPasswordNeededError
+        from telethon.errors import (
+            PhoneCodeExpiredError,
+            PhoneCodeInvalidError,
+            SessionPasswordNeededError,
+        )
 
         pending = self._pending.get(user_id)
         if pending is None or pending.mode != "phone":
             raise PendingAuthNotFoundError("Активный запрос кода не найден. Начните вход заново через /auth.")
+        if pending.submitting:
+            raise RuntimeError("Проверка кода уже выполняется, подождите...")
 
         code = re.sub(r"\D", "", raw_code)
         if not code:
-            raise ValueError("Не удалось распознать цифры кода. Пример: 1 2 3 4 5")
+            raise ValueError("Не удалось распознать цифры кода. Наберите код кнопками или отправьте /auth.")
 
+        pending.submitting = True
         try:
+            if hasattr(pending.client, "is_connected") and not pending.client.is_connected():
+                await pending.client.connect()
             await pending.client.sign_in(
                 phone=pending.phone,
                 code=code,
                 phone_code_hash=pending.phone_code_hash,
             )
         except SessionPasswordNeededError:
+            logger.info("Telethon sign_in requires 2FA for user_id=%s", user_id)
             pending.needs_2fa = True
+            pending.entered_digits = ""
             return "2fa_required", None
+        except PhoneCodeInvalidError:
+            logger.warning("PhoneCodeInvalidError for user_id=%s (len=%s)", user_id, len(code))
+            pending.entered_digits = ""
+            raise
+        except PhoneCodeExpiredError:
+            logger.warning("PhoneCodeExpiredError for user_id=%s (len=%s)", user_id, len(code))
+            pending.entered_digits = ""
+            raise
+        except Exception as e:
+            logger.warning("sign_in failed for user_id=%s (%s): %s", user_id, type(e).__name__, e)
+            raise
+        finally:
+            pending.submitting = False
 
+        logger.info("Telethon sign_in succeeded for user_id=%s", user_id)
         info = await self._finalize_pending_auth(user_id, pending)
         return "ok", info
 
@@ -332,7 +451,10 @@ class TelethonManager:
         if pending is None or not pending.needs_2fa:
             raise PendingAuthNotFoundError("Запрос 2FA-пароля не найден. Начните вход заново через /auth.")
 
+        if hasattr(pending.client, "is_connected") and not pending.client.is_connected():
+            await pending.client.connect()
         await pending.client.sign_in(password=password)
+        logger.info("Telethon 2FA sign_in succeeded for user_id=%s", user_id)
         return await self._finalize_pending_auth(user_id, pending)
 
     async def start_qr_auth(self, user_id: int) -> Tuple[bytes, str]:

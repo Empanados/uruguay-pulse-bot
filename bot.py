@@ -55,6 +55,16 @@ chat_store = ChatListStore(
 )
 telethon_mgr = TelethonManager(cfg)
 _qr_wait_tasks: Dict[int, asyncio.Task] = {}
+_auth_ui_locks: Dict[int, asyncio.Lock] = {}
+_last_auth_phones: Dict[int, str] = {}
+
+
+def _get_auth_ui_lock(user_id: int) -> asyncio.Lock:
+    lock = _auth_ui_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _auth_ui_locks[user_id] = lock
+    return lock
 
 
 class BotStates(StatesGroup):
@@ -99,10 +109,15 @@ def format_telethon_error(exc: Exception) -> str:
         return f"Telegram ограничил частоту запросов. Повторите через {sec} сек."
     if name == "PhoneNumberInvalidError":
         return "Неверный номер телефона. Проверьте международный формат (+...)."
+    if name in ("PhoneNumberBannedError", "PhoneNumberFloodError"):
+        return "Telegram временно ограничил авторизацию для этого номера. Попробуйте позже или войдите по QR-коду."
     if name == "PhoneCodeInvalidError":
-        return "Неверный код подтверждения. Попробуйте ввести снова (с пробелами, например: 1 2 3 4 5)."
+        return "Неверный код подтверждения. Попробуйте набрать цифры заново с помощью кнопок."
     if name == "PhoneCodeExpiredError":
-        return "Код подтверждения истёк (часто бывает, если отправить его без пробелов в Telegram). Начните вход заново через /auth."
+        return (
+            "Код подтверждения истёк (Telegram аннулирует код, если его отправить текстом в чат — "
+            "иногда даже с пробелами). Запросите новый код и введите его кнопками ниже."
+        )
     if name == "PasswordHashInvalidError":
         return "Неверный облачный пароль 2FA. Попробуйте ещё раз."
     return f"{name}: {exc}"
@@ -274,6 +289,74 @@ def build_remove_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text=f"❌ Удалить @{uname}", callback_data=f"rm:{uname}")]
         )
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_code_keypad_text(
+    delivery: str,
+    entered_len: int,
+    code_length: int,
+    error_note: str = "",
+) -> str:
+    """Формирует текст экрана ввода OTP без показа самих цифр в переписке."""
+    total_slots = max(code_length, entered_len)
+    masked = " ".join(["●"] * entered_len + ["○"] * max(0, total_slots - entered_len))
+    lines = [
+        f"📲 <b>Код отправлен:</b> {html.escape(delivery or 'в Telegram')}",
+        "",
+        "🛡 <b>Не пишите код сообщением в чат</b> — Telegram сразу аннулирует его. "
+        "Наберите цифры кнопками ниже и нажмите <b>✅ Войти</b>:",
+        "",
+        f"Введено: <b>{masked}</b> ({entered_len}/{code_length})",
+    ]
+    if error_note:
+        lines.extend(["", f"⚠️ <i>{html.escape(error_note)}</i>"])
+    return "\n".join(lines)
+
+
+def build_code_keypad_keyboard(entered_len: int, code_length: int) -> InlineKeyboardMarkup:
+    submit_label = (
+        f"✅ Войти ({entered_len}/{code_length})"
+        if entered_len >= code_length
+        else f"✅ Войти ({entered_len})"
+    )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="1", callback_data="kp:1"),
+                InlineKeyboardButton(text="2", callback_data="kp:2"),
+                InlineKeyboardButton(text="3", callback_data="kp:3"),
+            ],
+            [
+                InlineKeyboardButton(text="4", callback_data="kp:4"),
+                InlineKeyboardButton(text="5", callback_data="kp:5"),
+                InlineKeyboardButton(text="6", callback_data="kp:6"),
+            ],
+            [
+                InlineKeyboardButton(text="7", callback_data="kp:7"),
+                InlineKeyboardButton(text="8", callback_data="kp:8"),
+                InlineKeyboardButton(text="9", callback_data="kp:9"),
+            ],
+            [
+                InlineKeyboardButton(text="⌫", callback_data="kp:bksp"),
+                InlineKeyboardButton(text="0", callback_data="kp:0"),
+                InlineKeyboardButton(text="🧹 Сброс", callback_data="kp:clear"),
+            ],
+            [InlineKeyboardButton(text=submit_label, callback_data="kp:submit")],
+            [
+                InlineKeyboardButton(text="🔄 Новый код", callback_data="auth:resend"),
+                InlineKeyboardButton(text="❌ Отмена", callback_data="auth:cancel"),
+            ],
+        ]
+    )
+
+
+def _build_code_retry_keyboard(has_saved_phone: bool) -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = []
+    if has_saved_phone:
+        rows.append([InlineKeyboardButton(text="🔄 Запросить новый код", callback_data="auth:resend")])
+    rows.append([InlineKeyboardButton(text="📱 Ввести другой номер", callback_data="auth:phone")])
+    rows.append([InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -888,7 +971,7 @@ async def cb_auth_qr(callback: CallbackQuery, state: FSMContext) -> None:
                 chats = chat_store.list_chats()
                 name = html.escape(info.get("full_name") or "")
                 try:
-                    await qr_msg.edit_caption(caption="✅ QR-код подтверждён!")
+                    await qr_msg.edit_caption(caption="✅ QR-код подтверждён!", reply_markup=None)
                 except Exception:
                     pass
                 await send_safe_message(
@@ -985,67 +1068,246 @@ async def fsm_add_chat(message: Message, state: FSMContext) -> None:
     )
 
 
+async def _begin_phone_challenge_ui(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    raw_phone: str,
+    state: FSMContext,
+) -> bool:
+    _cancel_qr_task(user_id)
+    try:
+        challenge = await telethon_mgr.start_phone_auth(user_id, raw_phone)
+    except Exception as e:
+        await send_safe_message(
+            bot,
+            chat_id,
+            f"❌ {html.escape(format_telethon_error(e))}\nПопробуйте ещё раз или отправьте /cancel.",
+        )
+        return False
+
+    _last_auth_phones[user_id] = challenge.phone
+    await state.set_state(BotStates.waiting_auth_code)
+    await send_safe_message(
+        bot,
+        chat_id,
+        build_code_keypad_text(challenge.delivery, 0, challenge.code_length),
+        reply_markup=build_code_keypad_keyboard(0, challenge.code_length),
+    )
+    return True
+
+
+async def _handle_code_result(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    state: FSMContext,
+    outcome: str,
+    info: Optional[Dict],
+    keypad_message: Optional[Message] = None,
+) -> None:
+    if outcome == "2fa_required":
+        await state.set_state(BotStates.waiting_auth_2fa)
+        if keypad_message is not None:
+            await _safe_edit_text(
+                keypad_message,
+                "✅ Код подтверждён. Теперь требуется облачный пароль 2FA.",
+                reply_markup=None,
+            )
+        await send_safe_message(
+            bot,
+            chat_id,
+            "🔐 Включена двухфакторная аутентификация (2FA).\n"
+            "Введите ваш облачный пароль (после ввода сообщение с паролем будет удалено):",
+        )
+        return
+
+    _last_auth_phones.pop(user_id, None)
+    await state.clear()
+    if keypad_message is not None:
+        await _safe_edit_text(keypad_message, "✅ Код подтверждён!", reply_markup=None)
+    chats = chat_store.list_chats()
+    name = html.escape((info or {}).get("full_name") or "Пользователь")
+    await send_safe_message(
+        bot,
+        chat_id,
+        f"✅ Telegram-аккаунт <b>{name}</b> успешно подключён!\n\n"
+        + build_main_menu_text(chats, telethon_mgr),
+        reply_markup=build_main_menu_keyboard(chats),
+    )
+
+
+@router.callback_query(F.data == "auth:resend")
+async def cb_auth_resend(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    saved_phone = _last_auth_phones.get(user_id)
+    if not saved_phone:
+        await state.set_state(BotStates.waiting_auth_phone)
+        if callback.message:
+            await send_safe_message(
+                callback.message.bot,
+                callback.message.chat.id,
+                "📱 Введите номер телефона в международном формате (например: <code>+59899123456</code>):",
+            )
+        await callback.answer()
+        return
+
+    await callback.answer("Отправляю новый код...")
+    if callback.message:
+        async with _get_auth_ui_lock(user_id):
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            await _begin_phone_challenge_ui(
+                callback.message.bot,
+                callback.message.chat.id,
+                user_id,
+                saved_phone,
+                state,
+            )
+
+
+@router.callback_query(F.data.startswith("kp:"))
+async def cb_keypad_press(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if not callback.message:
+        await callback.answer()
+        return
+
+    user_id = callback.from_user.id
+    action = (callback.data or "").split(":", 1)[1]
+
+    async with _get_auth_ui_lock(user_id):
+        if action == "submit":
+            try:
+                entered_len, code_len, delivery, _ = telethon_mgr.get_phone_pad_state(user_id)
+            except PendingAuthNotFoundError as e:
+                await state.clear()
+                await _safe_edit_text(
+                    callback.message,
+                    f"⚠️ {html.escape(str(e))}",
+                    reply_markup=_build_code_retry_keyboard(user_id in _last_auth_phones),
+                )
+                await callback.answer()
+                return
+
+            if entered_len == 0:
+                await callback.answer("Сначала наберите цифры кода кнопками.", show_alert=True)
+                return
+
+            await callback.answer("Проверяю код...")
+            try:
+                outcome, info = await telethon_mgr.submit_entered_phone_code(user_id)
+            except Exception as e:
+                err_msg = format_telethon_error(e)
+                if type(e).__name__ == "PhoneCodeInvalidError":
+                    await _safe_edit_text(
+                        callback.message,
+                        build_code_keypad_text(delivery, 0, code_len, error_note=err_msg),
+                        reply_markup=build_code_keypad_keyboard(0, code_len),
+                    )
+                    return
+
+                await state.clear()
+                await _cleanup_all_pending_auth(user_id)
+                await _safe_edit_text(
+                    callback.message,
+                    f"❌ {html.escape(err_msg)}",
+                    reply_markup=_build_code_retry_keyboard(user_id in _last_auth_phones),
+                )
+                return
+
+            await _handle_code_result(
+                callback.message.bot,
+                callback.message.chat.id,
+                user_id,
+                state,
+                outcome,
+                info,
+                keypad_message=callback.message,
+            )
+            return
+
+        try:
+            if action == "bksp":
+                entered_len, code_len, delivery = telethon_mgr.backspace_code_digit(user_id)
+            elif action == "clear":
+                entered_len, code_len, delivery = telethon_mgr.clear_code_digits(user_id)
+            else:
+                entered_len, code_len, delivery = telethon_mgr.press_code_digit(user_id, action)
+        except PendingAuthNotFoundError as e:
+            await state.clear()
+            await _safe_edit_text(
+                callback.message,
+                f"⚠️ {html.escape(str(e))}",
+                reply_markup=_build_code_retry_keyboard(user_id in _last_auth_phones),
+            )
+            await callback.answer()
+            return
+
+        await _safe_edit_text(
+            callback.message,
+            build_code_keypad_text(delivery, entered_len, code_len),
+            reply_markup=build_code_keypad_keyboard(entered_len, code_len),
+        )
+        await callback.answer()
+
+
 @router.message(BotStates.waiting_auth_phone)
 async def fsm_auth_phone(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
     phone_input = (message.text or "").strip()
-    try:
-        await telethon_mgr.start_phone_auth(message.from_user.id, phone_input)
-    except Exception as e:
-        await send_safe_message(
+    async with _get_auth_ui_lock(message.from_user.id):
+        await _begin_phone_challenge_ui(
             message.bot,
             message.chat.id,
-            f"❌ {html.escape(format_telethon_error(e))}\nПопробуйте ещё раз или отправьте /cancel.",
+            message.from_user.id,
+            phone_input,
+            state,
         )
-        return
-
-    await state.set_state(BotStates.waiting_auth_code)
-    await send_safe_message(
-        message.bot,
-        message.chat.id,
-        "📲 Код подтверждения отправлен в ваш Telegram.\n\n"
-        "⚠️ <b>ВАЖНО:</b> отправляйте код <b>с пробелами или дефисами</b> "
-        "(например: <code>1 2 3 4 5</code> или <code>12-345</code>), иначе Telegram "
-        "автоматически аннулирует код из-за отправки в чат!",
-    )
 
 
 @router.message(BotStates.waiting_auth_code)
 async def fsm_auth_code(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
+    user_id = message.from_user.id
     code_input = (message.text or "").strip()
-    try:
-        outcome, info = await telethon_mgr.submit_phone_code(message.from_user.id, code_input)
-    except Exception as e:
-        err_msg = format_telethon_error(e)
-        if "истёк" in err_msg.lower() or "не найден" in err_msg.lower():
+    async with _get_auth_ui_lock(user_id):
+        try:
+            outcome, info = await telethon_mgr.submit_phone_code(user_id, code_input)
+        except Exception as e:
+            err_msg = format_telethon_error(e)
+            if type(e).__name__ == "PhoneCodeInvalidError" or isinstance(e, ValueError):
+                try:
+                    entered_len, code_len, delivery, _ = telethon_mgr.get_phone_pad_state(user_id)
+                    await send_safe_message(
+                        message.bot,
+                        message.chat.id,
+                        build_code_keypad_text(delivery, entered_len, code_len, error_note=err_msg),
+                        reply_markup=build_code_keypad_keyboard(entered_len, code_len),
+                    )
+                    return
+                except PendingAuthNotFoundError:
+                    pass
             await state.clear()
-            await _cleanup_all_pending_auth(message.from_user.id)
-        await send_safe_message(message.bot, message.chat.id, f"❌ {html.escape(err_msg)}")
-        return
+            await _cleanup_all_pending_auth(user_id)
+            await send_safe_message(
+                message.bot,
+                message.chat.id,
+                f"❌ {html.escape(err_msg)}",
+                reply_markup=_build_code_retry_keyboard(user_id in _last_auth_phones),
+            )
+            return
 
-    if outcome == "2fa_required":
-        await state.set_state(BotStates.waiting_auth_2fa)
-        await send_safe_message(
-            message.bot,
-            message.chat.id,
-            "🔐 Включена двухфакторная аутентификация (2FA).\n"
-            "Введите ваш облачный пароль (после ввода сообщение с паролем будет удалено):",
-        )
-        return
-
-    await state.clear()
-    chats = chat_store.list_chats()
-    name = html.escape((info or {}).get("full_name") or "Пользователь")
-    await send_safe_message(
-        message.bot,
-        message.chat.id,
-        f"✅ Telegram-аккаунт <b>{name}</b> успешно подключён!\n\n"
-        + build_main_menu_text(chats, telethon_mgr),
-        reply_markup=build_main_menu_keyboard(chats),
-    )
+        await _handle_code_result(message.bot, message.chat.id, user_id, state, outcome, info)
 
 
 @router.message(BotStates.waiting_auth_2fa)
