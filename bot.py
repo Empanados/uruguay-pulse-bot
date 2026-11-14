@@ -311,11 +311,11 @@ def build_main_menu_text(
     elif mgr.has_saved_session():
         auth_line = "🟢 Telegram-сессия подключена (готова к выгрузке)"
     else:
-        auth_line = "🟡 Требуется вход в Telegram-аккаунт (нажмите <b>🔑 Telegram-аккаунт</b>)"
+        auth_line = "🟡 Требуется вход в Telegram-аккаунт (<b>⚙️ Настройки → 🔑 Telegram-аккаунт</b>)"
 
     gd_status = active_gdrive.get_cached_status()
     if not gd_status.configured:
-        gd_line = "🔴 Google Диск не настроен — откройте <b>☁️ Google Диск</b> для пошаговой инструкции"
+        gd_line = "🔴 Google Диск не настроен — откройте <b>⚙️ Настройки → ☁️ Google Диск</b> для инструкции"
     elif gd_status.authorized:
         folder_name = html.escape(gd_status.root_folder_name or cfg.GOOGLE_DRIVE_FOLDER_NAME)
         if gd_status.root_folder_url:
@@ -324,7 +324,7 @@ def build_main_menu_text(
             folder_ref = f"<code>{folder_name}</code>"
         gd_line = f"🟢 Google Диск подключён (папка {folder_ref})"
     else:
-        gd_line = "🟡 Требуется подключение Google Диска (нажмите <b>☁️ Google Диск</b>)"
+        gd_line = "🟡 Требуется подключение Google Диска (<b>⚙️ Настройки → ☁️ Google Диск</b>)"
 
     sched_cfg = active_sched.load()
     sched_line = f"⏰ <b>Автовыгрузка:</b> {html.escape(format_schedule_line(sched_cfg))}"
@@ -358,8 +358,8 @@ def build_main_menu_text(
     lines.extend(
         [
             "",
-            "💡 Выгружается только текст (без медиа) в <code>.md</code> для NotebookLM. "
-            "Файлы сохраняются в подпапки на Google Диске, в чат приходит отчёт.",
+            "💡 Выгружается только текст (без медиа) в <code>.md</code> + live Google Документ для NotebookLM. "
+            "Файлы сохраняются на Google Диске, в чат приходит отчёт.",
         ]
     )
     return "\n".join(lines)
@@ -401,17 +401,55 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     )
     rows.append(
         [
-            InlineKeyboardButton(text="☁️ Google Диск", callback_data="menu:gdrive"),
-            InlineKeyboardButton(text="⏰ Расписание", callback_data="menu:schedule"),
-        ]
-    )
-    rows.append(
-        [
-            InlineKeyboardButton(text="🔑 Telegram-аккаунт", callback_data="menu:auth"),
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
             InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:refresh"),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_settings_view(
+    mgr: TelethonManager,
+    gdrive: Optional[GoogleDriveManager] = None,
+    sched_store: Optional[ScheduleStore] = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит экран настроек: Telegram-аккаунт, Google Диск и расписание."""
+    active_gdrive = gdrive or gdrive_mgr
+    active_sched = sched_store or schedule_store
+
+    if not mgr.has_credentials():
+        tg_status = "🔴 не настроен (нет TG_API_ID / TG_API_HASH)"
+    elif mgr.has_saved_session():
+        tg_status = "🟢 подключён"
+    else:
+        tg_status = "🟡 требуется вход"
+
+    gd_status = active_gdrive.get_cached_status()
+    if not gd_status.configured:
+        gd_line = "🔴 не настроен"
+    elif gd_status.authorized:
+        folder = html.escape(gd_status.root_folder_name or cfg.GOOGLE_DRIVE_FOLDER_NAME)
+        gd_line = f"🟢 подключён (папка <code>{folder}</code>)"
+    else:
+        gd_line = "🟡 требуется подключение"
+
+    sched_line = html.escape(format_schedule_line(active_sched.load()))
+    text = (
+        "⚙️ <b>Настройки бота</b>\n\n"
+        f"• 🔑 Telegram-аккаунт: {tg_status}\n"
+        f"• ☁️ Google Диск: {gd_line}\n"
+        f"• ⏰ Автовыгрузка: {sched_line}\n\n"
+        "Выберите раздел:"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔑 Telegram-аккаунт", callback_data="menu:auth")],
+            [InlineKeyboardButton(text="☁️ Google Диск", callback_data="menu:gdrive")],
+            [InlineKeyboardButton(text="⏰ Расписание", callback_data="menu:schedule")],
+            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="menu:refresh")],
+        ]
+    )
+    return text, kb
 
 
 def build_gdrive_panel_view(status: GDriveStatus) -> tuple[str, InlineKeyboardMarkup]:
@@ -445,7 +483,10 @@ def build_gdrive_panel_view(status: GDriveStatus) -> tuple[str, InlineKeyboardMa
                 ],
                 [
                     InlineKeyboardButton(text="🔄 Проверить переменные", callback_data="menu:gdrive"),
-                    InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh"),
+                ],
+                [
+                    InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+                    InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
                 ],
             ]
         )
@@ -473,7 +514,10 @@ def build_gdrive_panel_view(status: GDriveStatus) -> tuple[str, InlineKeyboardMa
                 [InlineKeyboardButton(text="🔄 Переподключить Google", callback_data="gd:connect")],
                 [InlineKeyboardButton(text="📖 Подсказка (папка chats / OAuth)", callback_data="gd:guide:4")],
                 [InlineKeyboardButton(text="🚪 Отключить Google Диск", callback_data="gd:logout")],
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")],
+                [
+                    InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+                    InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+                ],
             ]
         )
         return text, kb
@@ -495,7 +539,10 @@ def build_gdrive_panel_view(status: GDriveStatus) -> tuple[str, InlineKeyboardMa
         inline_keyboard=[
             [InlineKeyboardButton(text="🔐 Подключить Google Диск", callback_data="gd:connect")],
             [InlineKeyboardButton(text="📖 Подробная инструкция (шаги 1–4)", callback_data="gd:guide:4")],
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")],
+            [
+                InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+                InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+            ],
         ]
     )
     return text, kb
@@ -713,7 +760,10 @@ def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKe
                 InlineKeyboardButton(text="🌍 Часовой пояс", callback_data="sched:tz_menu"),
             ],
             [InlineKeyboardButton(text="🚀 Запустить все чаты сейчас", callback_data="sched:run_now")],
-            [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")],
+            [
+                InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+                InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+            ],
         ]
     )
     return "\n".join(lines), kb
@@ -1045,11 +1095,52 @@ def format_chat_sync_report(outcome: ChatSyncOutcome) -> str:
     return "\n".join(lines)
 
 
-def format_batch_sync_report(
+def _format_batch_new_files_section(outcomes: List[ChatSyncOutcome]) -> str:
+    """Собирает все созданные за синхронизацию файлы (.md и live Google Docs) в один общий блок."""
+    grouped_rows: List[str] = []
+    has_overflow = False
+
+    for o in outcomes:
+        if not o.ok:
+            continue
+        uname = html.escape(o.username)
+        links: List[str] = []
+        reason = ""
+        if o.initial_setup_done and o.drive_result is not None and o.live_result is not None:
+            reason = "первичная выгрузка"
+            for fitem in o.drive_result.files:
+                links.append(f'📄 <a href="{html.escape(fitem.url)}">{html.escape(fitem.name)}</a>')
+            links.append(
+                f'📝 <a href="{html.escape(o.live_result.active_doc_url)}">{html.escape(o.live_result.active_doc_name)}</a>'
+            )
+        elif o.live_sync_mode and o.live_result is not None:
+            created_docs = [d for d in o.live_result.docs_touched if d.created]
+            if created_docs:
+                has_overflow = True
+                reason = "новый том"
+                for d in created_docs:
+                    links.append(f'📝 <a href="{html.escape(d.url)}">{html.escape(d.name)}</a>')
+
+        if links:
+            joined = " · ".join(links)
+            grouped_rows.append(f"• <b>@{uname}</b> <i>({reason})</i>:\n  {joined}")
+
+    if not grouped_rows:
+        return ""
+
+    header = (
+        "⚠️ <b>Созданы новые файлы — добавьте вручную в Google NotebookLM:</b>"
+        if has_overflow
+        else "📌 <b>Новые файлы — добавьте вручную в Google NotebookLM (1 раз):</b>"
+    )
+    return "\n".join([header, *grouped_rows])
+
+
+def build_batch_sync_report_parts(
     trigger_label: str,
     outcomes: List[ChatSyncOutcome],
-) -> tuple[str, str, str]:
-    """Возвращает (overall_status, short_summary, full_html_report)."""
+) -> tuple[str, str, str, str]:
+    """Возвращает (overall_status, short_summary, summary_html, new_files_html)."""
     ok_count = sum(1 for o in outcomes if o.ok)
     err_count = len(outcomes) - ok_count
     total_new = sum(o.new_messages for o in outcomes if o.ok)
@@ -1104,9 +1195,6 @@ def format_batch_sync_report(
         lines.append(f'• Корневая папка: <a href="{html.escape(root_url)}">{html.escape(root_name)}</a>')
     lines.append("")
 
-    initial_attach_items: List[str] = []
-    overflow_attach_items: List[str] = []
-
     for o in outcomes:
         uname = html.escape(o.username)
         if not o.ok:
@@ -1118,13 +1206,6 @@ def format_batch_sync_report(
                 f'✅ <b>@{uname}</b>: первичная выгрузка ({o.total_messages:,} сообщ., '
                 f'{md_count} .md + live-док, <a href="{html.escape(o.drive_result.chat_folder_url)}">папка</a>)'.replace(",", " ")
             )
-            for fitem in o.drive_result.files:
-                initial_attach_items.append(
-                    f'  ↳ <b>@{uname}</b> · 📄 <a href="{html.escape(fitem.url)}">{html.escape(fitem.name)}</a>'
-                )
-            initial_attach_items.append(
-                f'  ↳ <b>@{uname}</b> · 📝 <a href="{html.escape(o.live_result.active_doc_url)}">{html.escape(o.live_result.active_doc_name)}</a>'
-            )
             continue
         if o.live_sync_mode:
             if o.live_result is not None:
@@ -1133,11 +1214,6 @@ def format_batch_sync_report(
                     f'(<a href="{html.escape(o.live_result.active_doc_url)}">{html.escape(o.live_result.active_doc_name)}</a>, '
                     f'<a href="{html.escape(o.live_result.chat_folder_url)}">папка</a>)'
                 )
-                for d in o.live_result.docs_touched:
-                    if d.created:
-                        overflow_attach_items.append(
-                            f'  ↳ <b>@{uname}</b> · 📝 <a href="{html.escape(d.url)}">{html.escape(d.name)}</a>'
-                        )
             else:
                 doc_link = (
                     f'<a href="{html.escape(o.live_doc_url)}">{html.escape(o.live_doc_name or "live-док")}</a>'
@@ -1155,24 +1231,21 @@ def format_batch_sync_report(
                 f'{files_count} файл., <a href="{html.escape(o.drive_result.chat_folder_url)}">папка</a>)'.replace(",", " ")
             )
 
-    if initial_attach_items:
-        lines.extend(
-            [
-                "",
-                "📌 <b>Добавьте в Google NotebookLM вручную (первичная настройка):</b>",
-                *initial_attach_items,
-            ]
-        )
-    if overflow_attach_items:
-        lines.extend(
-            [
-                "",
-                "⚠️ <b>Созданы новые Google Документы (переполнение лимита — добавьте в NotebookLM):</b>",
-                *overflow_attach_items,
-            ]
-        )
+    summary_html = "\n".join(lines)
+    new_files_html = _format_batch_new_files_section(outcomes)
+    return status, short_summary, summary_html, new_files_html
 
-    return status, short_summary, "\n".join(lines)
+
+def format_batch_sync_report(
+    trigger_label: str,
+    outcomes: List[ChatSyncOutcome],
+) -> tuple[str, str, str]:
+    """Возвращает (overall_status, short_summary, full_html_report)."""
+    status, short_summary, summary_html, new_files_html = build_batch_sync_report_parts(
+        trigger_label, outcomes
+    )
+    full_report = f"{summary_html}\n\n{new_files_html}" if new_files_html else summary_html
+    return status, short_summary, full_report
 
 
 async def _sync_one_chat_pipeline(
@@ -1605,9 +1678,16 @@ async def perform_batch_sync(
             except Exception:
                 pass
 
-    status, short_summary, full_report = format_batch_sync_report(trigger_label, outcomes)
+    status, short_summary, summary_html, new_files_html = build_batch_sync_report_parts(
+        trigger_label, outcomes
+    )
+    full_report = f"{summary_html}\n\n{new_files_html}" if new_files_html else summary_html
     for cid in targets:
-        await _send_long_safe_message(bot, cid, full_report)
+        if new_files_html and len(full_report) > 3900:
+            await _send_long_safe_message(bot, cid, summary_html)
+            await _send_long_safe_message(bot, cid, new_files_html)
+        else:
+            await _send_long_safe_message(bot, cid, full_report)
     return status, short_summary
 
 
@@ -1843,6 +1923,27 @@ async def _show_schedule_panel(
         await send_safe_message(bot, chat_id, text, reply_markup=markup)
 
 
+async def _show_settings_panel(
+    bot: Bot,
+    chat_id: int,
+    edit_target: Optional[Message] = None,
+) -> None:
+    text, markup = build_settings_view(telethon_mgr, gdrive_mgr, schedule_store)
+    if edit_target is not None:
+        await _safe_edit_text(edit_target, text, reply_markup=markup)
+    else:
+        await send_safe_message(bot, chat_id, text, reply_markup=markup)
+
+
+@router.message(Command("settings"))
+async def cmd_settings(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(message.from_user.id)
+    await _show_settings_panel(message.bot, message.chat.id)
+
+
 @router.message(Command("gdrive"))
 async def cmd_gdrive(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
@@ -1873,7 +1974,12 @@ async def _show_auth_panel(
             "Задайте переменные окружения <code>TG_API_ID</code> и <code>TG_API_HASH</code>."
         )
         markup = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")]]
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+                    InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+                ]
+            ]
         )
     elif status.authorized:
         uname = f"@{html.escape(status.username)}" if status.username else "без username"
@@ -1887,7 +1993,10 @@ async def _show_auth_panel(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🔄 Перепривязать аккаунт", callback_data="auth:choose")],
                 [InlineKeyboardButton(text="🚪 Выйти из сессии", callback_data="auth:logout")],
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")],
+                [
+                    InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+                    InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+                ],
             ]
         )
     else:
@@ -1903,7 +2012,10 @@ async def _show_auth_panel(
             inline_keyboard=[
                 [InlineKeyboardButton(text="📱 По номеру телефона", callback_data="auth:phone")],
                 [InlineKeyboardButton(text="📷 По QR-коду (с другого устройства)", callback_data="auth:qr")],
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")],
+                [
+                    InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+                    InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+                ],
             ]
         )
 
@@ -1943,6 +2055,18 @@ async def cb_menu_refresh(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data == "menu:settings")
+async def cb_menu_settings(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    if callback.message:
+        await _show_settings_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer()
+
+
 @router.callback_query(F.data == "menu:download")
 async def cb_menu_download(callback: CallbackQuery) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
@@ -1959,7 +2083,7 @@ async def cb_menu_download(callback: CallbackQuery) -> None:
         else:
             await _safe_edit_text(
                 callback.message,
-                "🔄 Выберите чат для синхронизации в <code>.md</code> на Google Диск:",
+                "🔄 Выберите чат для синхронизации с Google Диском:",
                 reply_markup=build_download_keyboard(chats),
             )
     await callback.answer()
@@ -2892,9 +3016,10 @@ async def fallback_message(message: Message) -> None:
 async def configure_bot_commands(bot: Bot) -> None:
     commands = [
         BotCommand(command="start", description="Главное меню и список чатов"),
-        BotCommand(command="download", description="Выгрузить чат в Google Диск (.md)"),
+        BotCommand(command="download", description="Синхронизировать чат с Google Диском"),
         BotCommand(command="add", description="Добавить чат в список"),
         BotCommand(command="remove", description="Удалить чат из списка"),
+        BotCommand(command="settings", description="Настройки (Telegram, Диск, расписание)"),
         BotCommand(command="gdrive", description="Настройки Google Диска"),
         BotCommand(command="schedule", description="Расписание автовыгрузки"),
         BotCommand(command="auth", description="Войти в Telegram-аккаунт"),

@@ -552,9 +552,21 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertTrue(any("Синхронизировать @uruguays" in t for t in flat_texts))
                 self.assertIn("menu:add", flat_callbacks)
                 self.assertIn("menu:remove", flat_callbacks)
-                self.assertIn("menu:gdrive", flat_callbacks)
-                self.assertIn("menu:schedule", flat_callbacks)
-                self.assertIn("menu:auth", flat_callbacks)
+                self.assertIn("menu:settings", flat_callbacks)
+                self.assertIn("menu:refresh", flat_callbacks)
+                self.assertNotIn("menu:gdrive", flat_callbacks)
+                self.assertNotIn("menu:schedule", flat_callbacks)
+                self.assertNotIn("menu:auth", flat_callbacks)
+
+                settings_gdrive = GoogleDriveManager(loaded)
+                settings_sched = ScheduleStore(loaded.SCHEDULE_CONFIG_PATH, loaded.BOT_TIMEZONE)
+                settings_text, settings_kb = bot.build_settings_view(mgr, settings_gdrive, settings_sched)
+                settings_cbs = [btn.callback_data for row in settings_kb.inline_keyboard for btn in row]
+                self.assertIn("Настройки", settings_text)
+                self.assertIn("menu:gdrive", settings_cbs)
+                self.assertIn("menu:schedule", settings_cbs)
+                self.assertIn("menu:auth", settings_cbs)
+                self.assertIn("menu:refresh", settings_cbs)
 
                 multi_chats = [
                     {"username": "uruguays", "title": "Уругвай"},
@@ -1471,6 +1483,259 @@ class TestGoogleDriveAndScheduler(unittest.TestCase):
                 self.assertIn("Recovered word one", transport.docs[entry3["live_doc_id"]])
                 self.assertEqual(recovered_text.count("### #6"), 1)
                 self.assertEqual(recovered_text.count("### #7"), 1)
+
+            asyncio.run(_run())
+
+    def test_batch_sync_single_unified_new_files_notification(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            transport = FakeGoogleTransport()
+            sender1 = SimpleNamespace(id=1, first_name="Alice", last_name="", username="alice")
+
+            entities = {
+                "chan_alpha": Channel(101, "chan_alpha", "Alpha Chat"),
+                "chan_beta": Channel(102, "chan_beta", "Beta Chat"),
+                "chan_gamma": Channel(103, "chan_gamma", "Gamma Chat"),
+            }
+            messages_by_chat = {
+                "chan_alpha": [
+                    FakeTelethonMessage(1, "Alpha initial message", 1794300000, sender=sender1),
+                ],
+                "chan_beta": [
+                    FakeTelethonMessage(1, "Beta initial message", 1794300000, sender=sender1),
+                ],
+                "chan_gamma": [
+                    FakeTelethonMessage(1, "Gamma initial message", 1794300000, sender=sender1),
+                ],
+            }
+
+            class MultiClient:
+                async def get_entity(self, target):
+                    return entities[target.lstrip("@").lower()]
+
+                async def iter_messages(self, entity, min_id=0, reverse=True, limit=None):
+                    uname = entity.username
+                    ordered = sorted(messages_by_chat[uname], key=lambda m: m.id, reverse=not reverse)
+                    for m in ordered:
+                        if reverse and min_id and m.id <= min_id:
+                            continue
+                        yield m
+
+            mclient = MultiClient()
+
+            class MultiTmgr:
+                def has_credentials(self):
+                    return True
+
+                def has_saved_session(self):
+                    return True
+
+                def is_locked(self):
+                    return False
+
+                async def sync_chat(self, username, archive_dir, progress_callback=None):
+                    return await sync_single_chat(
+                        mclient,
+                        username,
+                        out_dir=archive_dir,
+                        progress_callback=progress_callback,
+                    )
+
+            cfg_local = self._make_cfg(tmp_dir)
+            cfg_local.GOOGLE_DOC_MAX_CHARS = 380
+            cfg_local.GOOGLE_DOC_MAX_WORDS = 400_000
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+            store = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            gm = GoogleDriveManager(cfg_local, transport=transport)
+            auth_url = gm.start_oauth(111)
+            state_tok = parse_qs(urlparse(auth_url).query)["state"][0]
+            asyncio.run(gm.complete_oauth(111, f"http://127.0.0.1/?code=c1&state={state_tok}"))
+
+            class StubBot:
+                def __init__(self):
+                    self.sent = []
+
+                async def send_message(self, chat_id, text, reply_markup=None, **kwargs):
+                    idx = len(self.sent)
+                    self.sent.append([chat_id, text])
+                    parent = self
+
+                    class Msg:
+                        message_id = idx + 1
+                        chat = SimpleNamespace(id=chat_id)
+
+                        async def edit_text(self, text: str = "", reply_markup=None, **kw):
+                            parent.sent[idx][1] = text
+
+                        async def delete(self):
+                            parent.sent[idx][1] = "__DELETED__"
+
+                    return Msg()
+
+            async def _run():
+                # Подготовим chan_alpha (уже с live_doc_id, переполнится при новых сообщениях)
+                # и chan_beta (новый чат без live_doc_id), и chan_gamma (просто дозапись без новых файлов)
+                store.add_chat("@chan_alpha")
+                store.add_chat("@chan_gamma")
+                await bot._sync_one_chat_pipeline(
+                    "chan_alpha",
+                    active_telethon=MultiTmgr(),
+                    active_gdrive=gm,
+                    active_chat_store=store,
+                    active_cfg=cfg_local,
+                )
+                await bot._sync_one_chat_pipeline(
+                    "chan_gamma",
+                    active_telethon=MultiTmgr(),
+                    active_gdrive=gm,
+                    active_chat_store=store,
+                    active_cfg=cfg_local,
+                )
+
+                # Теперь добавляем chan_beta (без первичного запуска) + добавляем посты в alpha (переполнение) и gamma (обычный)
+                store.add_chat("@chan_beta")
+                messages_by_chat["chan_alpha"].extend(
+                    [
+                        FakeTelethonMessage(2, "Alpha big overflow one " + ("x " * 90), 1794380000, sender=sender1),
+                        FakeTelethonMessage(3, "Alpha big overflow two " + ("y " * 90), 1794380300, sender=sender1),
+                    ]
+                )
+                messages_by_chat["chan_gamma"].append(
+                    FakeTelethonMessage(2, "Gamma tiny", 1794380600, sender=sender1)
+                )
+
+                stub_bot = StubBot()
+                status, _ = await bot.perform_batch_sync(
+                    stub_bot,
+                    notify_chat_ids=[111],
+                    trigger_label="🔄 Синхронизация всех чатов",
+                    interactive_chat_id=111,
+                    active_telethon=MultiTmgr(),
+                    active_gdrive=gm,
+                    active_chat_store=store,
+                    active_cfg=cfg_local,
+                )
+                self.assertEqual(status, "ok")
+                delivered = [t for _, t in stub_bot.sent if t != "__DELETED__"]
+                # Всё уведомление пришло ОДНИМ сообщением, где сразу перечислены новые файлы для chan_alpha и chan_beta!
+                self.assertEqual(len(delivered), 1)
+                msg_text = delivered[0]
+                self.assertIn("chan_alpha_live_part2", msg_text)
+                self.assertIn("chan_beta.md", msg_text)
+                self.assertIn("chan_beta_live", msg_text)
+                # chan_gamma не создавал новых файлов, поэтому не попал в список ручного добавления
+                files_block = msg_text.split("Google NotebookLM", 1)[1]
+                self.assertNotIn("chan_gamma", files_block)
+
+                # Также проверим случай длинного сводного отчёта (>3900 символов):
+                # блок со всеми новыми файлами разных чатов всё равно приходит ОДНИМ отдельным сообщением целиком
+                outcomes_long = [
+                    bot.ChatSyncOutcome(
+                        ok=True,
+                        username=f"pad_{i}",
+                        new_messages=1,
+                        total_messages=100,
+                        live_sync_mode=True,
+                        live_doc_url=f"https://docs.google.com/document/d/pad_{i}/edit",
+                        live_doc_name=f"pad_{i}_live",
+                        live_result=gdrive_mod.GDriveLiveSyncResult(
+                            root_folder_id="r1",
+                            root_folder_name="tg-sum-bot",
+                            root_folder_url="https://drive.google.com/drive/folders/r1",
+                            chat_folder_id=f"f_{i}",
+                            chat_folder_url=f"https://drive.google.com/drive/folders/f_{i}" + ("x" * 200),
+                            active_doc_id=f"pad_{i}",
+                            active_doc_name=f"pad_{i}_live",
+                            active_doc_url=f"https://docs.google.com/document/d/pad_{i}/edit",
+                            active_doc_part=1,
+                            last_committed_msg_id=10,
+                            appended_entries=1,
+                            appended_words=5,
+                            docs_touched=[],
+                        ),
+                    )
+                    for i in range(18)
+                ]
+                outcomes_long.append(
+                    bot.ChatSyncOutcome(
+                        ok=True,
+                        username="chat_a",
+                        total_messages=10,
+                        initial_setup_done=True,
+                        live_sync_mode=True,
+                        drive_result=gdrive_mod.GDriveUploadResult(
+                            username="chat_a",
+                            root_folder_id="r1",
+                            root_folder_name="tg-sum-bot",
+                            root_folder_url="https://drive.google.com/drive/folders/r1",
+                            chat_folder_id="fa",
+                            chat_folder_url="https://drive.google.com/drive/folders/fa",
+                            files=[
+                                gdrive_mod.GDriveUploadedFile(
+                                    file_id="mda",
+                                    name="chat_a.md",
+                                    url="https://drive.google.com/file/d/mda/view",
+                                    size_bytes=1234,
+                                    action="created",
+                                )
+                            ],
+                        ),
+                        live_result=gdrive_mod.GDriveLiveSyncResult(
+                            root_folder_id="r1",
+                            root_folder_name="tg-sum-bot",
+                            root_folder_url="https://drive.google.com/drive/folders/r1",
+                            chat_folder_id="fa",
+                            chat_folder_url="https://drive.google.com/drive/folders/fa",
+                            active_doc_id="da",
+                            active_doc_name="chat_a_live",
+                            active_doc_url="https://docs.google.com/document/d/da/edit",
+                            active_doc_part=1,
+                            last_committed_msg_id=10,
+                            appended_entries=0,
+                            appended_words=0,
+                            docs_touched=[],
+                        ),
+                    )
+                )
+                outcomes_long.append(
+                    bot.ChatSyncOutcome(
+                        ok=True,
+                        username="chat_b",
+                        new_messages=5,
+                        total_messages=50,
+                        live_sync_mode=True,
+                        live_result=gdrive_mod.GDriveLiveSyncResult(
+                            root_folder_id="r1",
+                            root_folder_name="tg-sum-bot",
+                            root_folder_url="https://drive.google.com/drive/folders/r1",
+                            chat_folder_id="fb",
+                            chat_folder_url="https://drive.google.com/drive/folders/fb",
+                            active_doc_id="db2",
+                            active_doc_name="chat_b_live_part2",
+                            active_doc_url="https://docs.google.com/document/d/db2/edit",
+                            active_doc_part=2,
+                            last_committed_msg_id=50,
+                            appended_entries=5,
+                            appended_words=100,
+                            docs_touched=[
+                                gdrive_mod.GDriveLiveDoc(
+                                    file_id="db2",
+                                    name="chat_b_live_part2",
+                                    url="https://docs.google.com/document/d/db2/edit",
+                                    part_number=2,
+                                    created=True,
+                                    added_entries=5,
+                                )
+                            ],
+                        ),
+                    )
+                )
+                _, _, sum_html, files_html = bot.build_batch_sync_report_parts("Длинный прогон", outcomes_long)
+                self.assertGreater(len(sum_html) + len(files_html), 3900)
+                self.assertIn("chat_a.md", files_html)
+                self.assertIn("chat_a_live", files_html)
+                self.assertIn("chat_b_live_part2", files_html)
+                self.assertLessEqual(len(files_html), 3900)
 
             asyncio.run(_run())
 
