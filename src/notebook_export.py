@@ -125,7 +125,11 @@ def _format_msg_datetime(msg: Dict[str, Any]) -> Tuple[str, str]:
     return "Без даты", "Без даты"
 
 
-def _render_single_post(msg: Dict[str, Any], username: str) -> Tuple[str, str, str]:
+def _render_single_post(
+    msg: Dict[str, Any],
+    username: str,
+    topics_map: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str, str]:
     """Возвращает (month_key, date_str, rendered_post_block)."""
     month_key, dt_str = _format_msg_datetime(msg)
     msg_id = msg.get("id", "?")
@@ -134,8 +138,19 @@ def _render_single_post(msg: Dict[str, Any], username: str) -> Tuple[str, str, s
 
     lines = [f"### #{msg_id} · {dt_str} · {author}"]
     meta_bits: List[str] = []
+    topic_id = msg.get("topic_id")
+    raw_topic_title = msg.get("topic_title") or (
+        (topics_map or {}).get(str(topic_id)) if topic_id is not None else None
+    )
+    if raw_topic_title:
+        clean_topic = str(raw_topic_title).replace("\n", " ").strip()
+        if clean_topic:
+            meta_bits.append(f"Ветка: {clean_topic}")
+    elif topic_id is not None:
+        meta_bits.append(f"Ветка #{topic_id}")
+
     reply_id = msg.get("reply_to_message_id")
-    if reply_id:
+    if reply_id and (topic_id is None or int(reply_id) != int(topic_id)):
         meta_bits.append(f"Ответ на #{reply_id}")
     meta_bits.append(link)
     lines.append(" · ".join(meta_bits))
@@ -209,9 +224,10 @@ def render_live_doc_entries(
     username: str,
     *,
     after_msg_id: int = 0,
+    topics_map: Optional[Dict[str, str]] = None,
 ) -> List[LiveDocEntry]:
     """Готовит отсортированный список новых записей (id > after_msg_id) для Google Docs."""
-    clean_username = str(username or "").lstrip("@").strip() or "chat"
+    clean_username = str(username or "").lstrip("@").strip().lower() or "chat"
     filtered: List[Dict[str, Any]] = []
     for msg in messages:
         if not isinstance(msg, dict):
@@ -229,7 +245,7 @@ def render_live_doc_entries(
 
     entries: List[LiveDocEntry] = []
     for msg in filtered:
-        _, dt_str, block = _render_single_post(msg, clean_username)
+        _, dt_str, block = _render_single_post(msg, clean_username, topics_map=topics_map)
         text = block if block.endswith("\n") else (block + "\n")
         entries.append(
             LiveDocEntry(
@@ -282,12 +298,22 @@ def export_notebooklm_markdown(
     chat_title: Optional[str] = None,
     max_words_per_file: int = 350_000,
     max_bytes_per_file: int = 30 * 1024 * 1024,
+    preloaded_archive: Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = None,
 ) -> NotebookExportResult:
     """
     Преобразует локальный JSON-архив чата в .md файл(ы), оптимизированные для Google NotebookLM.
     Автоматически разбивает слишком большие чаты на части, не превышая max_words_per_file и max_bytes_per_file.
     """
-    meta, messages, _, _ = load_chat_archive(archive_path)
+    if preloaded_archive is not None:
+        meta, messages = preloaded_archive
+    else:
+        meta, messages, _, _ = load_chat_archive(archive_path)
+    raw_topics = meta.get("topics")
+    topics_map: Optional[Dict[str, str]] = (
+        {str(k): str(v) for k, v in raw_topics.items() if v}
+        if isinstance(raw_topics, dict)
+        else None
+    )
     resolved_username = (username or meta.get("username") or archive_path.stem).lstrip("@").lower()
     resolved_title = chat_title or meta.get("name") or f"@{resolved_username}"
     chat_type = str(meta.get("type") or "public_chat")
@@ -312,7 +338,7 @@ def export_notebooklm_markdown(
 
     rendered_items: List[Tuple[str, str, str, int, int]] = []
     for msg in sorted_messages:
-        month_key, dt_str, block = _render_single_post(msg, resolved_username)
+        month_key, dt_str, block = _render_single_post(msg, resolved_username, topics_map=topics_map)
         words = _count_words(block)
         nbytes = len(block.encode("utf-8"))
         rendered_items.append((month_key, dt_str, block, words, nbytes))

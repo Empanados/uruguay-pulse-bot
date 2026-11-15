@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -7,6 +8,8 @@ from urllib.parse import urlparse
 
 from src.atomic_io import atomic_write_json
 from src.chat_downloader import load_chat_archive, normalize_username, parse_chats_config
+
+logger = logging.getLogger(__name__)
 
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
@@ -100,8 +103,12 @@ class ChatListStore:
             _atomic_write_json(self.list_path, payload)
             return payload
 
-        with self.list_path.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        try:
+            with self.list_path.open("r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as e:
+            logger.warning("Не удалось прочитать %s (%s) — возвращаю пустой список.", self.list_path, e)
+            return {"version": 1, "chats": []}
         if not isinstance(data, dict) or not isinstance(data.get("chats"), list):
             return {"version": 1, "chats": []}
         return data
@@ -214,8 +221,9 @@ class ChatListStore:
         chats = list(data.get("chats", []))
         updated = False
         for item in chats:
-            if item.get("username") != norm:
+            if str(item.get("username", "")).lower() != norm:
                 continue
+            item["username"] = norm
             if archive_exported_last_id is not None:
                 prev_arch = int(item.get("archive_exported_last_id") or 0)
                 item["archive_exported_last_id"] = max(prev_arch, int(archive_exported_last_id))

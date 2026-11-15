@@ -35,7 +35,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from aiohttp import web
 
 from src.chat_downloader import load_chat_archive
-from src.chat_store import ChatListStore
+from src.chat_store import ChatListStore, clean_chat_reference
 from src.config import BotConfig, config as default_config
 from src.gdrive_client import (
     GDocsApiDisabledError,
@@ -92,6 +92,8 @@ _qr_wait_tasks: Dict[int, asyncio.Task] = {}
 _auth_ui_locks: Dict[int, asyncio.Lock] = {}
 _last_auth_phones: Dict[int, str] = {}
 _sync_pipeline_lock = asyncio.Lock()
+_active_sync_task: Optional[asyncio.Task] = None
+_active_sync_label: str = ""
 
 
 def _get_auth_ui_lock(user_id: int) -> asyncio.Lock:
@@ -335,9 +337,16 @@ def build_main_menu_text(
         auth_line,
         gd_line,
         sched_line,
-        "",
-        f"📋 <b>Отслеживаемые чаты ({len(chats)}):</b>",
     ]
+    if is_sync_busy():
+        busy_desc = html.escape(_active_sync_label or "выгрузка чатов")
+        lines.append(f"⏳ <b>Сейчас выполняется:</b> {busy_desc}")
+    lines.extend(
+        [
+            "",
+            f"📋 <b>Отслеживаемые чаты ({len(chats)}):</b>",
+        ]
+    )
     if not chats:
         lines.append("<i>Список пуст. Добавьте публичный @username кнопкой ниже.</i>")
     else:
@@ -905,7 +914,32 @@ def _cleanup_export_files(files: List[Path]) -> None:
 
 
 def is_sync_busy() -> bool:
-    return telethon_mgr.is_locked() or _sync_pipeline_lock.locked()
+    return (
+        telethon_mgr.is_locked()
+        or _sync_pipeline_lock.locked()
+        or (_active_sync_task is not None and not _active_sync_task.done())
+    )
+
+
+def _launch_background_sync(coro: Awaitable[Any], label: str) -> asyncio.Task:
+    """Запускает долгую синхронизацию в фоновом Task, не блокируя обработчик апдейтов aiogram."""
+    global _active_sync_task, _active_sync_label
+    _active_sync_label = label
+
+    async def _runner() -> None:
+        global _active_sync_label
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Ошибка фоновой синхронизации (%s): %s", label, exc)
+        finally:
+            _active_sync_label = ""
+
+    task = asyncio.create_task(_runner())
+    _active_sync_task = task
+    return task
 
 
 async def _send_long_safe_message(
@@ -1262,6 +1296,7 @@ async def _sync_one_chat_pipeline(
     gm = active_gdrive or gdrive_mgr
     cs = active_chat_store or chat_store
     acfg = active_cfg or cfg
+    username = username.lstrip("@").strip().lower()
 
     if not gm.has_credentials():
         return ChatSyncOutcome(
@@ -1291,12 +1326,48 @@ async def _sync_one_chat_pipeline(
 
         chat_entry = cs.get_chat(username) or {}
         archive_path = Path(sync_res["file"])
+        new_msgs = int(sync_res.get("new_messages") or 0)
+        sync_last_id = int(sync_res.get("last_message_id") or 0)
+        existing_live_doc_id = str(chat_entry.get("live_doc_id") or "").strip()
+
+        # Быстрый путь: если live-документ уже создан и новых сообщений после since_id точно нет,
+        # не перечитываем с диска многомегабайтный JSON-архив.
+        if existing_live_doc_id:
+            since_id = int(
+                chat_entry.get("live_doc_last_id")
+                or chat_entry.get("archive_exported_last_id")
+                or 0
+            )
+            live_doc_name = str(
+                chat_entry.get("live_doc_name")
+                or gm.live_doc_name_for_part(username, int(chat_entry.get("live_doc_part") or 1))
+            )
+            live_doc_url = str(chat_entry.get("live_doc_url") or gm.live_doc_url(existing_live_doc_id))
+            if since_id > 0 and new_msgs == 0 and sync_last_id <= since_id:
+                fast_title = str(sync_res.get("title") or chat_entry.get("title") or f"@{username}")
+                fast_total = int(sync_res.get("total_messages") or chat_entry.get("total_messages") or 0)
+                return ChatSyncOutcome(
+                    ok=True,
+                    username=username,
+                    title=fast_title,
+                    new_messages=0,
+                    total_messages=fast_total,
+                    total_words=0,
+                    live_sync_mode=True,
+                    live_doc_url=live_doc_url,
+                    live_doc_name=live_doc_name,
+                )
+
         archive_data, raw_messages, _, archive_last_id = await asyncio.to_thread(
             load_chat_archive, archive_path
         )
+        raw_topics = archive_data.get("topics")
+        topics_map: Optional[Dict[str, str]] = (
+            {str(k): str(v) for k, v in raw_topics.items() if v}
+            if isinstance(raw_topics, dict)
+            else None
+        )
         title = str(sync_res.get("title") or archive_data.get("name") or f"@{username}")
-        new_msgs = int(sync_res.get("new_messages") or 0)
-        existing_live_doc_id = str(chat_entry.get("live_doc_id") or "").strip()
 
         # Последующая синхронизация: .md не пересоздаём, пишем только новые сообщения в live Google Doc.
         if existing_live_doc_id:
@@ -1310,6 +1381,7 @@ async def _sync_one_chat_pipeline(
                 raw_messages,
                 username,
                 after_msg_id=since_id,
+                topics_map=topics_map,
             )
             total_text_msgs = sum(
                 1
@@ -1387,6 +1459,7 @@ async def _sync_one_chat_pipeline(
             chat_title=title,
             max_words_per_file=acfg.NOTEBOOKLM_MAX_WORDS,
             max_bytes_per_file=acfg.NOTEBOOKLM_MAX_BYTES,
+            preloaded_archive=(archive_data, raw_messages),
         )
         export_files = list(export_res.files)
         title = str(sync_res.get("title") or export_res.chat_title or f"@{username}")
@@ -1651,14 +1724,58 @@ async def perform_batch_sync(
         total = len(chats)
         for idx, item in enumerate(chats, start=1):
             uname = item["username"]
+            uname_safe = html.escape(uname)
+            prefix_label = f"⏳ <b>{html.escape(trigger_label)}</b> [{idx}/{total}]"
             if status_message is not None:
                 await _safe_edit_text(
                     status_message,
-                    f"⏳ <b>{html.escape(trigger_label)}</b> [{idx}/{total}]: "
-                    f"обрабатываю <b>@{html.escape(uname)}</b>...",
+                    f"{prefix_label}: обрабатываю <b>@{uname_safe}</b>...",
                 )
+
+            last_batch_edit_ts = 0.0
+
+            async def _batch_on_progress(scanned: int, new_msgs: int) -> None:
+                nonlocal last_batch_edit_ts
+                now = time.monotonic()
+                if status_message is None or (now - last_batch_edit_ts) < 3.0:
+                    return
+                last_batch_edit_ts = now
+                await _safe_edit_text(
+                    status_message,
+                    f"{prefix_label}: загрузка <b>@{uname_safe}</b>...\n"
+                    f"Просмотрено: {scanned:,} | Новых текстовых: {new_msgs:,}".replace(",", " "),
+                )
+
+            async def _batch_on_stage(stage: str, file_count: int, total_words: int) -> None:
+                if status_message is None:
+                    return
+                if stage == "export":
+                    await _safe_edit_text(
+                        status_message,
+                        f"{prefix_label}: формирую стартовые <code>.md</code> (<b>@{uname_safe}</b>)...",
+                    )
+                elif stage == "upload":
+                    await _safe_edit_text(
+                        status_message,
+                        f"{prefix_label}: загружаю на Google Диск (<b>@{uname_safe}</b>: "
+                        f"{file_count} .md файл., {total_words:,} слов)...".replace(",", " "),
+                    )
+                elif stage == "live_init":
+                    await _safe_edit_text(
+                        status_message,
+                        f"{prefix_label}: создаю live Google Документ (<b>@{uname_safe}</b>)...",
+                    )
+                elif stage == "live_append":
+                    await _safe_edit_text(
+                        status_message,
+                        f"{prefix_label}: дописываю в Google Документ (<b>@{uname_safe}</b>: "
+                        f"+{file_count} сообщ., {total_words:,} слов)...".replace(",", " "),
+                    )
+
             outcome = await _sync_one_chat_pipeline(
                 uname,
+                progress_callback=_batch_on_progress,
+                stage_callback=_batch_on_stage,
                 active_telethon=tm,
                 active_gdrive=gm,
                 active_chat_store=cs,
@@ -1732,6 +1849,7 @@ async def _finish_add_chat(
     state: FSMContext,
     *,
     retry_prompt: bool = False,
+    background_sync: bool = False,
     active_telethon: Optional[TelethonManager] = None,
     active_gdrive: Optional[GoogleDriveManager] = None,
     active_chat_store: Optional[ChatListStore] = None,
@@ -1771,7 +1889,7 @@ async def _finish_add_chat(
             and gm.has_authorized_token()
             and not is_sync_busy()
         ):
-            await perform_single_download(
+            coro = perform_single_download(
                 bot,
                 tg_chat_id,
                 username,
@@ -1780,6 +1898,10 @@ async def _finish_add_chat(
                 active_chat_store=cs,
                 active_cfg=active_cfg,
             )
+            if background_sync:
+                _launch_background_sync(coro, f"первичная выгрузка @{username}")
+            else:
+                await coro
         elif is_sync_busy():
             await send_safe_message(
                 bot,
@@ -1814,7 +1936,7 @@ async def cmd_add(message: Message, command: CommandObject, state: FSMContext) -
         )
         return
 
-    await _finish_add_chat(message.bot, message.chat.id, arg, state)
+    await _finish_add_chat(message.bot, message.chat.id, arg, state, background_sync=True)
 
 
 @router.message(Command("remove"))
@@ -1825,7 +1947,7 @@ async def cmd_remove(message: Message, command: CommandObject, state: FSMContext
     arg = (command.args or "").strip()
     if arg:
         try:
-            username, removed = chat_store.remove_chat(arg)
+            username, removed = chat_store.remove_chat(arg, delete_archive=True)
         except ValueError as e:
             await send_safe_message(message.bot, message.chat.id, f"⚠️ {html.escape(str(e))}")
             return
@@ -1887,14 +2009,15 @@ async def cmd_download(message: Message, command: CommandObject, state: FSMConte
         return
 
     try:
-        from src.chat_store import clean_chat_reference
-
         target = clean_chat_reference(arg)
     except ValueError as e:
         await send_safe_message(message.bot, message.chat.id, f"⚠️ {html.escape(str(e))}")
         return
 
-    await perform_single_download(message.bot, message.chat.id, target)
+    _launch_background_sync(
+        perform_single_download(message.bot, message.chat.id, target),
+        f"синхронизация @{target}",
+    )
 
 
 async def _show_gdrive_panel(
@@ -2130,7 +2253,7 @@ async def cb_remove_chat(callback: CallbackQuery) -> None:
         return
     target = (callback.data or "").split(":", 1)[1]
     try:
-        username, removed = chat_store.remove_chat(target)
+        username, removed = chat_store.remove_chat(target, delete_archive=True)
     except ValueError as e:
         await callback.answer(str(e), show_alert=True)
         return
@@ -2170,15 +2293,21 @@ async def cb_download_chat(callback: CallbackQuery) -> None:
     await callback.answer("Запускаю синхронизацию...")
 
     if target == "__all__":
-        await perform_batch_sync(
-            callback.message.bot,
-            notify_chat_ids=[callback.message.chat.id],
-            trigger_label="🔄 Ручная синхронизация всех чатов",
-            interactive_chat_id=callback.message.chat.id,
+        _launch_background_sync(
+            perform_batch_sync(
+                callback.message.bot,
+                notify_chat_ids=[callback.message.chat.id],
+                trigger_label="🔄 Ручная синхронизация всех чатов",
+                interactive_chat_id=callback.message.chat.id,
+            ),
+            "ручная синхронизация всех чатов",
         )
         return
 
-    await perform_single_download(callback.message.bot, callback.message.chat.id, target)
+    _launch_background_sync(
+        perform_single_download(callback.message.bot, callback.message.chat.id, target),
+        f"синхронизация @{target}",
+    )
 
 
 @router.callback_query(F.data == "menu:gdrive")
@@ -2430,11 +2559,14 @@ async def cb_sched_run_now(callback: CallbackQuery) -> None:
         await callback.answer("Другая выгрузка уже выполняется, подождите.", show_alert=True)
         return
     await callback.answer("Запускаю массовую выгрузку...")
-    await perform_batch_sync(
-        callback.message.bot,
-        notify_chat_ids=[callback.message.chat.id],
-        trigger_label="🚀 Внеплановая выгрузка всех чатов",
-        interactive_chat_id=callback.message.chat.id,
+    _launch_background_sync(
+        perform_batch_sync(
+            callback.message.bot,
+            notify_chat_ids=[callback.message.chat.id],
+            trigger_label="🚀 Внеплановая выгрузка всех чатов",
+            interactive_chat_id=callback.message.chat.id,
+        ),
+        "внеплановая выгрузка всех чатов",
     )
 
 
@@ -2622,7 +2754,14 @@ async def fsm_add_chat(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
     text = (message.text or "").strip()
-    await _finish_add_chat(message.bot, message.chat.id, text, state, retry_prompt=True)
+    await _finish_add_chat(
+        message.bot,
+        message.chat.id,
+        text,
+        state,
+        retry_prompt=True,
+        background_sync=True,
+    )
 
 
 async def _begin_phone_challenge_ui(
@@ -3177,6 +3316,12 @@ async def main() -> None:
                 allowed_updates=["message", "callback_query"],
             )
     finally:
+        if _active_sync_task is not None and not _active_sync_task.done():
+            _active_sync_task.cancel()
+            try:
+                await _active_sync_task
+            except asyncio.CancelledError:
+                pass
         if public_web_runner is not None:
             await public_web_runner.cleanup()
         if scheduler_task is not None and not scheduler_task.done():
@@ -3185,6 +3330,7 @@ async def main() -> None:
                 await scheduler_task
             except asyncio.CancelledError:
                 pass
+        await gdrive_mgr.close()
         await bot.session.close()
 
 

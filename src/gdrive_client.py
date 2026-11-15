@@ -73,10 +73,37 @@ class HttpResponse:
 
 
 class AiohttpTransport:
-    """Асинхронный HTTP-клиент поверх aiohttp с таймаутами."""
+    """Асинхронный HTTP-клиент поверх aiohttp с переиспользованием пула соединений и таймаутами."""
 
     def __init__(self, timeout_seconds: float = 180.0) -> None:
         self._timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._session_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        running_loop = asyncio.get_running_loop()
+        if (
+            self._session is None
+            or self._session.closed
+            or self._session_loop is not running_loop
+        ):
+            if self._session is not None and not self._session.closed:
+                try:
+                    await self._session.close()
+                except Exception:
+                    pass
+            self._session = aiohttp.ClientSession(timeout=self._timeout)
+            self._session_loop = running_loop
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            try:
+                await self._session.close()
+            except Exception:
+                pass
+        self._session = None
+        self._session_loop = None
 
     async def request(
         self,
@@ -88,18 +115,18 @@ class AiohttpTransport:
         data: Optional[bytes] = None,
         json_data: Optional[Dict[str, Any]] = None,
     ) -> HttpResponse:
-        async with aiohttp.ClientSession(timeout=self._timeout) as session:
-            async with session.request(
-                method=method,
-                url=url,
-                headers=headers,
-                params=params,
-                data=data,
-                json=json_data,
-            ) as resp:
-                body = await resp.read()
-                lower_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
-                return HttpResponse(status=resp.status, headers=lower_headers, body=body)
+        session = await self._get_session()
+        async with session.request(
+            method=method,
+            url=url,
+            headers=headers,
+            params=params,
+            data=data,
+            json=json_data,
+        ) as resp:
+            body = await resp.read()
+            lower_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            return HttpResponse(status=resp.status, headers=lower_headers, body=body)
 
 
 @dataclass
@@ -363,6 +390,13 @@ class GoogleDriveManager:
         self._clock = clock
         self._token_lock = asyncio.Lock()
         self._pending: Dict[int, PendingOAuthSession] = {}
+
+    async def close(self) -> None:
+        close_fn = getattr(self._transport, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if inspect.isawaitable(res):
+                await res
 
     def has_credentials(self) -> bool:
         return bool(self.config.GOOGLE_CLIENT_ID and self.config.GOOGLE_CLIENT_SECRET)

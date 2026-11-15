@@ -1739,6 +1739,82 @@ class TestGoogleDriveAndScheduler(unittest.TestCase):
 
             asyncio.run(_run())
 
+    def test_forum_topics_and_nonblocking_status_and_corrupt_json_resilience(self):
+        class MessageActionTopicCreate:
+            def __init__(self, title: str) -> None:
+                self.title = title
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "chats"
+            export_dir = tmp_path / "exports"
+            entity = Channel(id=777, username="uruguay_diaspora", title="УРУГВАЙ Диаспора", megagroup=True)
+            sender = SimpleNamespace(id=10, first_name="Darkness", last_name="", username="darkness")
+
+            topic_create_msg = FakeTelethonMessage(
+                msg_id=446,
+                text="",
+                unix_ts=1_700_000_000,
+                action=MessageActionTopicCreate("Продаю/отдаю"),
+            )
+            post_in_topic = FakeTelethonMessage(
+                msg_id=500,
+                text="Куплю ваш кальян",
+                unix_ts=1_700_000_100,
+                sender=sender,
+                reply_to_msg_id=446,
+            )
+            post_in_topic.reply_to = SimpleNamespace(reply_to_msg_id=446, reply_to_top_id=None, forum_topic=True)
+
+            reply_inside_topic = FakeTelethonMessage(
+                msg_id=501,
+                text="Написал в личку",
+                unix_ts=1_700_000_200,
+                sender=sender,
+                reply_to_msg_id=500,
+            )
+            reply_inside_topic.reply_to = SimpleNamespace(reply_to_msg_id=500, reply_to_top_id=446, forum_topic=True)
+
+            client = FakeTelethonClient(entity, [topic_create_msg, post_in_topic, reply_inside_topic])
+            res = asyncio.run(sync_single_chat(client, "uruguay_diaspora", out_dir))
+            self.assertEqual(res["new_messages"], 2)
+
+            exp = export_notebooklm_markdown(Path(res["file"]), export_dir, username="uruguay_diaspora")
+            md_text = exp.files[0].read_text(encoding="utf-8")
+            self.assertIn("Ветка: Продаю/отдаю", md_text)
+            self.assertNotIn("Ответ на #446", md_text)
+            self.assertIn("Ответ на #500", md_text)
+
+            # Resilience to corrupt JSON archive and corrupt chats_list.json
+            corrupt_arc = out_dir / "broken.json"
+            corrupt_arc.write_text("{corrupt json", encoding="utf-8")
+            meta, msgs, seen, last_id = bot.load_chat_archive(corrupt_arc)
+            self.assertEqual((meta, msgs, seen, last_id), ({}, [], set(), 0))
+
+            corrupt_list = tmp_path / "chats_list.json"
+            corrupt_list.write_text("{broken", encoding="utf-8")
+            store = ChatListStore(corrupt_list, out_dir)
+            self.assertEqual(store.list_chats(), [])
+
+            # Non-blocking TelethonManager.check_status while _op_lock is held
+            cfg_local = self._make_cfg(tmp)
+            cfg_local.TG_API_ID = 12345
+            cfg_local.TG_API_HASH = "0123456789abcdef0123456789abcdef"
+            cfg_local.ensure_dirs()
+            mgr = TelethonManager(cfg_local, client_factory=lambda s: FakeAuthClient(session_str=s))
+            mgr.save_session_string("valid-session")
+
+            async def _check_nonblocking():
+                st_initial = await mgr.check_status()
+                self.assertTrue(st_initial.authorized)
+                self.assertEqual(st_initial.username, "tester")
+                async with mgr._op_lock:
+                    st_busy = await asyncio.wait_for(mgr.check_status(), timeout=0.2)
+                    self.assertTrue(st_busy.authorized)
+                    self.assertEqual(st_busy.username, "tester")
+
+            asyncio.run(_check_nonblocking())
+
 
 if __name__ == "__main__":
     unittest.main()

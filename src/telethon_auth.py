@@ -94,6 +94,7 @@ class TelethonManager:
         self._client_factory = client_factory
         self._op_lock = asyncio.Lock()
         self._pending: Dict[int, PendingAuthSession] = {}
+        self._cached_profile: Optional[Dict[str, Any]] = None
 
     def has_credentials(self) -> bool:
         return bool(self.config.TG_API_ID and self.config.TG_API_HASH)
@@ -126,6 +127,7 @@ class TelethonManager:
         _atomic_write_text(self.config.TELETHON_SESSION_FILE, cleaned)
 
     def clear_session(self) -> None:
+        self._cached_profile = None
         self.config.TELETHON_SESSION_FILE.unlink(missing_ok=True)
 
     def _build_client(self, session_str: str = "") -> Any:
@@ -160,11 +162,25 @@ class TelethonManager:
 
         session_str, source = self.get_session_string()
         if not session_str:
+            self._cached_profile = None
             return AuthStatus(
                 configured_creds=True,
                 has_session=False,
                 authorized=False,
                 source="none",
+            )
+
+        if self._op_lock.locked():
+            cached = self._cached_profile or {}
+            return AuthStatus(
+                configured_creds=True,
+                has_session=True,
+                authorized=True,
+                source=source,
+                user_id=cached.get("user_id"),
+                username=cached.get("username"),
+                full_name=cached.get("full_name") or "Аккаунт (идёт синхронизация)",
+                phone=cached.get("phone"),
             )
 
         async with self._op_lock:
@@ -173,6 +189,7 @@ class TelethonManager:
                 await client.connect()
                 authorized = await client.is_user_authorized()
                 if not authorized:
+                    self._cached_profile = None
                     return AuthStatus(
                         configured_creds=True,
                         has_session=True,
@@ -182,6 +199,7 @@ class TelethonManager:
                     )
                 me = await client.get_me()
                 info = _me_to_dict(me)
+                self._cached_profile = dict(info)
                 return AuthStatus(
                     configured_creds=True,
                     has_session=True,
@@ -259,7 +277,9 @@ class TelethonManager:
             await pending.client.disconnect()
         except Exception:
             pass
-        return _me_to_dict(me)
+        info = _me_to_dict(me)
+        self._cached_profile = dict(info)
+        return info
 
     async def start_phone_auth(self, user_id: int, raw_phone: str) -> PhoneCodeChallenge:
         self._require_credentials()
