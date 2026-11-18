@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from src.atomic_io import atomic_write_json
@@ -43,6 +43,13 @@ def clean_chat_reference(raw: str) -> str:
 
     canonical = normalize_username(value).lower()
     return canonical
+
+
+def split_chat_references(raw_input: str) -> List[str]:
+    """Разбирает строку с одним или несколькими @username / ссылками (через пробел, запятую, ; или перенос строки)."""
+    if not raw_input or not raw_input.strip():
+        return []
+    return [part.strip() for part in re.split(r"[\s,;]+", raw_input.strip()) if part.strip()]
 
 
 class ChatListStore:
@@ -190,6 +197,71 @@ class ChatListStore:
         _atomic_write_json(self.list_path, data)
         return norm, True
 
+    def add_chats(
+        self, raw_inputs: Sequence[str]
+    ) -> Tuple[List[str], List[str], List[Tuple[str, str]]]:
+        """
+        Массово добавляет чаты за одно чтение/запись.
+        Возвращает (added_newly, already_existed, errors[(raw, reason)]).
+        """
+        data = self._load_raw()
+        chats = list(data.get("chats", []))
+        existing_set = {
+            str(item.get("username", "")).lower()
+            for item in chats
+            if item.get("username")
+        }
+
+        added: List[str] = []
+        already: List[str] = []
+        errors: List[Tuple[str, str]] = []
+        seen_in_batch = set()
+
+        for raw in raw_inputs:
+            try:
+                norm = clean_chat_reference(raw)
+            except ValueError as exc:
+                errors.append((raw, str(exc)))
+                continue
+            if norm in seen_in_batch:
+                continue
+            seen_in_batch.add(norm)
+            if norm in existing_set:
+                already.append(norm)
+                continue
+
+            entry: Dict[str, Any] = {
+                "username": norm,
+                "added_at": self._now_iso(),
+                "title": None,
+                "chat_type": None,
+                "last_sync_at": None,
+                "total_messages": None,
+                "last_message_id": 0,
+                "archive_exported_last_id": 0,
+                "live_doc_id": None,
+                "live_doc_url": None,
+                "live_doc_name": None,
+                "live_doc_part": 0,
+                "live_doc_last_id": 0,
+            }
+            archive_path = self.archive_dir / f"{norm}.json"
+            if archive_path.exists():
+                meta, messages, _, last_id = load_chat_archive(archive_path)
+                entry["title"] = meta.get("name")
+                entry["chat_type"] = meta.get("type")
+                entry["total_messages"] = len(messages)
+                entry["last_message_id"] = last_id
+
+            chats.append(entry)
+            existing_set.add(norm)
+            added.append(norm)
+
+        if added:
+            data["chats"] = chats
+            _atomic_write_json(self.list_path, data)
+        return added, already, errors
+
     def remove_chat(self, raw_input: str, delete_archive: bool = False) -> Tuple[str, bool]:
         """Удаляет чат из списка. Возвращает (username, removed)."""
         norm = clean_chat_reference(raw_input)
@@ -203,6 +275,52 @@ class ChatListStore:
         if delete_archive:
             (self.archive_dir / f"{norm}.json").unlink(missing_ok=True)
         return norm, removed
+
+    def remove_chats(
+        self, raw_inputs: Sequence[str], delete_archive: bool = False
+    ) -> Tuple[List[str], List[str], List[Tuple[str, str]]]:
+        """
+        Массово удаляет чаты за одно чтение/запись.
+        Возвращает (removed, not_found, errors[(raw, reason)]).
+        """
+        data = self._load_raw()
+        chats = list(data.get("chats", []))
+        existing_set = {
+            str(item.get("username", "")).lower()
+            for item in chats
+            if item.get("username")
+        }
+
+        to_remove = set()
+        removed: List[str] = []
+        not_found: List[str] = []
+        errors: List[Tuple[str, str]] = []
+        seen_in_batch = set()
+
+        for raw in raw_inputs:
+            try:
+                norm = clean_chat_reference(raw)
+            except ValueError as exc:
+                errors.append((raw, str(exc)))
+                continue
+            if norm in seen_in_batch:
+                continue
+            seen_in_batch.add(norm)
+            if norm in existing_set:
+                to_remove.add(norm)
+                removed.append(norm)
+            else:
+                not_found.append(norm)
+
+        if to_remove:
+            data["chats"] = [
+                c for c in chats if str(c.get("username", "")).lower() not in to_remove
+            ]
+            _atomic_write_json(self.list_path, data)
+        if delete_archive:
+            for norm in removed:
+                (self.archive_dir / f"{norm}.json").unlink(missing_ok=True)
+        return removed, not_found, errors
 
     def update_live_doc_state(
         self,

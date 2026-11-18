@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -35,7 +35,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from aiohttp import web
 
 from src.chat_downloader import load_chat_archive
-from src.chat_store import ChatListStore, clean_chat_reference
+from src.chat_store import ChatListStore, clean_chat_reference, split_chat_references
 from src.config import BotConfig, config as default_config
 from src.gdrive_client import (
     GDocsApiDisabledError,
@@ -376,30 +376,7 @@ def build_main_menu_text(
 
 def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
-    if 1 <= len(chats) <= 5:
-        for item in chats:
-            uname = item["username"]
-            total = item.get("total_messages")
-            badge = f" ({total})" if total is not None else ""
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"🔄 Синхронизировать @{uname}{badge}",
-                        callback_data=f"dl:{uname}",
-                    )
-                ]
-            )
-    elif len(chats) > 5:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"🔄 Выбрать чат для синхронизации ({len(chats)})",
-                    callback_data="menu:download",
-                )
-            ]
-        )
-
-    if len(chats) > 1:
+    if chats:
         rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
 
     rows.append(
@@ -801,28 +778,51 @@ def build_schedule_timezone_keyboard(current_tz: str) -> InlineKeyboardMarkup:
 
 def build_download_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
-    for item in chats:
-        uname = item["username"]
-        total = item.get("total_messages")
-        badge = f" ({total} сообщ.)" if total is not None else ""
-        rows.append(
-            [InlineKeyboardButton(text=f"🔄 Синхронизировать @{uname}{badge}", callback_data=f"dl:{uname}")]
-        )
-    if len(chats) > 1:
+    if chats:
         rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_remove_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
+def build_remove_keyboard(
+    chats: List[Dict],
+    selected: Optional[Set[str]] = None,
+) -> InlineKeyboardMarkup:
+    sel = {s.lower() for s in (selected or set())}
     rows: List[List[InlineKeyboardButton]] = []
     for item in chats:
         uname = item["username"]
+        mark = "☑️" if uname.lower() in sel else "⬜️"
         rows.append(
-            [InlineKeyboardButton(text=f"❌ Удалить @{uname}", callback_data=f"rm:{uname}")]
+            [InlineKeyboardButton(text=f"{mark} @{uname}", callback_data=f"rm_tog:{uname}")]
+        )
+    if len(chats) > 1:
+        rows.append(
+            [
+                InlineKeyboardButton(text="☑️ Выбрать все", callback_data="rm_all"),
+                InlineKeyboardButton(text="⬜️ Снять выбор", callback_data="rm_none"),
+            ]
+        )
+    if sel:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🗑 Удалить выбранные ({len(sel)})",
+                    callback_data="rm_apply",
+                )
+            ]
         )
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:refresh")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _format_remove_prompt(chats_count: int, selected: Set[str], note: str = "") -> str:
+    prefix = f"{note}\n\n" if note else ""
+    return (
+        f"{prefix}🗑 <b>Удаление чатов</b> (выбрано: {len(selected)} из {chats_count})\n"
+        "Отметьте нужные чаты и нажмите <b>🗑 Удалить выбранные</b>.\n"
+        "Также можно удалить списком: <code>/remove @chat1 @chat2</code>"
+    )
 
 
 def build_code_keypad_text(
@@ -1664,12 +1664,13 @@ async def perform_batch_sync(
     trigger_label: str,
     *,
     interactive_chat_id: Optional[int] = None,
+    only_usernames: Optional[List[str]] = None,
     active_telethon: Optional[TelethonManager] = None,
     active_gdrive: Optional[GoogleDriveManager] = None,
     active_chat_store: Optional[ChatListStore] = None,
     active_cfg: Optional[BotConfig] = None,
 ) -> tuple[str, str]:
-    """Последовательно выгружает все чаты в подпапки Google Диска и рассылает отчёт в Telegram."""
+    """Последовательно выгружает все (или выбранные) чаты в подпапки Google Диска и рассылает отчёт в Telegram."""
     tm = active_telethon or telethon_mgr
     gm = active_gdrive or gdrive_mgr
     cs = active_chat_store or chat_store
@@ -1682,6 +1683,9 @@ async def perform_batch_sync(
 
     async with _sync_pipeline_lock:
         chats = cs.list_chats()
+        if only_usernames is not None:
+            allowed_set = {u.lstrip("@").strip().lower() for u in only_usernames if u}
+            chats = [c for c in chats if str(c.get("username", "")).lower() in allowed_set]
         if not chats:
             note = f"ℹ️ <b>{html.escape(trigger_label)}</b>: список отслеживаемых чатов пуст."
             for cid in targets:
@@ -1855,25 +1859,53 @@ async def _finish_add_chat(
     active_chat_store: Optional[ChatListStore] = None,
     active_cfg: Optional[BotConfig] = None,
 ) -> bool:
-    """Добавляет чат и при готовности Telegram + Google Диска сразу запускает первичную выгрузку."""
+    """Добавляет один или несколько чатов и при готовности Telegram + Google Диска запускает первичную выгрузку."""
     tm = active_telethon or telethon_mgr
     gm = active_gdrive or gdrive_mgr
     cs = active_chat_store or chat_store
 
-    try:
-        username, created = cs.add_chat(raw_input)
-    except ValueError as e:
+    tokens = split_chat_references(raw_input)
+    if not tokens:
         suffix = "\nПопробуйте снова или отправьте /cancel." if retry_prompt else ""
-        await send_safe_message(bot, tg_chat_id, f"⚠️ {html.escape(str(e))}{suffix}")
+        await send_safe_message(
+            bot,
+            tg_chat_id,
+            f"⚠️ Пустой ввод. Укажите один или несколько <code>@username</code> / ссылок <code>https://t.me/...</code>.{suffix}",
+        )
+        return False
+
+    added, already, errors = cs.add_chats(tokens)
+    if not added and not already:
+        err_lines = [f"• <code>{html.escape(raw)}</code>: {html.escape(reason)}" for raw, reason in errors[:10]]
+        suffix = "\n\nПопробуйте снова или отправьте /cancel." if retry_prompt else ""
+        await send_safe_message(
+            bot,
+            tg_chat_id,
+            "⚠️ Не удалось распознать ни одного чата:\n" + "\n".join(err_lines) + suffix,
+        )
         return False
 
     await state.clear()
     chats = cs.list_chats()
-    prefix = (
-        f"✅ Чат <b>@{html.escape(username)}</b> добавлен в список."
-        if created
-        else f"ℹ️ Чат <b>@{html.escape(username)}</b> уже есть в списке."
-    )
+
+    summary_parts: List[str] = []
+    if len(added) == 1:
+        summary_parts.append(f"✅ Чат <b>@{html.escape(added[0])}</b> добавлен в список.")
+    elif len(added) > 1:
+        joined = ", ".join(f"<b>@{html.escape(u)}</b>" for u in added)
+        summary_parts.append(f"✅ Добавлены чаты ({len(added)}): {joined}.")
+
+    if len(already) == 1 and not added:
+        summary_parts.append(f"ℹ️ Чат <b>@{html.escape(already[0])}</b> уже есть в списке.")
+    elif already:
+        joined_old = ", ".join(f"@{html.escape(u)}" for u in already)
+        summary_parts.append(f"ℹ️ Уже были в списке ({len(already)}): {html.escape(joined_old)}.")
+
+    if errors:
+        err_items = ", ".join(f"<code>{html.escape(raw)}</code>" for raw, _ in errors[:5])
+        summary_parts.append(f"⚠️ Пропущены некорректные ({len(errors)}): {err_items}.")
+
+    prefix = "\n".join(summary_parts)
     await send_safe_message(
         bot,
         tg_chat_id,
@@ -1881,7 +1913,7 @@ async def _finish_add_chat(
         reply_markup=build_main_menu_keyboard(chats),
     )
 
-    if created:
+    if added:
         if (
             tm.has_credentials()
             and tm.has_saved_session()
@@ -1889,34 +1921,49 @@ async def _finish_add_chat(
             and gm.has_authorized_token()
             and not is_sync_busy()
         ):
-            coro = perform_single_download(
-                bot,
-                tg_chat_id,
-                username,
-                active_telethon=tm,
-                active_gdrive=gm,
-                active_chat_store=cs,
-                active_cfg=active_cfg,
-            )
+            if len(added) == 1:
+                coro = perform_single_download(
+                    bot,
+                    tg_chat_id,
+                    added[0],
+                    active_telethon=tm,
+                    active_gdrive=gm,
+                    active_chat_store=cs,
+                    active_cfg=active_cfg,
+                )
+                task_label = f"первичная выгрузка @{added[0]}"
+            else:
+                coro = perform_batch_sync(
+                    bot,
+                    notify_chat_ids=[tg_chat_id],
+                    trigger_label=f"📥 Первичная выгрузка ({len(added)} новых чатов)",
+                    interactive_chat_id=tg_chat_id,
+                    only_usernames=added,
+                    active_telethon=tm,
+                    active_gdrive=gm,
+                    active_chat_store=cs,
+                    active_cfg=active_cfg,
+                )
+                task_label = f"первичная выгрузка ({len(added)} чатов)"
             if background_sync:
-                _launch_background_sync(coro, f"первичная выгрузка @{username}")
+                _launch_background_sync(coro, task_label)
             else:
                 await coro
         elif is_sync_busy():
+            targets_label = ", ".join(f"@{html.escape(u)}" for u in added)
             await send_safe_message(
                 bot,
                 tg_chat_id,
-                f"⏳ Сейчас идёт другая синхронизация — после её завершения нажмите "
-                f"«🔄 Синхронизировать @{html.escape(username)}», чтобы создать стартовые "
-                f"<code>.md</code> и live-документ для NotebookLM.",
+                f"⏳ Сейчас идёт другая синхронизация — после её завершения запустите выгрузку для "
+                f"{targets_label}, чтобы создать стартовые <code>.md</code> и live-документы для NotebookLM.",
             )
         else:
+            targets_label = ", ".join(f"@{html.escape(u)}" for u in added)
             await send_safe_message(
                 bot,
                 tg_chat_id,
-                f"ℹ️ Подключите Telegram (/auth) и Google Диск (/gdrive), затем нажмите "
-                f"«🔄 Синхронизировать @{html.escape(username)}», чтобы создать стартовые "
-                f"<code>.md</code> и live-документ для NotebookLM.",
+                f"ℹ️ Подключите Telegram (/auth) и Google Диск (/gdrive), затем запустите выгрузку для "
+                f"{targets_label}, чтобы создать стартовые <code>.md</code> и live-документы для NotebookLM.",
             )
     return True
 
@@ -1931,7 +1978,8 @@ async def cmd_add(message: Message, command: CommandObject, state: FSMContext) -
         await send_safe_message(
             message.bot,
             message.chat.id,
-            "➕ Пришлите публичный <code>@username</code> или ссылку <code>https://t.me/username</code>.\n"
+            "➕ Пришлите один или несколько публичных <code>@username</code> либо ссылок <code>https://t.me/username</code> "
+            "(через пробел, запятую или с новой строки).\n"
             "Для отмены отправьте /cancel.",
         )
         return
@@ -1946,17 +1994,22 @@ async def cmd_remove(message: Message, command: CommandObject, state: FSMContext
     await state.clear()
     arg = (command.args or "").strip()
     if arg:
-        try:
-            username, removed = chat_store.remove_chat(arg, delete_archive=True)
-        except ValueError as e:
-            await send_safe_message(message.bot, message.chat.id, f"⚠️ {html.escape(str(e))}")
-            return
+        tokens = split_chat_references(arg)
+        removed, not_found, errors = chat_store.remove_chats(tokens, delete_archive=True)
+        parts: List[str] = []
+        if len(removed) == 1:
+            parts.append(f"🗑 Чат <b>@{html.escape(removed[0])}</b> удалён из списка.")
+        elif len(removed) > 1:
+            joined = ", ".join(f"<b>@{html.escape(u)}</b>" for u in removed)
+            parts.append(f"🗑 Удалены чаты ({len(removed)}): {joined}.")
+        if not_found:
+            joined_nf = ", ".join(f"@{html.escape(u)}" for u in not_found)
+            parts.append(f"ℹ️ Не найдены в списке: {html.escape(joined_nf)}.")
+        if errors:
+            joined_err = ", ".join(f"<code>{html.escape(raw)}</code>" for raw, _ in errors[:5])
+            parts.append(f"⚠️ Некорректный формат: {joined_err}.")
         chats = chat_store.list_chats()
-        msg = (
-            f"🗑 Чат <b>@{html.escape(username)}</b> удалён из списка."
-            if removed
-            else f"ℹ️ Чат <b>@{html.escape(username)}</b> не найден в списке."
-        )
+        msg = "\n".join(parts) if parts else "ℹ️ Нечего удалять."
         await send_safe_message(
             message.bot,
             message.chat.id,
@@ -1969,10 +2022,11 @@ async def cmd_remove(message: Message, command: CommandObject, state: FSMContext
     if not chats:
         await send_safe_message(message.bot, message.chat.id, "Список чатов пуст.")
         return
+    await state.update_data(rm_selected=[])
     await send_safe_message(
         message.bot,
         message.chat.id,
-        "🗑 Выберите чат, который нужно удалить из списка:",
+        _format_remove_prompt(len(chats), set()),
         reply_markup=build_remove_keyboard(chats),
     )
 
@@ -1995,7 +2049,8 @@ async def cmd_download(message: Message, command: CommandObject, state: FSMConte
         await send_safe_message(
             message.bot,
             message.chat.id,
-            "📥 Выберите чат для выгрузки в <code>.md</code> для Google NotebookLM:",
+            "🔄 Нажмите кнопку ниже, чтобы синхронизировать все чаты с Google Диском "
+            "(или укажите конкретный чат: <code>/download @username</code>):",
             reply_markup=build_download_keyboard(chats),
         )
         return
@@ -2197,18 +2252,11 @@ async def cb_menu_download(callback: CallbackQuery) -> None:
         return
     chats = chat_store.list_chats()
     if callback.message:
-        if not chats:
-            await _safe_edit_text(
-                callback.message,
-                "Список чатов пуст. Сначала добавьте чат.",
-                reply_markup=build_main_menu_keyboard(chats),
-            )
-        else:
-            await _safe_edit_text(
-                callback.message,
-                "🔄 Выберите чат для синхронизации с Google Диском:",
-                reply_markup=build_download_keyboard(chats),
-            )
+        await _safe_edit_text(
+            callback.message,
+            build_main_menu_text(chats, telethon_mgr),
+            reply_markup=build_main_menu_keyboard(chats),
+        )
     await callback.answer()
 
 
@@ -2222,14 +2270,15 @@ async def cb_menu_add(callback: CallbackQuery, state: FSMContext) -> None:
         await send_safe_message(
             callback.message.bot,
             callback.message.chat.id,
-            "➕ Отправьте публичный <code>@username</code> или ссылку <code>https://t.me/username</code>.\n"
+            "➕ Отправьте один или несколько публичных <code>@username</code> или ссылок <code>https://t.me/username</code> "
+            "(через пробел, запятую или с новой строки).\n"
             "Для отмены: /cancel",
         )
     await callback.answer()
 
 
 @router.callback_query(F.data == "menu:remove")
-async def cb_menu_remove(callback: CallbackQuery) -> None:
+async def cb_menu_remove(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
@@ -2238,16 +2287,101 @@ async def cb_menu_remove(callback: CallbackQuery) -> None:
         if not chats:
             await callback.answer("Список чатов уже пуст.", show_alert=True)
             return
+        await state.update_data(rm_selected=[])
         await _safe_edit_text(
             callback.message,
-            "🗑 Нажмите на чат, который хотите удалить из списка:",
+            _format_remove_prompt(len(chats), set()),
             reply_markup=build_remove_keyboard(chats),
         )
     await callback.answer()
 
 
+async def _render_remove_selection(
+    callback: CallbackQuery,
+    state: FSMContext,
+    selected: Set[str],
+    note: str = "",
+) -> None:
+    chats = chat_store.list_chats()
+    valid_names = {c["username"] for c in chats}
+    clean_selected = {u for u in selected if u in valid_names}
+    await state.update_data(rm_selected=sorted(clean_selected))
+    if not callback.message:
+        return
+    if not chats:
+        await _safe_edit_text(
+            callback.message,
+            build_main_menu_text(chats, telethon_mgr),
+            reply_markup=build_main_menu_keyboard(chats),
+        )
+        return
+    await _safe_edit_text(
+        callback.message,
+        _format_remove_prompt(len(chats), clean_selected, note=note),
+        reply_markup=build_remove_keyboard(chats, selected=clean_selected),
+    )
+
+
+@router.callback_query(F.data.startswith("rm_tog:"))
+async def cb_remove_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    target = (callback.data or "").split(":", 1)[1].strip().lstrip("@").lower()
+    data = await state.get_data()
+    selected = set(data.get("rm_selected") or [])
+    if target in selected:
+        selected.remove(target)
+    else:
+        selected.add(target)
+    await _render_remove_selection(callback, state, selected)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "rm_all")
+async def cb_remove_select_all(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    chats = chat_store.list_chats()
+    selected = {c["username"] for c in chats}
+    await _render_remove_selection(callback, state, selected)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "rm_none")
+async def cb_remove_clear(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await _render_remove_selection(callback, state, set())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "rm_apply")
+async def cb_remove_apply(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    data = await state.get_data()
+    selected = list(data.get("rm_selected") or [])
+    if not selected:
+        await callback.answer("Сначала выберите хотя бы один чат.", show_alert=True)
+        return
+    removed, _not_found, _errors = chat_store.remove_chats(selected, delete_archive=True)
+    if removed:
+        removed_str = ", ".join(f"<b>@{html.escape(u)}</b>" for u in removed)
+        note = f"🗑 Удалено ({len(removed)}): {removed_str}"
+        answer_text = f"Удалено чатов: {len(removed)}"
+    else:
+        note = "⚠️ Выбранные чаты уже отсутствуют в списке."
+        answer_text = "Чаты не найдены"
+    await _render_remove_selection(callback, state, set(), note=note)
+    await callback.answer(answer_text)
+
+
 @router.callback_query(F.data.startswith("rm:"))
-async def cb_remove_chat(callback: CallbackQuery) -> None:
+async def cb_remove_chat(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
@@ -2258,21 +2392,11 @@ async def cb_remove_chat(callback: CallbackQuery) -> None:
         await callback.answer(str(e), show_alert=True)
         return
 
-    chats = chat_store.list_chats()
-    if callback.message:
-        if chats:
-            await _safe_edit_text(
-                callback.message,
-                f"🗑 Удалено: <b>@{html.escape(username)}</b>\n\n"
-                "Выберите ещё чат для удаления или вернитесь назад:",
-                reply_markup=build_remove_keyboard(chats),
-            )
-        else:
-            await _safe_edit_text(
-                callback.message,
-                build_main_menu_text(chats, telethon_mgr),
-                reply_markup=build_main_menu_keyboard(chats),
-            )
+    note = f"🗑 Удалено: <b>@{html.escape(username)}</b>" if removed else ""
+    data = await state.get_data()
+    selected = set(data.get("rm_selected") or [])
+    selected.discard(username)
+    await _render_remove_selection(callback, state, selected, note=note)
     await callback.answer(f"Удалён @{username}" if removed else "Чат не найден")
 
 
@@ -3155,7 +3279,7 @@ async def fallback_message(message: Message) -> None:
 async def configure_bot_commands(bot: Bot) -> None:
     commands = [
         BotCommand(command="start", description="Главное меню и список чатов"),
-        BotCommand(command="download", description="Синхронизировать чат с Google Диском"),
+        BotCommand(command="download", description="Синхронизировать все чаты с Google Диском"),
         BotCommand(command="add", description="Добавить чат в список"),
         BotCommand(command="remove", description="Удалить чат из списка"),
         BotCommand(command="settings", description="Настройки (Telegram, Диск, расписание)"),

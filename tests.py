@@ -544,12 +544,20 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertIn("@uruguays", text)
                 self.assertIn("Уругвай", text)
 
+                empty_kb = bot.build_main_menu_keyboard([])
+                empty_cbs = [btn.callback_data for row in empty_kb.inline_keyboard for btn in row]
+                self.assertNotIn("dl:__all__", empty_cbs)
+                self.assertNotIn("menu:download", empty_cbs)
+
                 kb = bot.build_main_menu_keyboard(chats)
                 flat_callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
                 flat_texts = [btn.text for row in kb.inline_keyboard for btn in row]
-                self.assertIn("dl:uruguays", flat_callbacks)
-                self.assertNotIn("dl:__all__", flat_callbacks)
-                self.assertTrue(any("Синхронизировать @uruguays" in t for t in flat_texts))
+                flat_btns = [(btn.text, btn.callback_data) for row in kb.inline_keyboard for btn in row]
+                self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), flat_btns)
+                self.assertNotIn("dl:uruguays", flat_callbacks)
+                self.assertNotIn("menu:download", flat_callbacks)
+                self.assertFalse(any("Синхронизировать @uruguays" in t for t in flat_texts))
+                self.assertFalse(any("Выбрать чат для синхронизации" in t for t in flat_texts))
                 self.assertIn("menu:add", flat_callbacks)
                 self.assertIn("menu:remove", flat_callbacks)
                 self.assertIn("menu:settings", flat_callbacks)
@@ -575,11 +583,30 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 multi_kb = bot.build_main_menu_keyboard(multi_chats)
                 multi_btns = [(btn.text, btn.callback_data) for row in multi_kb.inline_keyboard for btn in row]
                 self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), multi_btns)
+                self.assertNotIn("dl:uruguays", [cb for _, cb in multi_btns])
+                self.assertNotIn("menu:download", [cb for _, cb in multi_btns])
+
+                many_chats = [{"username": f"chat{i}"} for i in range(6)]
+                many_kb = bot.build_main_menu_keyboard(many_chats)
+                many_cbs = [btn.callback_data for row in many_kb.inline_keyboard for btn in row]
+                many_texts = [btn.text for row in many_kb.inline_keyboard for btn in row]
+                self.assertIn("dl:__all__", many_cbs)
+                self.assertNotIn("menu:download", many_cbs)
+                self.assertFalse(any("Выбрать чат для синхронизации" in t for t in many_texts))
+
+                single_dl_kb = bot.build_download_keyboard(chats)
+                single_dl_btns = [(btn.text, btn.callback_data) for row in single_dl_kb.inline_keyboard for btn in row]
+                self.assertEqual(
+                    single_dl_btns,
+                    [("🔄 Синхронизировать все", "dl:__all__"), ("⬅️ Назад", "menu:refresh")],
+                )
 
                 dl_kb = bot.build_download_keyboard(multi_chats)
                 dl_btns = [(btn.text, btn.callback_data) for row in dl_kb.inline_keyboard for btn in row]
-                self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), dl_btns)
-                self.assertIn(("🔄 Синхронизировать @uruguays", "dl:uruguays"), dl_btns)
+                self.assertEqual(
+                    dl_btns,
+                    [("🔄 Синхронизировать все", "dl:__all__"), ("⬅️ Назад", "menu:refresh")],
+                )
 
                 kp_kb = bot.build_code_keypad_keyboard(3, 5)
                 kp_cbs = [btn.callback_data for row in kp_kb.inline_keyboard for btn in row]
@@ -1814,6 +1841,221 @@ class TestGoogleDriveAndScheduler(unittest.TestCase):
                     self.assertEqual(st_busy.username, "tester")
 
             asyncio.run(_check_nonblocking())
+
+
+class MultiChatAddRemoveTests(unittest.TestCase):
+    def test_split_chat_references_and_batch_store_ops(self) -> None:
+        from src.chat_store import ChatListStore, split_chat_references
+
+        tokens = split_chat_references("  @chat_one, https://t.me/chat_two;\nchat_three\t@chat_one ")
+        self.assertEqual(
+            tokens,
+            ["@chat_one", "https://t.me/chat_two", "chat_three", "@chat_one"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = ChatListStore(os.path.join(tmpdir, "chats.json"), archive_dir=os.path.join(tmpdir, "archives"))
+            store.add_chat("preset")
+            added, existed, errors = store.add_chats(
+                ["@alpha", "https://t.me/beta", "alpha", "@preset", "bad token!", "ab"]
+            )
+            self.assertEqual(added, ["alpha", "beta"])
+            self.assertEqual(existed, ["preset"])
+            self.assertEqual(len(errors), 2)
+            self.assertEqual([c["username"] for c in store.list_chats()], ["preset", "alpha", "beta"])
+
+            # Create archive files to verify delete_archive=True
+            os.makedirs(os.path.join(tmpdir, "archives"), exist_ok=True)
+            alpha_file = os.path.join(tmpdir, "archives", "alpha.json")
+            beta_file = os.path.join(tmpdir, "archives", "beta.json")
+            with open(alpha_file, "w", encoding="utf-8") as f:
+                f.write("{}")
+            with open(beta_file, "w", encoding="utf-8") as f:
+                f.write("{}")
+
+            removed, not_found, rm_errors = store.remove_chats(
+                ["@alpha", "https://t.me/gamma", "ab"], delete_archive=True
+            )
+            self.assertEqual(removed, ["alpha"])
+            self.assertEqual(not_found, ["gamma"])
+            self.assertEqual(len(rm_errors), 1)
+            self.assertFalse(os.path.exists(alpha_file))
+            self.assertTrue(os.path.exists(beta_file))
+            self.assertEqual([c["username"] for c in store.list_chats()], ["preset", "beta"])
+
+    def test_finish_add_chat_multiple_runs_batch_sync_only_for_newly_added(self) -> None:
+        import bot
+        from src.chat_store import ChatListStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = ChatListStore(os.path.join(tmpdir, "chats.json"), archive_dir=os.path.join(tmpdir, "archives"))
+            store.add_chat("existing_chat")
+
+            sent_messages = []
+            batch_sync_calls = []
+
+            async def fake_send(bot_obj, chat_id, text, **kwargs):
+                sent_messages.append(text)
+                return SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=len(sent_messages))
+
+            async def fake_batch_sync(
+                bot_obj,
+                notify_chat_ids,
+                trigger_label,
+                interactive_chat_id=None,
+                only_usernames=None,
+                **kwargs,
+            ):
+                batch_sync_calls.append((notify_chat_ids, trigger_label, interactive_chat_id, only_usernames))
+
+            fake_telethon = SimpleNamespace(
+                has_credentials=lambda: True,
+                has_saved_session=lambda: True,
+            )
+            fake_drive = SimpleNamespace(
+                has_credentials=lambda: True,
+                has_authorized_token=lambda: True,
+                get_cached_status=lambda: SimpleNamespace(
+                    configured=True,
+                    authorized=True,
+                    root_folder_name="tg-sum-bot",
+                    root_folder_url="https://drive.google.com/drive/folders/test",
+                ),
+            )
+
+            class FakeState:
+                async def clear(self):
+                    return None
+
+            with (
+                patch.object(bot, "send_safe_message", side_effect=fake_send),
+                patch.object(bot, "perform_batch_sync", side_effect=fake_batch_sync),
+                patch.object(bot, "is_sync_busy", return_value=False),
+            ):
+                ok = asyncio.run(
+                    bot._finish_add_chat(
+                        SimpleNamespace(),
+                        555,
+                        "@new_one, https://t.me/existing_chat @new_two invalid!",
+                        FakeState(),
+                        active_telethon=fake_telethon,
+                        active_gdrive=fake_drive,
+                        active_chat_store=store,
+                    )
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual([c["username"] for c in store.list_chats()], ["existing_chat", "new_one", "new_two"])
+            self.assertTrue(any("Добавлены чаты (2)" in m for m in sent_messages))
+            self.assertTrue(any("Уже были в списке" in m and "@existing_chat" in m for m in sent_messages))
+            self.assertTrue(any("Пропущены некорректные" in m for m in sent_messages))
+            self.assertEqual(
+                batch_sync_calls,
+                [([555], "📥 Первичная выгрузка (2 новых чатов)", 555, ["new_one", "new_two"])],
+            )
+
+    def test_build_remove_keyboard_multiselect(self) -> None:
+        import bot
+
+        chats = [{"username": "alpha"}, {"username": "beta"}]
+        kb_empty = bot.build_remove_keyboard(chats, selected=set())
+        flat_empty = [(b.text, b.callback_data) for row in kb_empty.inline_keyboard for b in row]
+        self.assertIn(("⬜️ @alpha", "rm_tog:alpha"), flat_empty)
+        self.assertIn(("⬜️ @beta", "rm_tog:beta"), flat_empty)
+        self.assertIn(("☑️ Выбрать все", "rm_all"), flat_empty)
+        self.assertFalse(any(cb == "rm_apply" for _, cb in flat_empty))
+
+        kb_sel = bot.build_remove_keyboard(chats, selected={"alpha"})
+        flat_sel = [(b.text, b.callback_data) for row in kb_sel.inline_keyboard for b in row]
+        self.assertIn(("☑️ @alpha", "rm_tog:alpha"), flat_sel)
+        self.assertIn(("⬜️ @beta", "rm_tog:beta"), flat_sel)
+        self.assertIn(("🗑 Удалить выбранные (1)", "rm_apply"), flat_sel)
+        self.assertIn(("⬜️ Снять выбор", "rm_none"), flat_sel)
+
+    def test_cmd_download_and_cb_menu_download_only_sync_all(self) -> None:
+        import bot
+        from src.chat_store import ChatListStore
+        from src.scheduler import ScheduleStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = ChatListStore(os.path.join(tmpdir, "chats.json"), archive_dir=os.path.join(tmpdir, "archives"))
+            store.add_chats(["@alpha", "@beta"])
+            sched = ScheduleStore(Path(tmpdir) / "schedule.json", "UTC")
+
+            sent = []
+            edited = []
+
+            async def fake_send(bot_obj, chat_id, text, reply_markup=None, **kwargs):
+                sent.append((text, reply_markup))
+                return SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=len(sent))
+
+            async def fake_edit(msg, text, reply_markup=None, **kwargs):
+                edited.append((text, reply_markup))
+                return True
+
+            class FakeState:
+                async def clear(self):
+                    return None
+
+            fake_mgr = SimpleNamespace(
+                has_credentials=lambda: False,
+                has_saved_session=lambda: False,
+                is_locked=lambda: False,
+            )
+            fake_gdrive = SimpleNamespace(
+                get_cached_status=lambda: SimpleNamespace(
+                    configured=False,
+                    authorized=False,
+                    root_folder_name=None,
+                    root_folder_url=None,
+                )
+            )
+            msg = SimpleNamespace(
+                from_user=SimpleNamespace(id=111),
+                chat=SimpleNamespace(id=111),
+                bot=SimpleNamespace(),
+            )
+            cmd = SimpleNamespace(args="")
+
+            answered = []
+
+            async def fake_cb_answer(text=None, show_alert=False):
+                answered.append((text, show_alert))
+
+            cb = SimpleNamespace(
+                from_user=SimpleNamespace(id=111),
+                message=SimpleNamespace(chat=SimpleNamespace(id=111), bot=SimpleNamespace()),
+                answer=fake_cb_answer,
+            )
+
+            with (
+                patch.object(bot, "is_user_allowed", return_value=True),
+                patch.object(bot, "chat_store", store),
+                patch.object(bot, "telethon_mgr", fake_mgr),
+                patch.object(bot, "gdrive_mgr", fake_gdrive),
+                patch.object(bot, "schedule_store", sched),
+                patch.object(bot, "send_safe_message", side_effect=fake_send),
+                patch.object(bot, "_safe_edit_text", side_effect=fake_edit),
+            ):
+                asyncio.run(bot.cmd_download(msg, cmd, FakeState()))
+                asyncio.run(bot.cb_menu_download(cb))
+
+            self.assertEqual(len(sent), 1)
+            sent_text, sent_kb = sent[0]
+            self.assertNotIn("Выберите чат", sent_text)
+            sent_btns = [(b.text, b.callback_data) for row in sent_kb.inline_keyboard for b in row]
+            self.assertEqual(
+                sent_btns,
+                [("🔄 Синхронизировать все", "dl:__all__"), ("⬅️ Назад", "menu:refresh")],
+            )
+
+            self.assertEqual(len(edited), 1)
+            edited_text, edited_kb = edited[0]
+            self.assertNotIn("Выберите чат", edited_text)
+            edited_btns = [(b.text, b.callback_data) for row in edited_kb.inline_keyboard for b in row]
+            self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), edited_btns)
+            self.assertFalse(any(cb_data.startswith("dl:") and cb_data != "dl:__all__" for _, cb_data in edited_btns))
+            self.assertNotIn("menu:download", [cb_data for _, cb_data in edited_btns])
 
 
 if __name__ == "__main__":
