@@ -2432,48 +2432,104 @@ class PrivateChatsTests(unittest.TestCase):
             unadded_after = store.filter_unadded_private_dialogs(dialogs)
             self.assertEqual([d["key"] for d in unadded_after], ["priv_c_200100", "priv_g_300300", "priv_u_400500"])
 
-    def test_private_add_and_remove_keyboards_and_main_menu(self) -> None:
+    def test_private_search_pick_duplicate_error_and_remove_keyboards(self) -> None:
         dialogs = [
-            {"key": "priv_c_1", "title": "Закрытая группа 1", "chat_type": "private_supergroup"},
-            {"key": "priv_c_2", "title": "Закрытый канал 2", "chat_type": "private_channel"},
-            {"key": "priv_u_3", "title": "Алексей", "chat_type": "personal_chat"},
+            {"key": "priv_c_1", "title": "Закрытая группа Python", "chat_type": "private_supergroup"},
+            {"key": "priv_c_2", "title": "Закрытый канал Новости", "chat_type": "private_channel"},
+            {"key": "priv_u_3", "title": "Алексей Python Dev", "chat_type": "personal_chat"},
         ]
 
-        kb_all = bot.build_private_add_keyboard(dialogs, selected={"priv_c_1"}, category="all")
-        flat_all = [(btn.text, btn.callback_data) for row in kb_all.inline_keyboard for btn in row]
-        self.assertIn(("☑️ 👥 Закрытая группа 1", "pa_tog:priv_c_1"), flat_all)
-        self.assertIn(("⬜️ 📢 Закрытый канал 2", "pa_tog:priv_c_2"), flat_all)
-        self.assertIn(("⬜️ 💬 Алексей", "pa_tog:priv_u_3"), flat_all)
-        self.assertIn(("✅ Добавить выбранные (1)", "pa_apply"), flat_all)
-        self.assertIn(("• Все (3)", "pa_flt:all"), flat_all)
-        self.assertIn(("Группы/каналы (2)", "pa_flt:groups"), flat_all)
-        self.assertIn(("Личные (1)", "pa_flt:personal"), flat_all)
+        # 1. Поиск по названию (без учёта регистра, подстрока и мультислово)
+        matches = bot.search_private_dialogs(dialogs, "python")
+        self.assertEqual([d["key"] for d in matches], ["priv_c_1", "priv_u_3"])
+        matches_multi = bot.search_private_dialogs(dialogs, "закрыт новости")
+        self.assertEqual([d["key"] for d in matches_multi], ["priv_c_2"])
+        self.assertEqual(bot.search_private_dialogs(dialogs, "несуществующий"), [])
 
-        # Фильтр только личные
-        kb_personal = bot.build_private_add_keyboard(dialogs, selected=set(), category="personal")
-        flat_personal = [btn.callback_data for row in kb_personal.inline_keyboard for btn in row]
-        self.assertIn("pa_tog:priv_u_3", flat_personal)
-        self.assertNotIn("pa_tog:priv_c_1", flat_personal)
+        # 2. Клавиатура результатов поиска
+        kb = bot.build_private_search_results_keyboard(matches, page=0)
+        flat = [(btn.text, btn.callback_data) for row in kb.inline_keyboard for btn in row]
+        self.assertIn(("👥 Закрытая группа Python", "pa_pick:priv_c_1"), flat)
+        self.assertIn(("💬 Алексей Python Dev", "pa_pick:priv_u_3"), flat)
+        self.assertIn(("🔍 Новый поиск", "menu:add_private"), flat)
 
-        # Клавиатура удаления для смешанного списка (публичные + приватные)
+        # 3. Выбор уже добавленного чата выдаёт ошибку (alert)
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="tok",
+                ALLOWED_USER_IDS=[111],
+                STORAGE_DIR=storage,
+                CHATS_ARCHIVE_DIR=storage / "chats",
+            )
+            cfg_local.ensure_dirs()
+            local_store = ChatListStore(storage / "chats_list.json", cfg_local.CHATS_ARCHIVE_DIR)
+            local_store.add_private_chats([dialogs[0]])  # priv_c_1 уже добавлен
+
+            class FakeState:
+                def __init__(self, initial):
+                    self._data = dict(initial)
+                    self.cleared = False
+
+                async def get_data(self):
+                    return dict(self._data)
+
+                async def clear(self):
+                    self.cleared = True
+                    self._data.clear()
+
+            answers = []
+
+            class FakeCallback:
+                def __init__(self, data: str):
+                    self.data = data
+                    self.from_user = SimpleNamespace(id=111)
+                    self.message = None
+
+                async def answer(self, text: str = "", show_alert: bool = False):
+                    answers.append((text, show_alert))
+
+            orig_store = bot.chat_store
+            orig_cfg = bot.cfg
+            try:
+                bot.chat_store = local_store
+                bot.cfg = cfg_local
+                st = FakeState({"pa_matches": matches, "pa_query": "python"})
+
+                # Попытка выбрать уже добавленный priv_c_1 -> ошибка
+                asyncio.run(bot.cb_private_pick(FakeCallback("pa_pick:priv_c_1"), st))
+                self.assertEqual(len(answers), 1)
+                self.assertTrue(answers[0][1])  # show_alert=True
+                self.assertIn("уже добавлен", answers[0][0].lower())
+                self.assertFalse(st.cleared)
+
+                # Выбор нового priv_u_3 -> успешно добавлен
+                asyncio.run(bot.cb_private_pick(FakeCallback("pa_pick:priv_u_3"), st))
+                self.assertEqual(len(answers), 2)
+                self.assertFalse(answers[1][1])
+                self.assertTrue(st.cleared)
+                self.assertIsNotNone(local_store.get_chat("priv_u_3"))
+            finally:
+                bot.chat_store = orig_store
+                bot.cfg = orig_cfg
+
+        # 4. Клавиатура удаления для смешанного списка (публичные + приватные)
         mixed_chats = [
             {"username": "alpha", "title": "Alpha Public", "is_private": False},
-            {"username": "priv_c_1", "title": "Закрытая группа 1", "is_private": True},
+            {"username": "priv_c_1", "title": "Закрытая группа Python", "is_private": True},
         ]
         rm_kb = bot.build_remove_keyboard(mixed_chats, selected={"priv_c_1"}, chat_filter="all")
         rm_flat = [(btn.text, btn.callback_data) for row in rm_kb.inline_keyboard for btn in row]
         self.assertIn(("⬜️ @alpha", "rm_tog:alpha"), rm_flat)
-        self.assertIn(("☑️ 🔒 Закрытая группа 1", "rm_tog:priv_c_1"), rm_flat)
+        self.assertIn(("☑️ 🔒 Закрытая группа Python", "rm_tog:priv_c_1"), rm_flat)
         self.assertIn(("🔒 Приватные (1)", "rm_flt:private"), rm_flat)
         self.assertIn(("🌐 Публичные (1)", "rm_flt:public"), rm_flat)
 
-        # Фильтр только приватные при удалении
         rm_priv = bot.build_remove_keyboard(mixed_chats, selected=set(), chat_filter="private")
         rm_priv_cbs = [btn.callback_data for row in rm_priv.inline_keyboard for btn in row]
         self.assertIn("rm_tog:priv_c_1", rm_priv_cbs)
         self.assertNotIn("rm_tog:alpha", rm_priv_cbs)
 
-        # Главное меню содержит кнопку приватных чатов и красиво рендерит 🔒 Title
         main_kb = bot.build_main_menu_keyboard(mixed_chats)
         main_cbs = [btn.callback_data for row in main_kb.inline_keyboard for btn in row]
         self.assertIn("menu:add_private", main_cbs)
@@ -2484,7 +2540,7 @@ class PrivateChatsTests(unittest.TestCase):
             mgr = TelethonManager(cfg_local)
             gd = GoogleDriveManager(cfg_local)
             menu_text = bot.build_main_menu_text(mixed_chats, mgr, gdrive=gd)
-            self.assertIn("🔒 Закрытая группа 1", menu_text)
+            self.assertIn("🔒 Закрытая группа Python", menu_text)
             self.assertNotIn("@priv_c_1", menu_text)
 
 

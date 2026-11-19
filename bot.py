@@ -112,6 +112,7 @@ def _get_auth_ui_lock(user_id: int) -> asyncio.Lock:
 
 class BotStates(StatesGroup):
     waiting_add_chat = State()
+    waiting_private_chat_search = State()
     waiting_auth_phone = State()
     waiting_auth_code = State()
     waiting_auth_2fa = State()
@@ -840,63 +841,50 @@ def build_download_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _filter_private_dialogs_by_category(
-    dialogs: List[Dict[str, Any]], category: str
+def search_private_dialogs(
+    dialogs: List[Dict[str, Any]], query: str
 ) -> List[Dict[str, Any]]:
-    cat = str(category or "all").lower()
-    if cat == "groups":
-        return [d for d in dialogs if str(d.get("chat_type") or "") != "personal_chat"]
-    if cat == "personal":
-        return [d for d in dialogs if str(d.get("chat_type") or "") == "personal_chat"]
-    return list(dialogs)
+    """Ищет приватные чаты по названию (без учёта регистра; сначала точное вхождение фразы, затем по всем словам)."""
+    norm_q = " ".join(str(query or "").split()).casefold()
+    if not norm_q:
+        return []
+    tokens = norm_q.split()
+    exact_matches: List[Dict[str, Any]] = []
+    token_matches: List[Dict[str, Any]] = []
+    for dlg in dialogs:
+        if not isinstance(dlg, dict):
+            continue
+        title = " ".join(str(dlg.get("title") or "").split()).casefold()
+        if not title:
+            continue
+        if norm_q in title:
+            exact_matches.append(dlg)
+        elif len(tokens) > 1 and all(tok in title for tok in tokens):
+            token_matches.append(dlg)
+    return exact_matches + token_matches
 
 
-def build_private_add_keyboard(
-    dialogs: List[Dict[str, Any]],
-    selected: Optional[Set[str]] = None,
+def build_private_search_results_keyboard(
+    matches: List[Dict[str, Any]],
     *,
-    category: str = "all",
     page: int = 0,
     page_size: int = PRIVATE_PICKER_PAGE_SIZE,
 ) -> InlineKeyboardMarkup:
-    sel = {s.lower() for s in (selected or set())}
-    groups_cnt = sum(1 for d in dialogs if str(d.get("chat_type") or "") != "personal_chat")
-    personal_cnt = sum(1 for d in dialogs if str(d.get("chat_type") or "") == "personal_chat")
-    cat = str(category or "all").lower()
-    if cat not in ("all", "groups", "personal"):
-        cat = "all"
-
-    filtered = _filter_private_dialogs_by_category(dialogs, cat)
-    total_pages = max(1, (len(filtered) + page_size - 1) // page_size)
+    total_pages = max(1, (len(matches) + page_size - 1) // page_size)
     safe_page = max(0, min(page, total_pages - 1))
     start = safe_page * page_size
-    page_items = filtered[start : start + page_size]
+    page_items = matches[start : start + page_size]
 
     rows: List[List[InlineKeyboardButton]] = []
-
-    if groups_cnt > 0 and personal_cnt > 0:
-        def _tab(label: str, key: str) -> InlineKeyboardButton:
-            prefix = "• " if cat == key else ""
-            return InlineKeyboardButton(text=f"{prefix}{label}", callback_data=f"pa_flt:{key}")
-
-        rows.append(
-            [
-                _tab(f"Все ({len(dialogs)})", "all"),
-                _tab(f"Группы/каналы ({groups_cnt})", "groups"),
-                _tab(f"Личные ({personal_cnt})", "personal"),
-            ]
-        )
-
     for dlg in page_items:
         key = str(dlg.get("key") or dlg.get("username") or "").lower()
         title = str(dlg.get("title") or key)
         icon = _private_chat_icon(dlg.get("chat_type"))
-        mark = "☑️" if key in sel else "⬜️"
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{mark} {icon} {_truncate_btn_text(title, 34)}",
-                    callback_data=f"pa_tog:{key}",
+                    text=f"{icon} {_truncate_btn_text(title, 36)}",
+                    callback_data=f"pa_pick:{key}",
                 )
             ]
         )
@@ -910,52 +898,20 @@ def build_private_add_keyboard(
             nav_row.append(InlineKeyboardButton(text="След. ➡️", callback_data=f"pa_page:{safe_page + 1}"))
         rows.append(nav_row)
 
-    if len(page_items) > 1 or sel:
-        bulk_row: List[InlineKeyboardButton] = []
-        if len(page_items) > 1:
-            bulk_row.append(InlineKeyboardButton(text="☑️ Выбрать стр.", callback_data="pa_sel_page"))
-        if sel:
-            bulk_row.append(InlineKeyboardButton(text="⬜️ Снять выбор", callback_data="pa_clear"))
-        if bulk_row:
-            rows.append(bulk_row)
-
-    if sel:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"✅ Добавить выбранные ({len(sel)})",
-                    callback_data="pa_apply",
-                )
-            ]
-        )
-
     rows.append(
         [
-            InlineKeyboardButton(text="🔄 Обновить список", callback_data="pa_reload"),
+            InlineKeyboardButton(text="🔍 Новый поиск", callback_data="menu:add_private"),
             InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh"),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _format_private_add_prompt(
-    total_available: int,
-    selected: Set[str],
-    *,
-    category: str = "all",
-    note: str = "",
-) -> str:
-    prefix = f"{note}\n\n" if note else ""
-    cat_hint = {
-        "all": "все недобавленные приватные чаты",
-        "groups": "приватные группы и каналы",
-        "personal": "личные диалоги",
-    }.get(category, "все недобавленные приватные чаты")
+def _format_private_search_results_text(query: str, total_matches: int) -> str:
     return (
-        f"{prefix}🔒 <b>Добавление приватных чатов</b>\n"
-        f"Доступно новых: <b>{total_available}</b> | Выбрано: <b>{len(selected)}</b>\n"
-        f"<i>Фильтр: {cat_hint}. Уже добавленные чаты скрыты.</i>\n\n"
-        "Отметьте нужные чаты и нажмите <b>✅ Добавить выбранные</b> — бот выгрузит их через вашу Telegram-сессию без добавления бота в сами чаты."
+        f"🔒 <b>Найдено приватных чатов: {total_matches}</b>\n"
+        f"Запрос: <code>{html.escape(query)}</code>\n\n"
+        "Выберите нужный чат кнопкой ниже (или отправьте другое название для нового поиска):"
     )
 
 
@@ -2279,11 +2235,11 @@ async def cmd_add(message: Message, command: CommandObject, state: FSMContext) -
             message.chat.id,
             "➕ Пришлите один или несколько публичных <code>@username</code> либо ссылок <code>https://t.me/username</code> "
             "(через пробел, запятую или с новой строки).\n"
-            "Для приватных чатов нажмите кнопку ниже — бот покажет список ваших диалогов.\n"
+            "Для приватных чатов нажмите кнопку ниже — бот найдёт нужный чат по названию.\n"
             "Для отмены отправьте /cancel.",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="🔒 Выбрать приватный чат из списка", callback_data="menu:add_private")],
+                    [InlineKeyboardButton(text="🔒 Найти приватный чат по названию", callback_data="menu:add_private")],
                     [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")],
                 ]
             ),
@@ -2294,11 +2250,14 @@ async def cmd_add(message: Message, command: CommandObject, state: FSMContext) -
 
 
 @router.message(Command("add_private"))
-async def cmd_add_private(message: Message, state: FSMContext) -> None:
+async def cmd_add_private(message: Message, command: CommandObject, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
-    await state.clear()
-    await _open_private_chat_picker(message.bot, message.chat.id, state)
+    query = (command.args or "").strip()
+    if query:
+        await _run_private_chat_search(message.bot, message.chat.id, query, state)
+        return
+    await _prompt_private_chat_search(message.bot, message.chat.id, state)
 
 
 @router.message(Command("remove"))
@@ -2591,11 +2550,11 @@ async def cb_menu_add(callback: CallbackQuery, state: FSMContext) -> None:
             callback.message.chat.id,
             "➕ Отправьте один или несколько публичных <code>@username</code> или ссылок <code>https://t.me/username</code> "
             "(через пробел, запятую или с новой строки).\n"
-            "Для приватных чатов нажмите кнопку ниже — бот покажет список ваших диалогов.\n"
+            "Для приватных чатов нажмите кнопку ниже — бот найдёт нужный чат по названию.\n"
             "Для отмены: /cancel",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="🔒 Выбрать приватный чат из списка", callback_data="menu:add_private")],
+                    [InlineKeyboardButton(text="🔒 Найти приватный чат по названию", callback_data="menu:add_private")],
                     [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")],
                 ]
             ),
@@ -2603,21 +2562,20 @@ async def cb_menu_add(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-async def _open_private_chat_picker(
+async def _prompt_private_chat_search(
     bot: Bot,
     tg_chat_id: int,
     state: FSMContext,
     *,
     edit_target: Optional[Message] = None,
     active_telethon: Optional[TelethonManager] = None,
-    active_chat_store: Optional[ChatListStore] = None,
 ) -> None:
     tm = active_telethon or telethon_mgr
-    cs = active_chat_store or chat_store
 
     if not tm.has_credentials() or not tm.has_saved_session():
+        await state.clear()
         text = (
-            "🟡 Для выбора приватных чатов сначала подключите Telegram-аккаунт (<b>/auth</b>).\n"
+            "🟡 Для поиска приватных чатов сначала подключите Telegram-аккаунт (<b>/auth</b>).\n"
             "Бот не добавляется в приватные чаты — история читается через вашу личную сессию Telethon."
         )
         kb = InlineKeyboardMarkup(
@@ -2632,43 +2590,75 @@ async def _open_private_chat_picker(
             await send_safe_message(bot, tg_chat_id, text, reply_markup=kb)
         return
 
-    if is_sync_busy() or tm.is_locked():
-        text = "⏳ Сейчас выполняется другая операция с Telegram-сессией. Подождите её завершения и попробуйте снова."
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Попробовать снова", callback_data="menu:add_private")],
-                [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")],
-            ]
-        )
-        if edit_target is not None:
-            await _safe_edit_text(edit_target, text, reply_markup=kb)
-        else:
-            await send_safe_message(bot, tg_chat_id, text, reply_markup=kb)
-        return
-
-    loading_msg = edit_target
-    if loading_msg is not None:
-        await _safe_edit_text(loading_msg, "⏳ Загружаю список приватных чатов из вашего Telegram-аккаунта...")
+    await state.set_state(BotStates.waiting_private_chat_search)
+    text = (
+        "🔒 <b>Добавление приватного чата</b>\n"
+        "Отправьте название (или часть названия) приватного канала, группы или диалога.\n"
+        "Бот найдёт подходящие приватные чаты в вашем аккаунте и предложит выбрать нужный.\n"
+        "Для отмены отправьте /cancel."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")]]
+    )
+    if edit_target is not None:
+        await _safe_edit_text(edit_target, text, reply_markup=kb)
     else:
-        loading_msg = await send_safe_message(
-            bot, tg_chat_id, "⏳ Загружаю список приватных чатов из вашего Telegram-аккаунта..."
+        await send_safe_message(bot, tg_chat_id, text, reply_markup=kb)
+
+
+async def _run_private_chat_search(
+    bot: Bot,
+    tg_chat_id: int,
+    raw_query: str,
+    state: FSMContext,
+    *,
+    active_telethon: Optional[TelethonManager] = None,
+) -> List[Dict[str, Any]]:
+    tm = active_telethon or telethon_mgr
+    query = " ".join(str(raw_query or "").split())
+    if not query:
+        await state.set_state(BotStates.waiting_private_chat_search)
+        await send_safe_message(
+            bot,
+            tg_chat_id,
+            "⚠️ Введите непустое название (или часть названия) приватного чата. Для отмены: /cancel",
         )
+        return []
+
+    if not tm.has_credentials() or not tm.has_saved_session():
+        await _prompt_private_chat_search(bot, tg_chat_id, state, active_telethon=tm)
+        return []
+
+    if is_sync_busy() or tm.is_locked():
+        await send_safe_message(
+            bot,
+            tg_chat_id,
+            "⏳ Сейчас выполняется другая операция с Telegram-сессией. Подождите её завершения и отправьте название ещё раз.",
+        )
+        return []
+
+    loading_msg = await send_safe_message(
+        bot,
+        tg_chat_id,
+        f"🔍 Ищу приватные чаты по запросу «<code>{html.escape(query)}</code>»...",
+    )
 
     try:
-        all_private_dialogs = await tm.list_private_dialogs()
+        all_private_dialogs = await tm.list_private_dialogs(limit=500)
     except TelethonNotAuthorizedError as e:
+        await state.clear()
         text = f"🟡 {html.escape(str(e))}"
         kb = _build_error_action_keyboard("telethon_auth")
         if loading_msg is not None:
             await _safe_edit_text(loading_msg, text, reply_markup=kb)
         else:
             await send_safe_message(bot, tg_chat_id, text, reply_markup=kb)
-        return
+        return []
     except Exception as e:
-        text = f"❌ Не удалось получить список приватных чатов:\n{html.escape(format_telethon_error(e))}"
+        text = f"❌ Не удалось выполнить поиск приватных чатов:\n{html.escape(format_telethon_error(e))}"
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Попробовать снова", callback_data="menu:add_private")],
+                [InlineKeyboardButton(text="🔍 Попробовать снова", callback_data="menu:add_private")],
                 [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")],
             ]
         )
@@ -2676,94 +2666,33 @@ async def _open_private_chat_picker(
             await _safe_edit_text(loading_msg, text, reply_markup=kb)
         else:
             await send_safe_message(bot, tg_chat_id, text, reply_markup=kb)
-        return
+        return []
 
-    unadded = cs.filter_unadded_private_dialogs(all_private_dialogs)
-    await state.update_data(
-        pa_dialogs=unadded,
-        pa_selected=[],
-        pa_category="all",
-        pa_page=0,
-    )
+    matches = search_private_dialogs(all_private_dialogs, query)
+    await state.set_state(BotStates.waiting_private_chat_search)
+    await state.update_data(pa_query=query, pa_matches=matches, pa_page=0)
 
-    if not unadded:
+    if not matches:
         text = (
-            "ℹ️ <b>Новых приватных чатов не найдено.</b>\n"
-            "Все приватные чаты из вашего аккаунта уже добавлены в список (или их нет в диалогах)."
+            f"ℹ️ По запросу «<code>{html.escape(query)}</code>» приватных чатов не найдено.\n"
+            "Отправьте другое название для повторного поиска или /cancel для отмены."
         )
         kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Обновить список", callback_data="pa_reload")],
-                [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")],
-            ]
+            inline_keyboard=[[InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh")]]
         )
         if loading_msg is not None:
             await _safe_edit_text(loading_msg, text, reply_markup=kb)
         else:
             await send_safe_message(bot, tg_chat_id, text, reply_markup=kb)
-        return
+        return []
 
-    prompt = _format_private_add_prompt(len(unadded), set(), category="all")
-    kb = build_private_add_keyboard(unadded, set(), category="all", page=0)
+    text = _format_private_search_results_text(query, len(matches))
+    kb = build_private_search_results_keyboard(matches, page=0)
     if loading_msg is not None:
-        await _safe_edit_text(loading_msg, prompt, reply_markup=kb)
+        await _safe_edit_text(loading_msg, text, reply_markup=kb)
     else:
-        await send_safe_message(bot, tg_chat_id, prompt, reply_markup=kb)
-
-
-async def _render_private_add_selection(
-    callback: CallbackQuery,
-    state: FSMContext,
-    *,
-    selected: Optional[Set[str]] = None,
-    category: Optional[str] = None,
-    page: Optional[int] = None,
-    note: str = "",
-) -> None:
-    data = await state.get_data()
-    raw_dialogs = list(data.get("pa_dialogs") or [])
-    dialogs = chat_store.filter_unadded_private_dialogs(raw_dialogs)
-    valid_keys = {str(d.get("key") or "").lower() for d in dialogs}
-
-    cur_selected = set(data.get("pa_selected") or []) if selected is None else set(selected)
-    clean_selected = {k.lower() for k in cur_selected if k.lower() in valid_keys}
-    cur_category = str(data.get("pa_category") or "all") if category is None else str(category)
-    cur_page = int(data.get("pa_page") or 0) if page is None else int(page)
-
-    filtered = _filter_private_dialogs_by_category(dialogs, cur_category)
-    if not filtered and dialogs and cur_category != "all":
-        cur_category = "all"
-        filtered = dialogs
-    total_pages = max(1, (len(filtered) + PRIVATE_PICKER_PAGE_SIZE - 1) // PRIVATE_PICKER_PAGE_SIZE)
-    cur_page = max(0, min(cur_page, total_pages - 1))
-
-    await state.update_data(
-        pa_dialogs=dialogs,
-        pa_selected=sorted(clean_selected),
-        pa_category=cur_category,
-        pa_page=cur_page,
-    )
-    if not callback.message:
-        return
-    if not dialogs:
-        chats = chat_store.list_chats()
-        prefix = f"{note}\n\n" if note else ""
-        await _safe_edit_text(
-            callback.message,
-            f"{prefix}{build_main_menu_text(chats, telethon_mgr)}",
-            reply_markup=build_main_menu_keyboard(chats),
-        )
-        return
-    await _safe_edit_text(
-        callback.message,
-        _format_private_add_prompt(len(dialogs), clean_selected, category=cur_category, note=note),
-        reply_markup=build_private_add_keyboard(
-            dialogs,
-            clean_selected,
-            category=cur_category,
-            page=cur_page,
-        ),
-    )
+        await send_safe_message(bot, tg_chat_id, text, reply_markup=kb)
+    return matches
 
 
 @router.callback_query(F.data == "menu:add_private")
@@ -2774,7 +2703,7 @@ async def cb_menu_add_private(callback: CallbackQuery, state: FSMContext) -> Non
     await state.clear()
     await callback.answer()
     if callback.message:
-        await _open_private_chat_picker(
+        await _prompt_private_chat_search(
             callback.message.bot,
             callback.message.chat.id,
             state,
@@ -2782,49 +2711,23 @@ async def cb_menu_add_private(callback: CallbackQuery, state: FSMContext) -> Non
         )
 
 
-@router.callback_query(F.data == "pa_reload")
-async def cb_private_add_reload(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
+@router.message(BotStates.waiting_private_chat_search)
+async def fsm_private_chat_search(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
         return
-    await callback.answer("Обновляю список...")
-    if callback.message:
-        await _open_private_chat_picker(
-            callback.message.bot,
-            callback.message.chat.id,
-            state,
-            edit_target=callback.message,
+    query = (message.text or "").strip()
+    if not query:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            "⚠️ Отправьте текстовое название (или часть названия) приватного чата. Для отмены: /cancel",
         )
+        return
+    await _run_private_chat_search(message.bot, message.chat.id, query, state)
 
 
 @router.callback_query(F.data == "pa_noop")
 async def cb_private_add_noop(callback: CallbackQuery) -> None:
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("pa_tog:"))
-async def cb_private_add_toggle(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    target = (callback.data or "").split(":", 1)[1].strip().lower()
-    data = await state.get_data()
-    selected = set(data.get("pa_selected") or [])
-    if target in selected:
-        selected.remove(target)
-    else:
-        selected.add(target)
-    await _render_private_add_selection(callback, state, selected=selected)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("pa_flt:"))
-async def cb_private_add_filter(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    cat = (callback.data or "").split(":", 1)[1].strip().lower()
-    await _render_private_add_selection(callback, state, category=cat, page=0)
     await callback.answer()
 
 
@@ -2838,115 +2741,93 @@ async def cb_private_add_page(callback: CallbackQuery, state: FSMContext) -> Non
         page = int(raw_page)
     except ValueError:
         page = 0
-    await _render_private_add_selection(callback, state, page=page)
-    await callback.answer()
-
-
-@router.callback_query(F.data == "pa_sel_page")
-async def cb_private_add_select_page(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
     data = await state.get_data()
-    dialogs = chat_store.filter_unadded_private_dialogs(list(data.get("pa_dialogs") or []))
-    cat = str(data.get("pa_category") or "all")
-    page = int(data.get("pa_page") or 0)
-    filtered = _filter_private_dialogs_by_category(dialogs, cat)
-    start = page * PRIVATE_PICKER_PAGE_SIZE
-    page_keys = {str(d.get("key") or "").lower() for d in filtered[start : start + PRIVATE_PICKER_PAGE_SIZE]}
-    selected = set(data.get("pa_selected") or []) | page_keys
-    await _render_private_add_selection(callback, state, selected=selected)
+    matches = list(data.get("pa_matches") or [])
+    query = str(data.get("pa_query") or "")
+    if not matches:
+        await callback.answer("Результаты поиска устарели. Выполните поиск заново.", show_alert=True)
+        return
+    total_pages = max(1, (len(matches) + PRIVATE_PICKER_PAGE_SIZE - 1) // PRIVATE_PICKER_PAGE_SIZE)
+    safe_page = max(0, min(page, total_pages - 1))
+    await state.update_data(pa_page=safe_page)
+    if callback.message:
+        await _safe_edit_text(
+            callback.message,
+            _format_private_search_results_text(query, len(matches)),
+            reply_markup=build_private_search_results_keyboard(matches, page=safe_page),
+        )
     await callback.answer()
 
 
-@router.callback_query(F.data == "pa_clear")
-async def cb_private_add_clear(callback: CallbackQuery, state: FSMContext) -> None:
+@router.callback_query(F.data.startswith("pa_pick:"))
+async def cb_private_pick(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
-    await _render_private_add_selection(callback, state, selected=set())
-    await callback.answer()
-
-
-@router.callback_query(F.data == "pa_apply")
-async def cb_private_add_apply(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
+    target_key = (callback.data or "").split(":", 1)[1].strip().lower()
     data = await state.get_data()
-    selected_keys = {str(k).lower() for k in (data.get("pa_selected") or [])}
-    dialogs = list(data.get("pa_dialogs") or [])
-    if not selected_keys:
-        await callback.answer("Сначала выберите хотя бы один приватный чат.", show_alert=True)
+    matches = list(data.get("pa_matches") or [])
+    chosen = next((d for d in matches if str(d.get("key") or "").lower() == target_key), None)
+    if chosen is None:
+        await callback.answer("Чат не найден в результатах поиска. Выполните поиск заново.", show_alert=True)
         return
 
-    chosen = [d for d in dialogs if str(d.get("key") or "").lower() in selected_keys]
-    added_entries, already_entries = chat_store.add_private_chats(chosen)
+    chosen_title = str(chosen.get("title") or target_key)
+    if chat_store.get_chat(target_key) is not None:
+        await callback.answer(
+            f"❌ Ошибка: чат «{chosen_title}» уже добавлен в список.",
+            show_alert=True,
+        )
+        return
+
+    added_entries, already_entries = chat_store.add_private_chats([chosen])
+    if already_entries or not added_entries:
+        await callback.answer(
+            f"❌ Ошибка: чат «{chosen_title}» уже добавлен в список.",
+            show_alert=True,
+        )
+        return
+
     await state.clear()
-
+    entry = added_entries[0]
+    lbl = html.escape(_format_chat_label_from_entry(entry))
     chats = chat_store.list_chats()
-    summary_parts: List[str] = []
-    if len(added_entries) == 1:
-        lbl = html.escape(_format_chat_label_from_entry(added_entries[0]))
-        summary_parts.append(f"✅ Приватный чат <b>{lbl}</b> добавлен в список.")
-    elif len(added_entries) > 1:
-        joined = ", ".join(f"<b>{html.escape(_format_chat_label_from_entry(e))}</b>" for e in added_entries)
-        summary_parts.append(f"✅ Добавлены приватные чаты ({len(added_entries)}): {joined}.")
-    if already_entries and not added_entries:
-        summary_parts.append("ℹ️ Выбранные чаты уже были в списке.")
-
-    prefix = "\n".join(summary_parts) if summary_parts else "ℹ️ Ничего не добавлено."
-    await callback.answer(f"Добавлено: {len(added_entries)}" if added_entries else "Уже в списке")
+    await callback.answer(f"Добавлен чат «{chosen_title}»")
 
     if not callback.message:
         return
 
     await _safe_edit_text(
         callback.message,
-        f"{prefix}\n\n{build_main_menu_text(chats, telethon_mgr)}",
+        f"✅ Приватный чат <b>{lbl}</b> добавлен в список.\n\n{build_main_menu_text(chats, telethon_mgr)}",
         reply_markup=build_main_menu_keyboard(chats),
     )
 
-    added_keys = [e["username"] for e in added_entries]
-    if added_keys:
-        if (
-            telethon_mgr.has_credentials()
-            and telethon_mgr.has_saved_session()
-            and gdrive_mgr.has_credentials()
-            and gdrive_mgr.has_authorized_token()
-            and not is_sync_busy()
-        ):
-            if len(added_keys) == 1:
-                coro = perform_single_download(
-                    callback.message.bot,
-                    callback.message.chat.id,
-                    added_keys[0],
-                )
-                task_label = f"первичная выгрузка {_format_chat_label_from_entry(added_entries[0])}"
-            else:
-                coro = perform_batch_sync(
-                    callback.message.bot,
-                    notify_chat_ids=[callback.message.chat.id],
-                    trigger_label=f"📥 Первичная выгрузка ({len(added_keys)} приватных чатов)",
-                    interactive_chat_id=callback.message.chat.id,
-                    only_usernames=added_keys,
-                )
-                task_label = f"первичная выгрузка ({len(added_keys)} приватных чатов)"
-            _launch_background_sync(coro, task_label)
-        elif is_sync_busy():
-            targets_label = ", ".join(html.escape(_format_chat_label_from_entry(e)) for e in added_entries)
-            await send_safe_message(
-                callback.message.bot,
-                callback.message.chat.id,
-                f"⏳ Сейчас идёт другая синхронизация — после её завершения запустите выгрузку для {targets_label}.",
-            )
-        else:
-            targets_label = ", ".join(html.escape(_format_chat_label_from_entry(e)) for e in added_entries)
-            await send_safe_message(
-                callback.message.bot,
-                callback.message.chat.id,
-                f"ℹ️ Подключите Google Диск (/gdrive), затем запустите выгрузку для {targets_label}.",
-            )
+    if (
+        telethon_mgr.has_credentials()
+        and telethon_mgr.has_saved_session()
+        and gdrive_mgr.has_credentials()
+        and gdrive_mgr.has_authorized_token()
+        and not is_sync_busy()
+    ):
+        coro = perform_single_download(
+            callback.message.bot,
+            callback.message.chat.id,
+            entry["username"],
+        )
+        _launch_background_sync(coro, f"первичная выгрузка {_format_chat_label_from_entry(entry)}")
+    elif is_sync_busy():
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            f"⏳ Сейчас идёт другая синхронизация — после её завершения запустите выгрузку для <b>{lbl}</b>.",
+        )
+    else:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            f"ℹ️ Подключите Google Диск (/gdrive), затем запустите выгрузку для <b>{lbl}</b>.",
+        )
 
 
 @router.callback_query(F.data == "menu:remove")
@@ -4023,7 +3904,7 @@ async def configure_bot_commands(bot: Bot) -> None:
         BotCommand(command="start", description="Главное меню и список чатов"),
         BotCommand(command="download", description="Синхронизировать все чаты с Google Диском"),
         BotCommand(command="add", description="Добавить публичный чат в список"),
-        BotCommand(command="add_private", description="Выбрать приватный чат из списка"),
+        BotCommand(command="add_private", description="Найти и добавить приватный чат"),
         BotCommand(command="remove", description="Удалить чат из списка"),
         BotCommand(command="settings", description="Настройки (Telegram, Диск, расписание)"),
         BotCommand(command="gdrive", description="Настройки Google Диска"),
