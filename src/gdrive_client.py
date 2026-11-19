@@ -92,7 +92,12 @@ class AiohttpTransport:
                     await self._session.close()
                 except Exception:
                     pass
-            self._session = aiohttp.ClientSession(timeout=self._timeout)
+            connector = aiohttp.TCPConnector(
+                limit=4,
+                keepalive_timeout=30.0,
+                enable_cleanup_closed=True,
+            )
+            self._session = aiohttp.ClientSession(timeout=self._timeout, connector=connector)
             self._session_loop = running_loop
         return self._session
 

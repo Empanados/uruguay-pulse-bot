@@ -34,7 +34,7 @@ from aiogram.types import (
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
-from src.chat_downloader import load_chat_archive
+from src.chat_downloader import load_chat_archive, prune_chat_archive
 from src.chat_store import ChatListStore, clean_chat_reference, split_chat_references
 from src.config import BotConfig, config as default_config
 from src.gdrive_client import (
@@ -47,6 +47,7 @@ from src.gdrive_client import (
     GDriveUploadResult,
     GoogleDriveManager,
 )
+from src.memory_utils import release_unused_memory
 from src.notebook_export import export_notebooklm_markdown, render_live_doc_entries
 from src.public_web import register_public_routes, start_public_web_server
 from src.scheduler import (
@@ -1383,11 +1384,14 @@ async def _sync_one_chat_pipeline(
                 after_msg_id=since_id,
                 topics_map=topics_map,
             )
-            total_text_msgs = sum(
+            pruned_base_count = int(archive_data.get("pruned_messages_count") or 0)
+            total_text_msgs = pruned_base_count + sum(
                 1
                 for m in raw_messages
                 if isinstance(m, dict) and str(m.get("text") or "").strip()
             )
+            # Освобождаем разобранный архив до сетевых вызовов Google Docs API
+            del archive_data, raw_messages
             live_doc_name = str(chat_entry.get("live_doc_name") or gm.live_doc_name_for_part(username, int(chat_entry.get("live_doc_part") or 1)))
             live_doc_url = str(chat_entry.get("live_doc_url") or gm.live_doc_url(existing_live_doc_id))
 
@@ -1408,7 +1412,11 @@ async def _sync_one_chat_pipeline(
             if stage_callback is not None:
                 await stage_callback("live_append", len(entries), entries_words)
 
+            last_committed_id = 0
+
             def _on_doc_committed(doc_info: Any, committed_id: int) -> None:
+                nonlocal last_committed_id
+                last_committed_id = max(last_committed_id, int(committed_id))
                 cs.update_live_doc_state(
                     username,
                     live_doc_id=doc_info.file_id,
@@ -1431,6 +1439,8 @@ async def _sync_one_chat_pipeline(
                 max_words=acfg.GOOGLE_DOC_MAX_WORDS,
                 on_doc_committed=_on_doc_committed,
             )
+            if last_committed_id > 0:
+                await asyncio.to_thread(prune_chat_archive, archive_path, last_committed_id)
             first_day = entries[0].date_str.split(" ", 1)[0]
             last_day = entries[-1].date_str.split(" ", 1)[0]
             return ChatSyncOutcome(
@@ -1461,6 +1471,8 @@ async def _sync_one_chat_pipeline(
             max_bytes_per_file=acfg.NOTEBOOKLM_MAX_BYTES,
             preloaded_archive=(archive_data, raw_messages),
         )
+        # Освобождаем разобранный архив до загрузки файлов на Google Диск
+        del archive_data, raw_messages
         export_files = list(export_res.files)
         title = str(sync_res.get("title") or export_res.chat_title or f"@{username}")
 
@@ -1499,6 +1511,8 @@ async def _sync_one_chat_pipeline(
             live_doc_part=live_res.active_doc_part,
             live_doc_last_id=max_msg_id,
         )
+        if max_msg_id > 0:
+            await asyncio.to_thread(prune_chat_archive, archive_path, max_msg_id)
 
         first_period = str(export_res.part_stats[0]["period"]).split(" — ", 1)[0]
         last_period = str(export_res.part_stats[-1]["period"]).split(" — ", 1)[-1]
@@ -1551,6 +1565,7 @@ async def _sync_one_chat_pipeline(
         )
     finally:
         _cleanup_export_files(export_files)
+        release_unused_memory()
 
 
 async def perform_single_download(
@@ -1726,78 +1741,102 @@ async def perform_batch_sync(
 
         outcomes: List[ChatSyncOutcome] = []
         total = len(chats)
-        for idx, item in enumerate(chats, start=1):
-            uname = item["username"]
-            uname_safe = html.escape(uname)
-            prefix_label = f"⏳ <b>{html.escape(trigger_label)}</b> [{idx}/{total}]"
+
+        async def _run_batch_loop() -> None:
+            for idx, item in enumerate(chats, start=1):
+                uname = item["username"]
+                uname_safe = html.escape(uname)
+                prefix_label = f"⏳ <b>{html.escape(trigger_label)}</b> [{idx}/{total}]"
+                if status_message is not None:
+                    await _safe_edit_text(
+                        status_message,
+                        f"{prefix_label}: обрабатываю <b>@{uname_safe}</b>...",
+                    )
+
+                last_batch_edit_ts = 0.0
+
+                async def _batch_on_progress(scanned: int, new_msgs: int) -> None:
+                    nonlocal last_batch_edit_ts
+                    now = time.monotonic()
+                    if status_message is None or (now - last_batch_edit_ts) < 3.0:
+                        return
+                    last_batch_edit_ts = now
+                    await _safe_edit_text(
+                        status_message,
+                        f"{prefix_label}: загрузка <b>@{uname_safe}</b>...\n"
+                        f"Просмотрено: {scanned:,} | Новых текстовых: {new_msgs:,}".replace(",", " "),
+                    )
+
+                async def _batch_on_stage(stage: str, file_count: int, total_words: int) -> None:
+                    if status_message is None:
+                        return
+                    if stage == "export":
+                        await _safe_edit_text(
+                            status_message,
+                            f"{prefix_label}: формирую стартовые <code>.md</code> (<b>@{uname_safe}</b>)...",
+                        )
+                    elif stage == "upload":
+                        await _safe_edit_text(
+                            status_message,
+                            f"{prefix_label}: загружаю на Google Диск (<b>@{uname_safe}</b>: "
+                            f"{file_count} .md файл., {total_words:,} слов)...".replace(",", " "),
+                        )
+                    elif stage == "live_init":
+                        await _safe_edit_text(
+                            status_message,
+                            f"{prefix_label}: создаю live Google Документ (<b>@{uname_safe}</b>)...",
+                        )
+                    elif stage == "live_append":
+                        await _safe_edit_text(
+                            status_message,
+                            f"{prefix_label}: дописываю в Google Документ (<b>@{uname_safe}</b>: "
+                            f"+{file_count} сообщ., {total_words:,} слов)...".replace(",", " "),
+                        )
+
+                outcome = await _sync_one_chat_pipeline(
+                    uname,
+                    progress_callback=_batch_on_progress,
+                    stage_callback=_batch_on_stage,
+                    active_telethon=tm,
+                    active_gdrive=gm,
+                    active_chat_store=cs,
+                    active_cfg=active_cfg,
+                )
+                outcomes.append(outcome)
+                if not outcome.ok and outcome.fatal_auth:
+                    if outcome.error_type == "gdocs_enable":
+                        kb = _build_error_action_keyboard("gdocs_enable")
+                        for cid in targets:
+                            await send_safe_message(bot, cid, f"❌ {html.escape(outcome.error)}", reply_markup=kb)
+                    break
+
+        try:
+            batch_ctx = getattr(tm, "batch_session", None)
+            if callable(batch_ctx):
+                try:
+                    async with batch_ctx():
+                        await _run_batch_loop()
+                except TelethonNotAuthorizedError as e:
+                    await _broadcast_error(
+                        f"⚠️ <b>{html.escape(trigger_label)}</b>: {html.escape(format_telethon_error(e))}",
+                        err_type="telethon_auth",
+                    )
+                    return "error", "Telegram-сессия не авторизована"
+            else:
+                await _run_batch_loop()
+        finally:
             if status_message is not None:
-                await _safe_edit_text(
-                    status_message,
-                    f"{prefix_label}: обрабатываю <b>@{uname_safe}</b>...",
-                )
-
-            last_batch_edit_ts = 0.0
-
-            async def _batch_on_progress(scanned: int, new_msgs: int) -> None:
-                nonlocal last_batch_edit_ts
-                now = time.monotonic()
-                if status_message is None or (now - last_batch_edit_ts) < 3.0:
-                    return
-                last_batch_edit_ts = now
-                await _safe_edit_text(
-                    status_message,
-                    f"{prefix_label}: загрузка <b>@{uname_safe}</b>...\n"
-                    f"Просмотрено: {scanned:,} | Новых текстовых: {new_msgs:,}".replace(",", " "),
-                )
-
-            async def _batch_on_stage(stage: str, file_count: int, total_words: int) -> None:
-                if status_message is None:
-                    return
-                if stage == "export":
-                    await _safe_edit_text(
-                        status_message,
-                        f"{prefix_label}: формирую стартовые <code>.md</code> (<b>@{uname_safe}</b>)...",
-                    )
-                elif stage == "upload":
-                    await _safe_edit_text(
-                        status_message,
-                        f"{prefix_label}: загружаю на Google Диск (<b>@{uname_safe}</b>: "
-                        f"{file_count} .md файл., {total_words:,} слов)...".replace(",", " "),
-                    )
-                elif stage == "live_init":
-                    await _safe_edit_text(
-                        status_message,
-                        f"{prefix_label}: создаю live Google Документ (<b>@{uname_safe}</b>)...",
-                    )
-                elif stage == "live_append":
-                    await _safe_edit_text(
-                        status_message,
-                        f"{prefix_label}: дописываю в Google Документ (<b>@{uname_safe}</b>: "
-                        f"+{file_count} сообщ., {total_words:,} слов)...".replace(",", " "),
-                    )
-
-            outcome = await _sync_one_chat_pipeline(
-                uname,
-                progress_callback=_batch_on_progress,
-                stage_callback=_batch_on_stage,
-                active_telethon=tm,
-                active_gdrive=gm,
-                active_chat_store=cs,
-                active_cfg=active_cfg,
-            )
-            outcomes.append(outcome)
-            if not outcome.ok and outcome.fatal_auth:
-                if outcome.error_type == "gdocs_enable":
-                    kb = _build_error_action_keyboard("gdocs_enable")
-                    for cid in targets:
-                        await send_safe_message(bot, cid, f"❌ {html.escape(outcome.error)}", reply_markup=kb)
-                break
-
-        if status_message is not None:
-            try:
-                await status_message.delete()
-            except Exception:
-                pass
+                try:
+                    await status_message.delete()
+                except Exception:
+                    pass
+            close_gm = getattr(gm, "close", None)
+            if callable(close_gm):
+                try:
+                    await close_gm()
+                except Exception:
+                    pass
+            release_unused_memory()
 
     status, short_summary, summary_html, new_files_html = build_batch_sync_report_parts(
         trigger_label, outcomes
@@ -3364,10 +3403,64 @@ def _purge_stale_exports() -> None:
             pass
 
 
+async def _prune_exported_archives_on_startup(
+    active_chat_store: Optional[ChatListStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+) -> int:
+    """
+    При старте сжимает старые многомегабайтные JSON-архивы для чатов, которые уже перешли
+    в режим live Google Doc, освобождая место на Railway Volume и RAM.
+    Возвращает суммарный объём освобождённых байт.
+    """
+    cs = active_chat_store or chat_store
+    acfg = active_cfg or cfg
+    reclaimed_bytes = 0
+    pruned_chats = 0
+
+    for item in cs.list_chats():
+        live_doc_id = str(item.get("live_doc_id") or "").strip()
+        committed_id = max(
+            int(item.get("live_doc_last_id") or 0),
+            int(item.get("archive_exported_last_id") or 0),
+        )
+        if not live_doc_id or committed_id <= 0:
+            continue
+        uname = str(item.get("username") or "").strip().lower()
+        if not uname:
+            continue
+        archive_path = acfg.CHATS_ARCHIVE_DIR / f"{uname}.json"
+        if not archive_path.exists():
+            continue
+        try:
+            before_size = archive_path.stat().st_size
+        except OSError:
+            continue
+        if before_size <= 8 * 1024:
+            continue
+        try:
+            changed = await asyncio.to_thread(prune_chat_archive, archive_path, committed_id)
+            if changed:
+                after_size = archive_path.stat().st_size if archive_path.exists() else 0
+                reclaimed_bytes += max(0, before_size - after_size)
+                pruned_chats += 1
+        except Exception as exc:
+            logger.warning("Не удалось сжать архив @%s при старте: %s", uname, exc)
+
+    if pruned_chats > 0:
+        release_unused_memory()
+        logger.info(
+            "🧹 Оптимизация диска при старте: сжато архивов=%d, освобождено %s.",
+            pruned_chats,
+            _format_bytes_human(reclaimed_bytes),
+        )
+    return reclaimed_bytes
+
+
 async def main() -> None:
     cfg.validate()
     cfg.ensure_dirs()
     _purge_stale_exports()
+    await _prune_exported_archives_on_startup()
 
     allowed_ids = cfg.get_allowed_user_ids()
     if not allowed_ids:

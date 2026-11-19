@@ -1,10 +1,11 @@
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import io
 import logging
 from pathlib import Path
 import re
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Optional, Tuple
 
 import segno
 
@@ -95,6 +96,7 @@ class TelethonManager:
         self._op_lock = asyncio.Lock()
         self._pending: Dict[int, PendingAuthSession] = {}
         self._cached_profile: Optional[Dict[str, Any]] = None
+        self._batch_client: Optional[Any] = None
 
     def has_credentials(self) -> bool:
         return bool(self.config.TG_API_ID and self.config.TG_API_HASH)
@@ -145,6 +147,8 @@ class TelethonManager:
             device_model="tg-sum-bot",
             system_version="Railway",
             app_version="1.0.0",
+            receive_updates=False,
+            entity_cache_limit=500,
         )
 
     def is_locked(self) -> bool:
@@ -224,6 +228,36 @@ class TelethonManager:
                 except Exception:
                     pass
 
+    @asynccontextmanager
+    async def batch_session(self) -> AsyncIterator[None]:
+        """
+        Удерживает одно MTProto-соединение Telethon на время пакетной синхронизации всех чатов,
+        избегая повторных подключений/авторизаций для каждого чата.
+        """
+        self._require_credentials()
+        session_str, _ = self.get_session_string()
+        if not session_str:
+            raise TelethonNotAuthorizedError(
+                "Telegram-аккаунт для выгрузки не авторизован. Выполните вход через /auth."
+            )
+
+        async with self._op_lock:
+            client = self._build_client(session_str)
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    raise TelethonNotAuthorizedError(
+                        "Сессия Telegram недействительна. Выполните повторный вход через /auth."
+                    )
+                self._batch_client = client
+                yield
+            finally:
+                self._batch_client = None
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
     async def sync_chat(
         self,
         username: str,
@@ -239,6 +273,15 @@ class TelethonManager:
             )
 
         target_dir = Path(archive_dir) if archive_dir else self.config.CHATS_ARCHIVE_DIR
+        if self._batch_client is not None:
+            return await sync_single_chat(
+                client=self._batch_client,
+                username=username,
+                out_dir=target_dir,
+                limit=limit,
+                progress_callback=progress_callback,
+            )
+
         async with self._op_lock:
             client = self._build_client(session_str)
             try:

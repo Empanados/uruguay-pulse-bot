@@ -207,15 +207,33 @@ def format_schedule_line(settings: ScheduleSettings, now_utc: Optional[datetime]
 
 
 class ScheduleStore:
-    """Персистентное хранилище настроек еженедельной автовыгрузки."""
+    """Персистентное хранилище настроек еженедельной автовыгрузки с in-memory кэшем."""
 
     def __init__(self, path, default_timezone: str = DEFAULT_BOT_TIMEZONE) -> None:
         self.path = path
         self.default_timezone = normalize_timezone_name(default_timezone)
+        self._cached_mtime_ns: Optional[int] = None
+        self._cached_settings: Optional[ScheduleSettings] = None
+        self._wake_event: Optional[asyncio.Event] = None
+
+    def _notify_changed(self) -> None:
+        if self._wake_event is not None:
+            self._wake_event.set()
+
+    def attach_wake_event(self, event: asyncio.Event) -> None:
+        self._wake_event = event
 
     def load(self) -> ScheduleSettings:
         if not self.path.exists():
+            self._cached_mtime_ns = None
+            self._cached_settings = None
             return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
+        try:
+            mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = None
+        if mtime_ns is not None and mtime_ns == self._cached_mtime_ns and self._cached_settings is not None:
+            return ScheduleSettings(**asdict(self._cached_settings))
         try:
             raw: Dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
         except Exception as e:
@@ -223,7 +241,7 @@ class ScheduleStore:
             return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
         if not isinstance(raw, dict):
             return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
-        return ScheduleSettings(
+        loaded = ScheduleSettings(
             enabled=bool(raw.get("enabled", False)),
             weekday=int(raw.get("weekday", 0)),
             hour=int(raw.get("hour", 9)),
@@ -235,10 +253,19 @@ class ScheduleStore:
             last_run_status=raw.get("last_run_status"),
             last_run_summary=raw.get("last_run_summary"),
         ).normalized(self.default_timezone)
+        self._cached_mtime_ns = mtime_ns
+        self._cached_settings = ScheduleSettings(**asdict(loaded))
+        return loaded
 
     def save(self, settings: ScheduleSettings) -> ScheduleSettings:
         normalized = settings.normalized(self.default_timezone)
         atomic_write_json(self.path, asdict(normalized), mode=0o600)
+        try:
+            self._cached_mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+            self._cached_mtime_ns = None
+        self._cached_settings = ScheduleSettings(**asdict(normalized))
+        self._notify_changed()
         return normalized
 
     def update(
@@ -349,26 +376,61 @@ async def run_scheduler_tick(
     return True
 
 
+def _compute_idle_sleep_seconds(
+    settings: ScheduleSettings,
+    *,
+    min_interval: float = 20.0,
+    max_interval: float = 300.0,
+    now_utc: Optional[datetime] = None,
+) -> float:
+    """Вычисляет оптимальную паузу до следующей проверки расписания (минимум пробуждений в простое)."""
+    if not settings.enabled:
+        return max_interval
+    ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    nxt = compute_next_run(settings, now_utc=ref_utc).astimezone(timezone.utc)
+    delta = (nxt - ref_utc).total_seconds()
+    if delta <= min_interval:
+        return min_interval
+    return min(max_interval, max(min_interval, delta - 5.0))
+
+
 async def scheduler_loop(
     schedule_store: ScheduleStore,
     run_callback: Callable[[str], Awaitable[Tuple[str, str]]],
     *,
     poll_interval_seconds: float = 20.0,
+    max_idle_interval_seconds: float = 300.0,
     grace_minutes: int = DEFAULT_GRACE_MINUTES,
 ) -> None:
-    """Фоновый цикл проверки еженедельного расписания."""
-    logger.info("⏰ Фоновый планировщик запущен (интервал проверки %.0fs).", poll_interval_seconds)
+    """Фоновый цикл проверки еженедельного расписания с адаптивным сном и мгновенным пробуждением."""
+    wake_event = asyncio.Event()
+    schedule_store.attach_wake_event(wake_event)
+    logger.info(
+        "⏰ Фоновый планировщик запущен (интервал %.0f–%.0fs).",
+        poll_interval_seconds,
+        max_idle_interval_seconds,
+    )
     while True:
+        wake_event.clear()
         try:
             await run_scheduler_tick(
                 schedule_store,
                 run_callback,
                 grace_minutes=grace_minutes,
             )
+            sleep_for = _compute_idle_sleep_seconds(
+                schedule_store.load(),
+                min_interval=poll_interval_seconds,
+                max_interval=max_idle_interval_seconds,
+            )
         except asyncio.CancelledError:
             logger.info("⏰ Фоновый планировщик остановлен.")
             raise
         except Exception as e:
             logger.exception("Ошибка в цикле планировщика: %s", e)
+            sleep_for = poll_interval_seconds
 
-        await asyncio.sleep(poll_interval_seconds)
+        try:
+            await asyncio.wait_for(wake_event.wait(), timeout=sleep_for)
+        except asyncio.TimeoutError:
+            pass

@@ -2058,5 +2058,211 @@ class MultiChatAddRemoveTests(unittest.TestCase):
             self.assertNotIn("menu:download", [cb_data for _, cb_data in edited_btns])
 
 
+class ResourceOptimizationTests(unittest.TestCase):
+    def test_archive_pruning_header_read_and_incremental_totals(self) -> None:
+        from src.chat_downloader import (
+            load_chat_archive,
+            prune_chat_archive,
+            read_chat_archive_header,
+            save_chat_archive_atomic,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            archive_path = tmp_path / "bigchat.json"
+            big_messages = [
+                {
+                    "id": i,
+                    "type": "message",
+                    "date": "2026-11-10T10:00:00+00:00",
+                    "date_unixtime": "1794304800",
+                    "from": "Alice",
+                    "from_id": "user1",
+                    "reply_to_message_id": None,
+                    "link": f"https://t.me/bigchat/{i}",
+                    "text": f"Сообщение #{i} " + ("текст " * 30),
+                }
+                for i in range(1, 101)
+            ]
+            save_chat_archive_atomic(
+                archive_path=archive_path,
+                chat_id=12345,
+                chat_title="Big Chat",
+                chat_type="public_supergroup",
+                username="bigchat",
+                last_message_id=100,
+                messages=big_messages,
+                topics={"10": "Общее"},
+            )
+            size_before = archive_path.stat().st_size
+            self.assertGreater(size_before, 10_000)
+
+            # Быстрое чтение заголовка без парсинга messages
+            header = read_chat_archive_header(archive_path)
+            self.assertEqual(header["name"], "Big Chat")
+            self.assertEqual(header["total_messages"], 100)
+            self.assertEqual(header["last_message_id"], 100)
+            self.assertEqual(header["topics"], {"10": "Общее"})
+
+            # Частичная очистка: сообщения <= 95 удаляются, 96..100 остаются на диске
+            changed = prune_chat_archive(archive_path, up_to_id=95)
+            self.assertTrue(changed)
+            size_after_partial = archive_path.stat().st_size
+            self.assertLess(size_after_partial, size_before // 4)
+
+            meta, msgs, _, last_id = load_chat_archive(archive_path)
+            self.assertEqual([m["id"] for m in msgs], [96, 97, 98, 99, 100])
+            self.assertEqual(meta["pruned_messages_count"], 95)
+            self.assertEqual(meta["pruned_up_to_id"], 95)
+            self.assertEqual(meta["total_messages"], 100)
+            self.assertEqual(last_id, 100)
+
+            # Полная очистка до 100 оставляет только компактные метаданные
+            self.assertTrue(prune_chat_archive(archive_path, up_to_id=100))
+            self.assertLess(archive_path.stat().st_size, 600)
+            self.assertFalse(prune_chat_archive(archive_path, up_to_id=100))
+
+            # Новая дозагрузка поверх сжатого архива корректно считает total_messages = 100 + 2 = 102
+            entity = Channel(id=12345, username="bigchat", title="Big Chat", megagroup=True)
+            sender = SimpleNamespace(id=1, first_name="Alice", last_name="", username="alice")
+            client = FakeTelethonClient(
+                entity,
+                [
+                    FakeTelethonMessage(101, "Новое 101", 1_794_305_000, sender=sender),
+                    FakeTelethonMessage(102, "Новое 102", 1_794_305_100, sender=sender),
+                ],
+            )
+            res = asyncio.run(sync_single_chat(client, "bigchat", tmp_path))
+            self.assertEqual(res["new_messages"], 2)
+            self.assertEqual(res["total_messages"], 102)
+            self.assertEqual(res["last_message_id"], 102)
+
+    def test_startup_archive_pruning_only_compacts_live_chats(self) -> None:
+        from src.chat_downloader import save_chat_archive_atomic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="tok",
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=Path(tmp) / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule_settings.json",
+            )
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+            store = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            store.add_chats(["@exported_chat", "@pending_chat"])
+            store.update_live_doc_state(
+                "exported_chat",
+                archive_exported_last_id=80,
+                live_doc_id="doc_1",
+                live_doc_url="https://docs.google.com/document/d/doc_1/edit",
+                live_doc_name="exported_chat_live",
+                live_doc_part=1,
+                live_doc_last_id=80,
+            )
+
+            sample_msgs = [
+                {
+                    "id": i,
+                    "type": "message",
+                    "date": "2026-11-10T10:00:00+00:00",
+                    "date_unixtime": "1794304800",
+                    "from": "User",
+                    "from_id": "user1",
+                    "reply_to_message_id": None,
+                    "link": f"https://t.me/x/{i}",
+                    "text": "Большое сообщение " * 25,
+                }
+                for i in range(1, 81)
+            ]
+            exp_path = cfg_local.CHATS_ARCHIVE_DIR / "exported_chat.json"
+            pend_path = cfg_local.CHATS_ARCHIVE_DIR / "pending_chat.json"
+            save_chat_archive_atomic(exp_path, 1, "Exported", "public_channel", "exported_chat", 80, sample_msgs)
+            save_chat_archive_atomic(pend_path, 2, "Pending", "public_channel", "pending_chat", 80, sample_msgs)
+            pend_size_before = pend_path.stat().st_size
+
+            reclaimed = asyncio.run(
+                bot._prune_exported_archives_on_startup(active_chat_store=store, active_cfg=cfg_local)
+            )
+            self.assertGreater(reclaimed, 10_000)
+            self.assertLess(exp_path.stat().st_size, 600)
+            self.assertEqual(pend_path.stat().st_size, pend_size_before)
+
+    def test_telethon_batch_session_reuses_single_client_and_scheduler_cache(self) -> None:
+        from src.memory_utils import release_unused_memory
+        from src.scheduler import ScheduleStore, _compute_idle_sleep_seconds
+
+        created_clients = []
+
+        class CountingClient:
+            def __init__(self, session_str: str) -> None:
+                self.session_str = session_str
+                self.connect_calls = 0
+                self.disconnect_calls = 0
+                created_clients.append(self)
+
+            async def connect(self) -> None:
+                self.connect_calls += 1
+
+            async def disconnect(self) -> None:
+                self.disconnect_calls += 1
+
+            async def is_user_authorized(self) -> bool:
+                return True
+
+            async def get_entity(self, username: str):
+                return Channel(id=100, username=username, title=username, broadcast=True)
+
+            async def iter_messages(self, entity, min_id=0, reverse=True, limit=None):
+                if False:
+                    yield None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="tok",
+                TG_API_ID=123456,
+                TG_API_HASH="abcdef",
+                STORAGE_DIR=storage,
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                SCHEDULE_CONFIG_PATH=storage / "schedule_settings.json",
+            )
+            cfg_local.ensure_dirs()
+            mgr = TelethonManager(cfg_local, client_factory=CountingClient)
+            mgr.save_session_string("sess_token")
+
+            async def _run_batch():
+                async with mgr.batch_session():
+                    await mgr.sync_chat("chan_one", cfg_local.CHATS_ARCHIVE_DIR)
+                    await mgr.sync_chat("chan_two", cfg_local.CHATS_ARCHIVE_DIR)
+
+            asyncio.run(_run_batch())
+            self.assertEqual(len(created_clients), 1)
+            self.assertEqual(created_clients[0].connect_calls, 1)
+            self.assertEqual(created_clients[0].disconnect_calls, 1)
+
+            # Проверка кэширования и адаптивного сна планировщика
+            sched = ScheduleStore(cfg_local.SCHEDULE_CONFIG_PATH, "UTC")
+            wake = asyncio.Event()
+            sched.attach_wake_event(wake)
+            st_off = sched.load()
+            self.assertEqual(_compute_idle_sleep_seconds(st_off, min_interval=20.0, max_interval=300.0), 300.0)
+            self.assertFalse(wake.is_set())
+            sched.update(enabled=True, weekday=0, hour=9, minute=0)
+            self.assertTrue(wake.is_set())
+            self.assertTrue(sched.load().enabled)
+
+            release_unused_memory()
+
+
 if __name__ == "__main__":
     unittest.main()

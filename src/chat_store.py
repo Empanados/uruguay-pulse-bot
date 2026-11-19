@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from src.atomic_io import atomic_write_json
-from src.chat_downloader import load_chat_archive, normalize_username, parse_chats_config
+from src.chat_downloader import normalize_username, parse_chats_config, read_chat_archive_header
 
 logger = logging.getLogger(__name__)
 
@@ -137,12 +137,13 @@ class ChatListStore:
             item["username"] = uname
             archive_path = self.archive_dir / f"{uname}.json"
             if archive_path.exists() and item.get("total_messages") is None:
-                meta, messages, _, last_id = load_chat_archive(archive_path)
-                item["title"] = meta.get("name") or item.get("title")
-                item["chat_type"] = meta.get("type") or item.get("chat_type")
-                item["total_messages"] = len(messages)
-                item["last_message_id"] = last_id
-                changed = True
+                meta = read_chat_archive_header(archive_path)
+                if meta:
+                    item["title"] = meta.get("name") or item.get("title")
+                    item["chat_type"] = meta.get("type") or item.get("chat_type")
+                    item["total_messages"] = int(meta.get("total_messages") or 0)
+                    item["last_message_id"] = int(meta.get("last_message_id") or 0)
+                    changed = True
             chats.append(item)
 
         if changed:
@@ -186,11 +187,12 @@ class ChatListStore:
         }
         archive_path = self.archive_dir / f"{norm}.json"
         if archive_path.exists():
-            meta, messages, _, last_id = load_chat_archive(archive_path)
-            entry["title"] = meta.get("name")
-            entry["chat_type"] = meta.get("type")
-            entry["total_messages"] = len(messages)
-            entry["last_message_id"] = last_id
+            meta = read_chat_archive_header(archive_path)
+            if meta:
+                entry["title"] = meta.get("name")
+                entry["chat_type"] = meta.get("type")
+                entry["total_messages"] = int(meta.get("total_messages") or 0)
+                entry["last_message_id"] = int(meta.get("last_message_id") or 0)
 
         chats.append(entry)
         data["chats"] = chats
@@ -247,11 +249,12 @@ class ChatListStore:
             }
             archive_path = self.archive_dir / f"{norm}.json"
             if archive_path.exists():
-                meta, messages, _, last_id = load_chat_archive(archive_path)
-                entry["title"] = meta.get("name")
-                entry["chat_type"] = meta.get("type")
-                entry["total_messages"] = len(messages)
-                entry["last_message_id"] = last_id
+                meta = read_chat_archive_header(archive_path)
+                if meta:
+                    entry["title"] = meta.get("name")
+                    entry["chat_type"] = meta.get("type")
+                    entry["total_messages"] = int(meta.get("total_messages") or 0)
+                    entry["last_message_id"] = int(meta.get("last_message_id") or 0)
 
             chats.append(entry)
             existing_set.add(norm)

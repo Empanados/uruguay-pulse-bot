@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.chat_downloader import load_chat_archive
@@ -336,106 +337,143 @@ def export_notebooklm_markdown(
         key=lambda m: (int(m.get("id", 0)), int(m.get("date_unixtime", 0))),
     )
 
-    rendered_items: List[Tuple[str, str, str, int, int]] = []
-    for msg in sorted_messages:
-        month_key, dt_str, block = _render_single_post(msg, resolved_username, topics_map=topics_map)
-        words = _count_words(block)
-        nbytes = len(block.encode("utf-8"))
-        rendered_items.append((month_key, dt_str, block, words, nbytes))
-
     # Резерв на заголовок документа и заголовки месяцев внутри части
     header_word_reserve = 250
     header_byte_reserve = 4096
     word_budget = max(50, max_words_per_file - header_word_reserve)
     byte_budget = max(2048, max_bytes_per_file - header_byte_reserve)
 
-    parts: List[List[Tuple[str, str, str, int, int]]] = []
-    current_part: List[Tuple[str, str, str, int, int]] = []
+    # Потоково записываем тело каждой части во временный файл, чтобы не держать
+    # одновременно в RAM весь список отрендеренных постов и склеенный текст файла.
+    part_records: List[Dict[str, Any]] = []
+    temp_paths: List[Path] = []
+    active_fh = None
+    cur_record: Optional[Dict[str, Any]] = None
     cur_words = 0
     cur_bytes = 0
     last_month_in_part: Optional[str] = None
 
-    for item in rendered_items:
-        month_key, _, _, words, nbytes = item
-        month_overhead_words = 2 if month_key != last_month_in_part else 0
-        month_overhead_bytes = len(f"## {month_key}\n\n".encode("utf-8")) if month_key != last_month_in_part else 0
+    def _open_next_part() -> None:
+        nonlocal active_fh, cur_record, cur_words, cur_bytes, last_month_in_part
+        if active_fh is not None:
+            active_fh.close()
+            active_fh = None
+        part_num = len(part_records) + 1
+        tmp_path = export_dir / f".{resolved_username}.tmp_part{part_num}.md"
+        temp_paths.append(tmp_path)
+        active_fh = tmp_path.open("w", encoding="utf-8")
+        cur_record = {
+            "tmp_path": tmp_path,
+            "first_dt": "",
+            "last_dt": "",
+            "msg_count": 0,
+            "body_words": 0,
+        }
+        part_records.append(cur_record)
+        cur_words = 0
+        cur_bytes = 0
+        last_month_in_part = None
 
-        exceeds_words = current_part and (cur_words + words + month_overhead_words > word_budget)
-        exceeds_bytes = current_part and (cur_bytes + nbytes + month_overhead_bytes > byte_budget)
+    try:
+        for msg in sorted_messages:
+            month_key, dt_str, block = _render_single_post(msg, resolved_username, topics_map=topics_map)
+            words = _count_words(block)
+            nbytes = len(block.encode("utf-8"))
 
-        if exceeds_words or exceeds_bytes:
-            parts.append(current_part)
-            current_part = []
-            cur_words = 0
-            cur_bytes = 0
-            last_month_in_part = None
-            month_overhead_words = 2
-            month_overhead_bytes = len(f"## {month_key}\n\n".encode("utf-8"))
+            month_changed = month_key != last_month_in_part
+            month_header = f"## {month_key}\n\n" if month_changed else ""
+            month_overhead_words = _count_words(month_header) if month_changed else 0
+            month_overhead_bytes = len(month_header.encode("utf-8")) if month_changed else 0
 
-        current_part.append(item)
-        cur_words += words + month_overhead_words
-        cur_bytes += nbytes + month_overhead_bytes
-        last_month_in_part = month_key
+            exceeds_words = cur_record is not None and cur_record["msg_count"] > 0 and (
+                cur_words + words + month_overhead_words > word_budget
+            )
+            exceeds_bytes = cur_record is not None and cur_record["msg_count"] > 0 and (
+                cur_bytes + nbytes + month_overhead_bytes > byte_budget
+            )
 
-    if current_part:
-        parts.append(current_part)
+            if cur_record is None or exceeds_words or exceeds_bytes:
+                _open_next_part()
+                month_changed = True
+                month_header = f"## {month_key}\n\n"
+                month_overhead_words = _count_words(month_header)
+                month_overhead_bytes = len(month_header.encode("utf-8"))
 
-    total_parts = len(parts)
-    exported_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    output_files: List[Path] = []
-    part_stats: List[Dict[str, Any]] = []
-    total_words = 0
+            assert active_fh is not None and cur_record is not None
+            if month_changed:
+                active_fh.write(month_header)
+                last_month_in_part = month_key
+            active_fh.write(block)
 
-    for idx, part_items in enumerate(parts, start=1):
-        filename = (
-            f"{resolved_username}.md"
-            if total_parts == 1
-            else f"{resolved_username}_part{idx}_of_{total_parts}.md"
-        )
-        out_path = export_dir / filename
+            if cur_record["msg_count"] == 0:
+                cur_record["first_dt"] = dt_str
+            cur_record["last_dt"] = dt_str
+            cur_record["msg_count"] += 1
+            cur_record["body_words"] += words + month_overhead_words
+            cur_words += words + month_overhead_words
+            cur_bytes += nbytes + month_overhead_bytes
 
-        first_dt = part_items[0][1]
-        last_dt = part_items[-1][1]
-        doc_chunks: List[str] = [
-            _build_document_header(
+        if active_fh is not None:
+            active_fh.close()
+            active_fh = None
+
+        total_parts = len(part_records)
+        exported_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+        output_files: List[Path] = []
+        part_stats: List[Dict[str, Any]] = []
+        total_words = 0
+
+        for idx, rec in enumerate(part_records, start=1):
+            filename = (
+                f"{resolved_username}.md"
+                if total_parts == 1
+                else f"{resolved_username}_part{idx}_of_{total_parts}.md"
+            )
+            out_path = export_dir / filename
+            header_text = _build_document_header(
                 chat_title=resolved_title,
                 username=resolved_username,
                 chat_type=chat_type,
                 part_index=idx,
                 total_parts=total_parts,
-                first_dt=first_dt,
-                last_dt=last_dt,
-                msg_count=len(part_items),
+                first_dt=rec["first_dt"],
+                last_dt=rec["last_dt"],
+                msg_count=rec["msg_count"],
                 exported_at=exported_at,
             )
-        ]
+            with out_path.open("wb") as dst_fh:
+                dst_fh.write(header_text.encode("utf-8"))
+                with rec["tmp_path"].open("rb") as src_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, length=64 * 1024)
+            rec["tmp_path"].unlink(missing_ok=True)
 
-        active_month: Optional[str] = None
-        for month_key, _, block, _, _ in part_items:
-            if month_key != active_month:
-                doc_chunks.append(f"## {month_key}\n\n")
-                active_month = month_key
-            doc_chunks.append(block)
-
-        full_text = "".join(doc_chunks)
-        out_path.write_text(full_text, encoding="utf-8")
-
-        part_word_count = _count_words(full_text)
-        part_byte_count = out_path.stat().st_size
-        total_words += part_word_count
-        output_files.append(out_path)
-        part_stats.append(
-            {
-                "file": str(out_path),
-                "filename": filename,
-                "part": idx,
-                "total_parts": total_parts,
-                "messages": len(part_items),
-                "words": part_word_count,
-                "bytes": part_byte_count,
-                "period": f"{first_dt} — {last_dt}",
-            }
-        )
+            part_word_count = _count_words(header_text) + int(rec["body_words"])
+            part_byte_count = out_path.stat().st_size
+            total_words += part_word_count
+            output_files.append(out_path)
+            part_stats.append(
+                {
+                    "file": str(out_path),
+                    "filename": filename,
+                    "part": idx,
+                    "total_parts": total_parts,
+                    "messages": rec["msg_count"],
+                    "words": part_word_count,
+                    "bytes": part_byte_count,
+                    "period": f"{rec['first_dt']} — {rec['last_dt']}",
+                }
+            )
+    finally:
+        if active_fh is not None:
+            try:
+                active_fh.close()
+            except Exception:
+                pass
+        for tmp_path in temp_paths:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return NotebookExportResult(
         username=resolved_username,

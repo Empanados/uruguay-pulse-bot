@@ -259,6 +259,14 @@ def serialize_message(
         media_type = type(media).__name__
 
     msg_id = int(message.id)
+    has_rich_entities = bool(
+        text_entities
+        and not (
+            len(text_entities) == 1
+            and text_entities[0].get("type") == "plain"
+            and text_entities[0].get("text") == text
+        )
+    )
     payload: Dict[str, Any] = {
         "id": msg_id,
         "type": "message",
@@ -269,8 +277,9 @@ def serialize_message(
         "reply_to_message_id": int(reply_to_id) if reply_to_id is not None else None,
         "link": f"https://t.me/{username}/{msg_id}",
         "text": text,
-        "text_entities": text_entities,
     }
+    if has_rich_entities:
+        payload["text_entities"] = text_entities
     if topic_id is not None:
         payload["topic_id"] = topic_id
         if topics and str(topic_id) in topics:
@@ -278,6 +287,39 @@ def serialize_message(
     if media_type:
         payload["media_skipped"] = media_type
     return payload
+
+
+def read_chat_archive_header(archive_path: Path) -> Dict[str, Any]:
+    """
+    Быстро читает только метаданные архива (name, type, total_messages, last_message_id, topics)
+    без загрузки и парсинга всего массива messages в RAM.
+    """
+    if not archive_path.exists():
+        return {}
+
+    try:
+        with open(archive_path, "rb") as f:
+            raw_prefix = f.read(512 * 1024)
+        text_prefix = raw_prefix.decode("utf-8", errors="ignore")
+        marker_idx = text_prefix.find('"messages"')
+        if marker_idx > 0:
+            head_part = text_prefix[:marker_idx].rstrip()
+            if head_part.endswith(","):
+                head_part = head_part[:-1]
+            meta = json.loads(head_part + "}")
+            if isinstance(meta, dict):
+                return meta
+    except Exception:
+        pass
+
+    meta, messages, _, last_id = load_chat_archive(archive_path)
+    if not meta:
+        return {}
+    pruned_count = int(meta.get("pruned_messages_count") or 0)
+    header = {k: v for k, v in meta.items() if k != "messages"}
+    header["total_messages"] = max(int(meta.get("total_messages") or 0), pruned_count + len(messages))
+    header["last_message_id"] = last_id
+    return header
 
 
 def load_chat_archive(archive_path: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Set[int], int]:
@@ -298,11 +340,11 @@ def load_chat_archive(archive_path: Path) -> Tuple[Dict[str, Any], List[Dict[str
     if not isinstance(data, dict):
         return {}, [], set(), 0
 
-    messages = list(data.get("messages") or [])
+    raw_messages = data.pop("messages", None) or []
     seen_ids: Set[int] = set()
     deduped_messages: List[Dict[str, Any]] = []
     max_msg_id = 0
-    for m in messages:
+    for m in raw_messages:
         if not isinstance(m, dict) or "id" not in m:
             continue
         mid = int(m["id"])
@@ -313,21 +355,22 @@ def load_chat_archive(archive_path: Path) -> Tuple[Dict[str, Any], List[Dict[str
                 max_msg_id = mid
 
     recorded_last_id = int(data.get("last_message_id") or 0)
-    last_message_id = max(recorded_last_id, max_msg_id)
+    pruned_up_to_id = int(data.get("pruned_up_to_id") or 0)
+    last_message_id = max(recorded_last_id, pruned_up_to_id, max_msg_id)
     return data, deduped_messages, seen_ids, last_message_id
 
 
 def _ensure_sorted_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Возвращает список сообщений, отсортированный по id (без лишнего копирования, если уже отсортирован)."""
     if len(messages) <= 1:
-        return list(messages)
+        return messages
     prev_id = int(messages[0]["id"])
     for m in messages[1:]:
         cur_id = int(m["id"])
         if cur_id < prev_id:
             return sorted(messages, key=lambda item: int(item["id"]))
         prev_id = cur_id
-    return list(messages)
+    return messages
 
 
 def save_chat_archive_atomic(
@@ -339,10 +382,14 @@ def save_chat_archive_atomic(
     last_message_id: int,
     messages: List[Dict[str, Any]],
     topics: Optional[Dict[str, str]] = None,
+    *,
+    pruned_up_to_id: int = 0,
+    pruned_messages_count: int = 0,
 ) -> None:
-    """Atomically writes the structured chat JSON archive to disk."""
+    """Atomically writes the structured chat JSON archive to disk in compact format."""
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     messages_sorted = _ensure_sorted_messages(messages)
+    total_messages = int(pruned_messages_count) + len(messages_sorted)
     payload: Dict[str, Any] = {
         "name": chat_title,
         "type": chat_type,
@@ -350,15 +397,70 @@ def save_chat_archive_atomic(
         "username": username,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "last_message_id": int(last_message_id),
-        "total_messages": len(messages_sorted),
+        "total_messages": total_messages,
     }
+    if pruned_up_to_id > 0:
+        payload["pruned_up_to_id"] = int(pruned_up_to_id)
+    if pruned_messages_count > 0:
+        payload["pruned_messages_count"] = int(pruned_messages_count)
     if topics:
         payload["topics"] = dict(topics)
     payload["messages"] = messages_sorted
     tmp_path = archive_path.with_suffix(".json.tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
     os.replace(tmp_path, archive_path)
+
+
+def prune_chat_archive(archive_path: Path, up_to_id: int) -> bool:
+    """
+    Удаляет из локального JSON-архива уже выгруженные в Google Drive сообщения (id <= up_to_id),
+    сохраняя все метаданные, счётчик total_messages, last_message_id и словарь topics.
+    Возвращает True, если архив был сжат.
+    """
+    if up_to_id <= 0 or not archive_path.exists():
+        return False
+
+    meta, messages, _, last_id = load_chat_archive(archive_path)
+    if not meta or not messages:
+        return False
+
+    remaining: List[Dict[str, Any]] = []
+    pruned_now = 0
+    for m in messages:
+        try:
+            mid = int(m.get("id", 0))
+        except (TypeError, ValueError):
+            continue
+        if mid <= up_to_id:
+            pruned_now += 1
+        else:
+            remaining.append(m)
+
+    if pruned_now == 0:
+        return False
+
+    prev_pruned_count = int(meta.get("pruned_messages_count") or 0)
+    prev_pruned_up_to = int(meta.get("pruned_up_to_id") or 0)
+    raw_topics = meta.get("topics")
+    topics_map = (
+        {str(k): str(v) for k, v in raw_topics.items() if v}
+        if isinstance(raw_topics, dict)
+        else None
+    )
+    save_chat_archive_atomic(
+        archive_path=archive_path,
+        chat_id=int(meta.get("id") or 0),
+        chat_title=str(meta.get("name") or meta.get("username") or archive_path.stem),
+        chat_type=str(meta.get("type") or "public_chat"),
+        username=str(meta.get("username") or archive_path.stem),
+        last_message_id=max(last_id, up_to_id),
+        messages=remaining,
+        topics=topics_map,
+        pruned_up_to_id=max(prev_pruned_up_to, up_to_id),
+        pruned_messages_count=prev_pruned_count + pruned_now,
+    )
+    return True
 
 
 def export_markdown_copy(
@@ -439,6 +541,8 @@ async def sync_single_chat(
     archive_meta, existing_messages, seen_ids, min_id = await asyncio.to_thread(
         load_chat_archive, archive_path
     )
+    pruned_up_to_id = int(archive_meta.get("pruned_up_to_id") or 0)
+    pruned_messages_count = int(archive_meta.get("pruned_messages_count") or 0)
     raw_topics = archive_meta.get("topics")
     topics_map: Dict[str, str] = (
         {str(k): str(v) for k, v in raw_topics.items() if v}
@@ -464,6 +568,21 @@ async def sync_single_chat(
     highest_seen_id = min_id
     last_flushed_id = min_id
     last_flush_ts = time.monotonic()
+
+    async def _flush_archive() -> None:
+        await asyncio.to_thread(
+            save_chat_archive_atomic,
+            archive_path,
+            chat_id,
+            chat_title,
+            chat_type,
+            canonical_username,
+            highest_seen_id,
+            existing_messages,
+            topics_map if topics_map else None,
+            pruned_up_to_id=pruned_up_to_id,
+            pruned_messages_count=pruned_messages_count,
+        )
 
     iter_kwargs: Dict[str, Any] = {"min_id": min_id, "reverse": True}
     if limit is not None and limit > 0:
@@ -501,20 +620,10 @@ async def sync_single_chat(
                     should_flush_disk = (
                         checkpoint_every < 500
                         or len(existing_messages) < 5000
-                        or (now_mono - last_flush_ts) >= 4.0
+                        or (now_mono - last_flush_ts) >= 15.0
                     )
                     if should_flush_disk:
-                        await asyncio.to_thread(
-                            save_chat_archive_atomic,
-                            archive_path,
-                            chat_id,
-                            chat_title,
-                            chat_type,
-                            canonical_username,
-                            highest_seen_id,
-                            list(existing_messages),
-                            dict(topics_map) if topics_map else None,
-                        )
+                        await _flush_archive()
                         last_flushed_id = highest_seen_id
                         last_flush_ts = now_mono
                     logger.info(
@@ -530,17 +639,7 @@ async def sync_single_chat(
             wait_sec = int(getattr(e, "seconds", 5)) + 1
             logger.warning(f"⏳ FloodWait от Telegram для @{canonical_username}: жду {wait_sec} сек...")
             if highest_seen_id > last_flushed_id:
-                await asyncio.to_thread(
-                    save_chat_archive_atomic,
-                    archive_path,
-                    chat_id,
-                    chat_title,
-                    chat_type,
-                    canonical_username,
-                    highest_seen_id,
-                    list(existing_messages),
-                    dict(topics_map) if topics_map else None,
-                )
+                await _flush_archive()
                 last_flushed_id = highest_seen_id
                 last_flush_ts = time.monotonic()
             iter_kwargs["min_id"] = highest_seen_id
@@ -555,26 +654,17 @@ async def sync_single_chat(
         or archive_meta.get("type") != chat_type
     )
     if metadata_changed:
-        await asyncio.to_thread(
-            save_chat_archive_atomic,
-            archive_path,
-            chat_id,
-            chat_title,
-            chat_type,
-            canonical_username,
-            highest_seen_id,
-            list(existing_messages),
-            dict(topics_map) if topics_map else None,
-        )
+        await _flush_archive()
     if also_md:
         await asyncio.to_thread(
             export_markdown_copy,
             out_dir / f"{file_slug}.md",
             chat_title,
             canonical_username,
-            list(existing_messages),
+            existing_messages,
         )
 
+    total_messages = pruned_messages_count + len(existing_messages)
     return {
         "username": canonical_username,
         "title": chat_title,
@@ -582,7 +672,7 @@ async def sync_single_chat(
         "file": str(archive_path),
         "new_messages": new_count,
         "scanned": scanned_count,
-        "total_messages": len(existing_messages),
+        "total_messages": total_messages,
         "last_message_id": highest_seen_id,
     }
 
