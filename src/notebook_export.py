@@ -5,7 +5,7 @@ import re
 import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.chat_downloader import load_chat_archive
+from src.chat_downloader import is_private_chat_key, load_chat_archive, parse_private_chat_key
 
 
 @dataclass
@@ -135,7 +135,11 @@ def _render_single_post(
     month_key, dt_str = _format_msg_datetime(msg)
     msg_id = msg.get("id", "?")
     author = str(msg.get("from") or "Неизвестный автор").replace("\n", " ").strip()
-    link = f"https://t.me/{username}/{msg_id}"
+    priv_parsed = parse_private_chat_key(username)
+    if priv_parsed is not None:
+        link = f"https://t.me/c/{priv_parsed[1]}/{msg_id}" if priv_parsed[0] == "c" else ""
+    else:
+        link = f"https://t.me/{username}/{msg_id}"
 
     lines = [f"### #{msg_id} · {dt_str} · {author}"]
     meta_bits: List[str] = []
@@ -153,8 +157,10 @@ def _render_single_post(
     reply_id = msg.get("reply_to_message_id")
     if reply_id and (topic_id is None or int(reply_id) != int(topic_id)):
         meta_bits.append(f"Ответ на #{reply_id}")
-    meta_bits.append(link)
-    lines.append(" · ".join(meta_bits))
+    if link:
+        meta_bits.append(link)
+    if meta_bits:
+        lines.append(" · ".join(meta_bits))
 
     body = render_entities_markdown(msg)
     if body:
@@ -190,9 +196,15 @@ def render_live_doc_header(
 ) -> str:
     """Формирует шапку для live Google Doc (первого или очередного тома при ротации)."""
     clean_username = str(username or "").lstrip("@").strip() or "chat"
-    clean_title = str(title or "").strip() or f"@{clean_username}"
+    is_priv = is_private_chat_key(clean_username)
+    clean_title = str(title or "").strip() or (clean_username if is_priv else f"@{clean_username}")
+    heading = (
+        f"# {clean_title} (приватный чат) — Live-лента для NotebookLM (Том {part_number})"
+        if is_priv
+        else f"# @{clean_username} ({clean_title}) — Live-лента для NotebookLM (Том {part_number})"
+    )
     header_lines = [
-        f"# @{clean_username} ({clean_title}) — Live-лента для NotebookLM (Том {part_number})",
+        heading,
         "",
     ]
     if part_number <= 1:
@@ -271,9 +283,20 @@ def _build_document_header(
     msg_count: int,
     exported_at: str,
 ) -> str:
+    priv_parsed = parse_private_chat_key(username)
+    if priv_parsed is not None:
+        title_line = f"# {chat_title} (приватный чат)\n\n"
+        source_line = (
+            f"- **Источник:** https://t.me/c/{priv_parsed[1]} (приватный чат)\n"
+            if priv_parsed[0] == "c"
+            else "- **Источник:** Приватный чат Telegram\n"
+        )
+    else:
+        title_line = f"# {chat_title} (@{username})\n\n"
+        source_line = f"- **Источник:** https://t.me/{username}\n"
     return (
-        f"# {chat_title} (@{username})\n\n"
-        f"- **Источник:** https://t.me/{username}\n"
+        f"{title_line}"
+        f"{source_line}"
         f"- **Тип:** {chat_type}\n"
         f"- **Часть:** {part_index} из {total_parts}\n"
         f"- **Период сообщений:** {first_dt} — {last_dt}\n"

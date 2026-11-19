@@ -2264,5 +2264,229 @@ class ResourceOptimizationTests(unittest.TestCase):
             release_unused_memory()
 
 
+class PrivateChatsTests(unittest.TestCase):
+    def test_private_chat_keys_and_tme_c_normalization(self) -> None:
+        from src.chat_downloader import is_private_chat_key, make_private_chat_key, parse_private_chat_key
+
+        self.assertEqual(make_private_chat_key("channel", 1987654321), "priv_c_1987654321")
+        self.assertEqual(make_private_chat_key("chat", 555111), "priv_g_555111")
+        self.assertEqual(make_private_chat_key("user", 777888), "priv_u_777888")
+
+        self.assertTrue(is_private_chat_key("priv_c_1987654321"))
+        self.assertFalse(is_private_chat_key("public_chat"))
+        self.assertEqual(parse_private_chat_key("priv_c_1987654321"), ("c", 1987654321))
+        self.assertEqual(clean_chat_reference("https://t.me/c/1987654321/42"), "priv_c_1987654321")
+        self.assertEqual(clean_chat_reference("priv_g_555111"), "priv_g_555111")
+
+    def test_list_private_dialogs_filtering_and_sync_via_dialog_fallback(self) -> None:
+        class Chat:
+            def __init__(self, id: int, title: str, deactivated: bool = False, migrated_to=None) -> None:
+                self.id = id
+                self.title = title
+                self.deactivated = deactivated
+                self.migrated_to = migrated_to
+
+        class User:
+            def __init__(
+                self,
+                id: int,
+                first_name: str,
+                last_name: str = "",
+                bot: bool = False,
+                deleted: bool = False,
+                access_hash: int = 9001,
+            ) -> None:
+                self.id = id
+                self.first_name = first_name
+                self.last_name = last_name
+                self.bot = bot
+                self.deleted = deleted
+                self.support = False
+                self.is_self = False
+                self.username = None
+                self.access_hash = access_hash
+
+        class FakeDialog:
+            def __init__(self, entity) -> None:
+                self.entity = entity
+                self.name = getattr(entity, "title", None) or getattr(entity, "first_name", "")
+
+        priv_chan = Channel(id=200100, username=None, title="Секретный клуб", megagroup=True)
+        priv_chan.access_hash = 44556677
+        pub_chan = Channel(id=200200, username="public_news", title="Public News", broadcast=True)
+        basic_grp = Chat(id=300300, title="Семейный чат")
+        migrated_grp = Chat(id=300400, title="Старая группа", deactivated=True)
+        friend = User(id=400500, first_name="Иван", last_name="Петров", access_hash=112233)
+        some_bot = User(id=400600, first_name="HelperBot", bot=True)
+
+        all_dialogs = [
+            FakeDialog(priv_chan),
+            FakeDialog(pub_chan),
+            FakeDialog(basic_grp),
+            FakeDialog(migrated_grp),
+            FakeDialog(friend),
+            FakeDialog(some_bot),
+        ]
+
+        priv_messages = [
+            SimpleNamespace(
+                id=10,
+                message="Привет в приватном чате!",
+                entities=[],
+                date=datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc),
+                sender=friend,
+                sender_id=friend.id,
+                post_author=None,
+                reply_to=None,
+                action=None,
+                media=None,
+            )
+        ]
+
+        class PrivateDialogClient:
+            def __init__(self, session_str: str) -> None:
+                self.session_str = session_str
+
+            async def connect(self) -> None:
+                pass
+
+            async def disconnect(self) -> None:
+                pass
+
+            async def is_user_authorized(self) -> bool:
+                return True
+
+            async def get_entity(self, peer):
+                # Имитируем чистую StringSession без entity cache — прямой вызов падает
+                raise ValueError(f"Could not find input entity for {peer}")
+
+            async def iter_dialogs(self, limit=None):
+                for d in all_dialogs:
+                    yield d
+
+            async def iter_messages(self, entity, min_id=0, reverse=True, limit=None):
+                for m in priv_messages:
+                    if m.id > min_id:
+                        yield m
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="tok",
+                TG_API_ID=123456,
+                TG_API_HASH="abcdef",
+                STORAGE_DIR=storage,
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+            )
+            cfg_local.ensure_dirs()
+            mgr = TelethonManager(cfg_local, client_factory=PrivateDialogClient)
+            mgr.save_session_string("valid_session")
+
+            store = ChatListStore(storage / "chats_list.json", cfg_local.CHATS_ARCHIVE_DIR)
+
+            # 1. list_private_dialogs возвращает только приватные (без pub_chan, migrated_grp, some_bot)
+            dialogs = asyncio.run(mgr.list_private_dialogs())
+            keys = [d["key"] for d in dialogs]
+            self.assertEqual(keys, ["priv_c_200100", "priv_g_300300", "priv_u_400500"])
+
+            # 2. Добавляем priv_c_200100 и проверяем, что filter_unadded_private_dialogs его скрывает
+            added, already = store.add_private_chats([dialogs[0]])
+            self.assertEqual(len(added), 1)
+            self.assertEqual(already, [])
+            self.assertTrue(added[0]["is_private"])
+            self.assertEqual(added[0]["title"], "Секретный клуб")
+
+            unadded = store.filter_unadded_private_dialogs(dialogs)
+            self.assertEqual([d["key"] for d in unadded], ["priv_g_300300", "priv_u_400500"])
+
+            # 3. Синхронизация приватного чата через fallback iter_dialogs() и проверка ссылки t.me/c/
+            res = asyncio.run(mgr.sync_chat("priv_c_200100", cfg_local.CHATS_ARCHIVE_DIR))
+            self.assertEqual(res["username"], "priv_c_200100")
+            self.assertEqual(res["title"], "Секретный клуб")
+            self.assertTrue(res["is_private"])
+            self.assertEqual(res["new_messages"], 1)
+
+            archive_data = json.loads(Path(res["file"]).read_text(encoding="utf-8"))
+            self.assertEqual(archive_data["messages"][0]["link"], "https://t.me/c/200100/10")
+
+            # 4. Экспорт в Markdown для NotebookLM корректно оформляет приватный чат
+            exp = export_notebooklm_markdown(
+                archive_path=Path(res["file"]),
+                export_dir=cfg_local.EXPORTS_DIR,
+                username="priv_c_200100",
+                chat_title="Секретный клуб",
+            )
+            md_text = exp.files[0].read_text(encoding="utf-8")
+            self.assertIn("# Секретный клуб (приватный чат)", md_text)
+            self.assertIn("https://t.me/c/200100/10", md_text)
+            self.assertNotIn("@priv_c_200100", md_text)
+
+            # 5. Удаление приватного чата и его архива
+            removed_key, was_removed = store.remove_chat("priv_c_200100", delete_archive=True)
+            self.assertTrue(was_removed)
+            self.assertEqual(removed_key, "priv_c_200100")
+            self.assertFalse(Path(res["file"]).exists())
+            # После удаления чат снова появляется среди недобавленных
+            unadded_after = store.filter_unadded_private_dialogs(dialogs)
+            self.assertEqual([d["key"] for d in unadded_after], ["priv_c_200100", "priv_g_300300", "priv_u_400500"])
+
+    def test_private_add_and_remove_keyboards_and_main_menu(self) -> None:
+        dialogs = [
+            {"key": "priv_c_1", "title": "Закрытая группа 1", "chat_type": "private_supergroup"},
+            {"key": "priv_c_2", "title": "Закрытый канал 2", "chat_type": "private_channel"},
+            {"key": "priv_u_3", "title": "Алексей", "chat_type": "personal_chat"},
+        ]
+
+        kb_all = bot.build_private_add_keyboard(dialogs, selected={"priv_c_1"}, category="all")
+        flat_all = [(btn.text, btn.callback_data) for row in kb_all.inline_keyboard for btn in row]
+        self.assertIn(("☑️ 👥 Закрытая группа 1", "pa_tog:priv_c_1"), flat_all)
+        self.assertIn(("⬜️ 📢 Закрытый канал 2", "pa_tog:priv_c_2"), flat_all)
+        self.assertIn(("⬜️ 💬 Алексей", "pa_tog:priv_u_3"), flat_all)
+        self.assertIn(("✅ Добавить выбранные (1)", "pa_apply"), flat_all)
+        self.assertIn(("• Все (3)", "pa_flt:all"), flat_all)
+        self.assertIn(("Группы/каналы (2)", "pa_flt:groups"), flat_all)
+        self.assertIn(("Личные (1)", "pa_flt:personal"), flat_all)
+
+        # Фильтр только личные
+        kb_personal = bot.build_private_add_keyboard(dialogs, selected=set(), category="personal")
+        flat_personal = [btn.callback_data for row in kb_personal.inline_keyboard for btn in row]
+        self.assertIn("pa_tog:priv_u_3", flat_personal)
+        self.assertNotIn("pa_tog:priv_c_1", flat_personal)
+
+        # Клавиатура удаления для смешанного списка (публичные + приватные)
+        mixed_chats = [
+            {"username": "alpha", "title": "Alpha Public", "is_private": False},
+            {"username": "priv_c_1", "title": "Закрытая группа 1", "is_private": True},
+        ]
+        rm_kb = bot.build_remove_keyboard(mixed_chats, selected={"priv_c_1"}, chat_filter="all")
+        rm_flat = [(btn.text, btn.callback_data) for row in rm_kb.inline_keyboard for btn in row]
+        self.assertIn(("⬜️ @alpha", "rm_tog:alpha"), rm_flat)
+        self.assertIn(("☑️ 🔒 Закрытая группа 1", "rm_tog:priv_c_1"), rm_flat)
+        self.assertIn(("🔒 Приватные (1)", "rm_flt:private"), rm_flat)
+        self.assertIn(("🌐 Публичные (1)", "rm_flt:public"), rm_flat)
+
+        # Фильтр только приватные при удалении
+        rm_priv = bot.build_remove_keyboard(mixed_chats, selected=set(), chat_filter="private")
+        rm_priv_cbs = [btn.callback_data for row in rm_priv.inline_keyboard for btn in row]
+        self.assertIn("rm_tog:priv_c_1", rm_priv_cbs)
+        self.assertNotIn("rm_tog:alpha", rm_priv_cbs)
+
+        # Главное меню содержит кнопку приватных чатов и красиво рендерит 🔒 Title
+        main_kb = bot.build_main_menu_keyboard(mixed_chats)
+        main_cbs = [btn.callback_data for row in main_kb.inline_keyboard for btn in row]
+        self.assertIn("menu:add_private", main_cbs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            cfg_local = BotConfig(TELEGRAM_BOT_TOKEN="tok", STORAGE_DIR=storage)
+            mgr = TelethonManager(cfg_local)
+            gd = GoogleDriveManager(cfg_local)
+            menu_text = bot.build_main_menu_text(mixed_chats, mgr, gdrive=gd)
+            self.assertIn("🔒 Закрытая группа 1", menu_text)
+            self.assertNotIn("@priv_c_1", menu_text)
+
+
 if __name__ == "__main__":
     unittest.main()

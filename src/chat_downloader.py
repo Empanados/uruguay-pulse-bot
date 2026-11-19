@@ -17,24 +17,67 @@ _USERNAME_URL_RE = re.compile(
     r"^(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([A-Za-z0-9_]+)(?:[/?#].*)?$",
     re.IGNORECASE,
 )
+_PRIVATE_TME_C_URL_RE = re.compile(
+    r"^(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/c/(\d+)(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
+_PRIVATE_CHAT_KEY_RE = re.compile(r"^priv_([cgu])_(\d+)$", re.IGNORECASE)
 _VALID_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,}$")
+
+
+def is_private_chat_key(value: str) -> bool:
+    """Возвращает True, если идентификатор соответствует приватному чату (priv_c_/priv_g_/priv_u_)."""
+    return bool(_PRIVATE_CHAT_KEY_RE.fullmatch(str(value or "").strip()))
+
+
+def parse_private_chat_key(value: str) -> Optional[Tuple[str, int]]:
+    """Разбирает ключ приватного чата вида 'priv_c_123456' в ('c'|'g'|'u', raw_entity_id)."""
+    m = _PRIVATE_CHAT_KEY_RE.fullmatch(str(value or "").strip())
+    if not m:
+        return None
+    return m.group(1).lower(), int(m.group(2))
+
+
+def make_private_chat_key(peer_type: str, entity_id: int) -> str:
+    """Строит канонический ключ приватного чата по типу peer и числовому ID сущности."""
+    pt = str(peer_type or "").strip().lower()
+    if pt in ("c", "channel", "supergroup", "private_channel", "private_supergroup"):
+        prefix = "c"
+    elif pt in ("g", "chat", "group", "private_group"):
+        prefix = "g"
+    elif pt in ("u", "user", "personal_chat", "dm"):
+        prefix = "u"
+    else:
+        raise ValueError(f"Неизвестный тип приватного чата: {peer_type!r}")
+    return f"priv_{prefix}_{abs(int(entity_id))}"
 
 
 def normalize_username(raw: str) -> str:
     """
-    Normalizes a target chat entry from config into a clean Telegram public username (without @).
-    Supports '@username', 'username', 'https://t.me/username', and inline '# comment'.
+    Normalizes a target chat entry from config into a clean Telegram public username (without @)
+    or canonical private chat key (priv_c_<id>, priv_g_<id>, priv_u_<id>).
+    Supports '@username', 'username', 'https://t.me/username', 'https://t.me/c/<id>/<msg>', and inline '# comment'.
     Returns '' for blank/comment-only lines.
     """
     cleaned = raw.split("#", 1)[0].strip()
     if not cleaned:
         return ""
 
+    if _PRIVATE_CHAT_KEY_RE.fullmatch(cleaned):
+        return cleaned.lower()
+
+    priv_url_match = _PRIVATE_TME_C_URL_RE.match(cleaned)
+    if priv_url_match:
+        return f"priv_c_{priv_url_match.group(1)}"
+
     url_match = _USERNAME_URL_RE.match(cleaned)
     if url_match:
         username = url_match.group(1)
     else:
         username = cleaned.lstrip("@").strip()
+
+    if _PRIVATE_CHAT_KEY_RE.fullmatch(username):
+        return username.lower()
 
     if not _VALID_USERNAME_RE.match(username):
         raise ValueError(
@@ -267,6 +310,12 @@ def serialize_message(
             and text_entities[0].get("text") == text
         )
     )
+    priv_parsed = parse_private_chat_key(username)
+    if priv_parsed is not None:
+        msg_link = f"https://t.me/c/{priv_parsed[1]}/{msg_id}" if priv_parsed[0] == "c" else ""
+    else:
+        msg_link = f"https://t.me/{username}/{msg_id}"
+
     payload: Dict[str, Any] = {
         "id": msg_id,
         "type": "message",
@@ -275,7 +324,7 @@ def serialize_message(
         "from": from_name,
         "from_id": from_id,
         "reply_to_message_id": int(reply_to_id) if reply_to_id is not None else None,
-        "link": f"https://t.me/{username}/{msg_id}",
+        "link": msg_link,
         "text": text,
     }
     if has_rich_entities:
@@ -513,10 +562,86 @@ def resolve_telegram_credentials(env_file: Optional[Path] = None) -> Tuple[int, 
 def _detect_chat_type(entity: Any) -> str:
     cls_name = type(entity).__name__
     if cls_name == "Channel":
-        return "public_supergroup" if getattr(entity, "megagroup", False) else "public_channel"
+        has_public_username = bool(getattr(entity, "username", None))
+        if getattr(entity, "megagroup", False):
+            return "public_supergroup" if has_public_username else "private_supergroup"
+        return "public_channel" if has_public_username else "private_channel"
     if cls_name == "Chat":
-        return "group"
+        return "private_group"
     return "personal_chat"
+
+
+def _entity_matches_private_kind(entity: Any, kind: str) -> bool:
+    cls_name = type(entity).__name__
+    if kind == "c":
+        return cls_name == "Channel" or bool(getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False))
+    if kind == "g":
+        return cls_name == "Chat"
+    if kind == "u":
+        return cls_name == "User" or hasattr(entity, "first_name")
+    return False
+
+
+async def resolve_chat_entity(
+    client: Any,
+    target: str,
+    access_hash: Optional[int] = None,
+) -> Any:
+    """
+    Резолвит Telethon entity по публичному @username или ключу приватного чата (priv_c_/priv_g_/priv_u_).
+    Для приватных чатов с чистой StringSession автоматически прогревает кэш через iter_dialogs().
+    """
+    parsed = parse_private_chat_key(target)
+    if parsed is None:
+        return await client.get_entity(target)
+
+    kind, raw_id = parsed
+    candidates: List[Any] = []
+    try:
+        from telethon.tl.types import InputPeerChannel, InputPeerUser, PeerChannel, PeerChat, PeerUser
+
+        if kind == "c":
+            if access_hash is not None:
+                candidates.append(InputPeerChannel(raw_id, int(access_hash)))
+            candidates.append(PeerChannel(raw_id))
+        elif kind == "g":
+            candidates.append(PeerChat(raw_id))
+        elif kind == "u":
+            if access_hash is not None:
+                candidates.append(InputPeerUser(raw_id, int(access_hash)))
+            candidates.append(PeerUser(raw_id))
+    except Exception:
+        pass
+
+    for peer in candidates:
+        try:
+            return await client.get_entity(peer)
+        except Exception:
+            continue
+
+    # Прогреваем кэш диалогов (StringSession не хранит entity cache между перезапусками).
+    if hasattr(client, "iter_dialogs"):
+        async for dialog in client.iter_dialogs():
+            ent = getattr(dialog, "entity", None)
+            if ent is None:
+                continue
+            ent_id = getattr(ent, "id", None)
+            if ent_id is not None and int(ent_id) == raw_id and _entity_matches_private_kind(ent, kind):
+                return ent
+    elif hasattr(client, "get_dialogs"):
+        dialogs = await client.get_dialogs()
+        for dialog in dialogs or []:
+            ent = getattr(dialog, "entity", None)
+            if ent is None:
+                continue
+            ent_id = getattr(ent, "id", None)
+            if ent_id is not None and int(ent_id) == raw_id and _entity_matches_private_kind(ent, kind):
+                return ent
+
+    raise ValueError(
+        f"Приватный чат {target} не найден в диалогах подключённого Telegram-аккаунта. "
+        "Убедитесь, что аккаунт всё ещё состоит в этом чате."
+    )
 
 
 async def sync_single_chat(
@@ -527,9 +652,10 @@ async def sync_single_chat(
     checkpoint_every: int = 500,
     also_md: bool = False,
     progress_callback: Optional[Callable[[int, int], Any]] = None,
+    access_hash: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    Incrementally downloads text messages for a single public chat/channel by username.
+    Incrementally downloads text messages for a single public or private chat/channel.
     Never downloads media files.
     """
     from telethon.errors import FloodWaitError
@@ -551,17 +677,20 @@ async def sync_single_chat(
     )
     topics_dirty = False
 
-    entity = await client.get_entity(username)
-    canonical_username = getattr(entity, "username", None) or username
+    is_private = is_private_chat_key(username)
+    entity = await resolve_chat_entity(client, username, access_hash=access_hash)
+    canonical_username = username.lower() if is_private else (getattr(entity, "username", None) or username)
     chat_title = getattr(entity, "title", None) or (
         " ".join(p for p in (getattr(entity, "first_name", None), getattr(entity, "last_name", None)) if p).strip()
         or canonical_username
     )
     chat_id = int(entity.id)
     chat_type = _detect_chat_type(entity)
+    resolved_access_hash = getattr(entity, "access_hash", None)
 
     mode_label = f"дозагрузка (min_id > {min_id})" if min_id > 0 else "полная первичная выгрузка"
-    logger.info(f"📥 @{canonical_username} ({chat_title}): {mode_label}...")
+    log_ref = f"🔒 {chat_title} [{canonical_username}]" if is_private else f"@{canonical_username} ({chat_title})"
+    logger.info(f"📥 {log_ref}: {mode_label}...")
 
     new_count = 0
     scanned_count = 0
@@ -665,8 +794,10 @@ async def sync_single_chat(
         )
 
     total_messages = pruned_messages_count + len(existing_messages)
-    return {
+    result: Dict[str, Any] = {
         "username": canonical_username,
+        "chat_id": chat_id,
+        "is_private": is_private,
         "title": chat_title,
         "type": chat_type,
         "file": str(archive_path),
@@ -675,6 +806,9 @@ async def sync_single_chat(
         "total_messages": total_messages,
         "last_message_id": highest_seen_id,
     }
+    if resolved_access_hash is not None:
+        result["access_hash"] = int(resolved_access_hash)
+    return result
 
 
 async def sync_all_chats(
