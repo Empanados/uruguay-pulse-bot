@@ -2439,9 +2439,10 @@ class PrivateChatsTests(unittest.TestCase):
             {"key": "priv_u_3", "title": "Алексей Python Dev", "chat_type": "personal_chat"},
         ]
 
-        # 1. Поиск по названию (без учёта регистра, подстрока, мультислово и омоглифы кириллица/латиница)
+        # 1. Поиск по названию (без учёта регистра, подстрока, мультислово, омоглифы и эмодзи)
         dialogs_with_homoglyph = dialogs + [
-            {"key": "priv_c_99", "title": "Свои в Уругвае 🇺🇾 on/off-line club", "chat_type": "private_supergroup"}
+            {"key": "priv_c_99", "title": "Свои в Уругвае on/off-line club", "chat_type": "private_supergroup", "is_private": True},
+            {"key": "pub_svoi_uy", "username": "svoi_uy", "title": "Свои в Уругвае 🇺🇾", "chat_type": "public_supergroup", "is_private": False},
         ]
         matches = bot.search_private_dialogs(dialogs, "python")
         self.assertEqual([d["key"] for d in matches], ["priv_c_1", "priv_u_3"])

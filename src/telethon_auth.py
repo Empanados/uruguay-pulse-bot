@@ -306,10 +306,16 @@ class TelethonManager:
                 except Exception:
                     pass
 
-    async def list_private_dialogs(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    async def list_private_dialogs(
+        self,
+        limit: Optional[int] = None,
+        *,
+        include_public: bool = False,
+    ) -> List[Dict[str, Any]]:
         """
         Возвращает список приватных чатов подключённого Telegram-аккаунта (без публичного @username):
         приватные каналы, приватные супергруппы/форумы, обычные группы и личные диалоги (без ботов).
+        Если include_public=True, дополнительно включает публичные каналы/группы из диалогов (is_private=False).
         """
         self._require_credentials()
         session_str, _ = self.get_session_string()
@@ -331,8 +337,11 @@ class TelethonManager:
 
                 dialogs_out: List[Dict[str, Any]] = []
                 seen_keys = set()
+                total_scanned = 0
 
                 async def _collect_dialog(dialog: Any) -> None:
+                    nonlocal total_scanned
+                    total_scanned += 1
                     entity = getattr(dialog, "entity", None)
                     if entity is None:
                         return
@@ -342,28 +351,54 @@ class TelethonManager:
                     cls_name = type(entity).__name__
 
                     if cls_name == "Channel":
-                        # Пропускаем публичные каналы/супергруппы (у них есть публичный username)
-                        if getattr(entity, "username", None):
-                            return
-                        active_usernames = [
-                            u for u in (getattr(entity, "usernames", None) or [])
-                            if getattr(u, "active", True) and getattr(u, "username", None)
-                        ]
-                        if active_usernames:
-                            return
                         if getattr(entity, "left", False):
                             return
+                        raw_uname = getattr(entity, "username", None)
+                        if not raw_uname:
+                            active_usernames = [
+                                u for u in (getattr(entity, "usernames", None) or [])
+                                if getattr(u, "active", True) and getattr(u, "username", None)
+                            ]
+                            if active_usernames:
+                                raw_uname = getattr(active_usernames[0], "username", None)
+
+                        title = str(
+                            getattr(entity, "title", None)
+                            or getattr(dialog, "name", None)
+                            or f"Channel {ent_id}"
+                        ).strip()
+
+                        if raw_uname:
+                            if not include_public:
+                                return
+                            uname_clean = str(raw_uname).lstrip("@").strip().lower()
+                            pub_key = f"pub_{uname_clean}"
+                            if pub_key in seen_keys:
+                                return
+                            seen_keys.add(pub_key)
+                            dialogs_out.append(
+                                {
+                                    "key": pub_key,
+                                    "username": uname_clean,
+                                    "chat_id": int(ent_id),
+                                    "peer_type": "channel",
+                                    "title": title,
+                                    "chat_type": (
+                                        "public_supergroup"
+                                        if getattr(entity, "megagroup", False)
+                                        else "public_channel"
+                                    ),
+                                    "is_private": False,
+                                }
+                            )
+                            return
+
                         peer_type = "channel"
                         chat_type = (
                             "private_supergroup"
                             if getattr(entity, "megagroup", False)
                             else "private_channel"
                         )
-                        title = str(
-                            getattr(entity, "title", None)
-                            or getattr(dialog, "name", None)
-                            or f"Channel {ent_id}"
-                        ).strip()
                     elif cls_name == "Chat":
                         if (
                             getattr(entity, "deactivated", False)
@@ -425,10 +460,22 @@ class TelethonManager:
                 if hasattr(client, "iter_dialogs"):
                     async for dialog in client.iter_dialogs(limit=limit):
                         await _collect_dialog(dialog)
+                    if limit is None:
+                        try:
+                            async for dialog in client.iter_dialogs(limit=None, folder=1):
+                                await _collect_dialog(dialog)
+                        except TypeError:
+                            pass
                 elif hasattr(client, "get_dialogs"):
                     for dialog in (await client.get_dialogs(limit=limit)) or []:
                         await _collect_dialog(dialog)
 
+                logger.info(
+                    "list_private_dialogs: просмотрено диалогов=%s, отобрано=%s (include_public=%s)",
+                    total_scanned,
+                    len(dialogs_out),
+                    include_public,
+                )
                 return dialogs_out
             finally:
                 try:

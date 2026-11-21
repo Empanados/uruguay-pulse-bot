@@ -871,18 +871,25 @@ def search_private_dialogs(
     dialogs: List[Dict[str, Any]], query: str
 ) -> List[Dict[str, Any]]:
     """
-    Ищет приватные чаты по названию:
+    Ищет чаты по названию:
     - без учёта регистра, ё/е и визуально одинаковых букв кириллицы/латиницы (например, о/o в оn/off-line);
-    - сначала точное вхождение фразы, затем совпадение всех слов (с учётом разделителей / - _).
+    - игнорирует эмодзи и спецсимволы в обязательных токенах, чтобы лишний/отсутствующий флаг не ломал поиск;
+    - сначала точное вхождение фразы, затем совпадение всех буквенно-цифровых слов, затем мягкое совпадение (>= 60% слов);
+    - приватные чаты идут перед публичными при равном уровне совпадения.
     """
     import re
 
     norm_q = _normalize_search_text(query)
     if not norm_q:
         return []
-    tokens = [t for t in re.split(r"[\s/\-_.,:;!?()\[\]{}\"']+", norm_q) if t]
+    word_tokens = re.findall(r"[0-9a-zа-яё]+", norm_q)
+    if not word_tokens:
+        word_tokens = [t for t in norm_q.split() if t]
+
     exact_matches: List[Dict[str, Any]] = []
-    token_matches: List[Dict[str, Any]] = []
+    all_token_matches: List[Dict[str, Any]] = []
+    fuzzy_matches: List[tuple[int, Dict[str, Any]]] = []
+
     for dlg in dialogs:
         if not isinstance(dlg, dict):
             continue
@@ -891,9 +898,22 @@ def search_private_dialogs(
             continue
         if norm_q in title:
             exact_matches.append(dlg)
-        elif tokens and all(tok in title for tok in tokens):
-            token_matches.append(dlg)
-    return exact_matches + token_matches
+            continue
+        if word_tokens and all(tok in title for tok in word_tokens):
+            all_token_matches.append(dlg)
+            continue
+        if len(word_tokens) >= 3:
+            matched_cnt = sum(1 for tok in word_tokens if tok in title)
+            if matched_cnt >= 2 and (matched_cnt / len(word_tokens)) >= 0.6:
+                fuzzy_matches.append((matched_cnt, dlg))
+
+    fuzzy_matches.sort(key=lambda pair: (-pair[0], 0 if pair[1].get("is_private", True) else 1))
+    combined = (
+        sorted(exact_matches, key=lambda d: 0 if d.get("is_private", True) else 1)
+        + sorted(all_token_matches, key=lambda d: 0 if d.get("is_private", True) else 1)
+        + [d for _, d in fuzzy_matches]
+    )
+    return combined
 
 
 def build_private_search_results_keyboard(
@@ -911,11 +931,17 @@ def build_private_search_results_keyboard(
     for dlg in page_items:
         key = str(dlg.get("key") or dlg.get("username") or "").lower()
         title = str(dlg.get("title") or key)
-        icon = _private_chat_icon(dlg.get("chat_type"))
+        if dlg.get("is_private", True):
+            icon = _private_chat_icon(dlg.get("chat_type"))
+            btn_text = f"{icon} {_truncate_btn_text(title, 36)}"
+        else:
+            uname = str(dlg.get("username") or "").lstrip("@")
+            label = f"{title} (@{uname})" if uname else title
+            btn_text = f"🌐 {_truncate_btn_text(label, 36)}"
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{icon} {_truncate_btn_text(title, 36)}",
+                    text=btn_text,
                     callback_data=f"pa_pick:{key}",
                 )
             ]
@@ -2676,7 +2702,7 @@ async def _run_private_chat_search(
     )
 
     try:
-        all_private_dialogs = await tm.list_private_dialogs(limit=None)
+        all_dialogs = await tm.list_private_dialogs(limit=None, include_public=True)
     except TelethonNotAuthorizedError as e:
         await state.clear()
         text = f"🟡 {html.escape(str(e))}"
@@ -2700,7 +2726,7 @@ async def _run_private_chat_search(
             await send_safe_message(bot, tg_chat_id, text, reply_markup=kb)
         return []
 
-    matches = search_private_dialogs(all_private_dialogs, query)
+    matches = search_private_dialogs(all_dialogs, query)
     await state.set_state(BotStates.waiting_private_chat_search)
     await state.update_data(pa_query=query, pa_matches=matches, pa_page=0)
 
@@ -2805,23 +2831,42 @@ async def cb_private_pick(callback: CallbackQuery, state: FSMContext) -> None:
         return
 
     chosen_title = str(chosen.get("title") or target_key)
-    if chat_store.get_chat(target_key) is not None:
+    is_priv_chosen = bool(chosen.get("is_private", True))
+    store_lookup_key = target_key if is_priv_chosen else str(chosen.get("username") or "").lstrip("@").strip().lower()
+
+    if not store_lookup_key:
+        await callback.answer("Некорректный идентификатор чата.", show_alert=True)
+        return
+
+    if chat_store.get_chat(store_lookup_key) is not None:
         await callback.answer(
             f"❌ Ошибка: чат «{chosen_title}» уже добавлен в список.",
             show_alert=True,
         )
         return
 
-    added_entries, already_entries = chat_store.add_private_chats([chosen])
-    if already_entries or not added_entries:
-        await callback.answer(
-            f"❌ Ошибка: чат «{chosen_title}» уже добавлен в список.",
-            show_alert=True,
-        )
-        return
+    if is_priv_chosen:
+        added_entries, already_entries = chat_store.add_private_chats([chosen])
+        if already_entries or not added_entries:
+            await callback.answer(
+                f"❌ Ошибка: чат «{chosen_title}» уже добавлен в список.",
+                show_alert=True,
+            )
+            return
+        entry = added_entries[0]
+        added_notice = f"✅ Приватный чат <b>{html.escape(_format_chat_label_from_entry(entry))}</b> добавлен в список."
+    else:
+        added_u, already_u, _ = chat_store.add_chats([store_lookup_key])
+        if already_u or not added_u:
+            await callback.answer(
+                f"❌ Ошибка: чат «{chosen_title}» уже добавлен в список.",
+                show_alert=True,
+            )
+            return
+        entry = chat_store.get_chat(added_u[0]) or {"username": added_u[0], "title": chosen_title, "is_private": False}
+        added_notice = f"✅ Публичный чат <b>@{html.escape(added_u[0])}</b> ({html.escape(chosen_title)}) добавлен в список."
 
     await state.clear()
-    entry = added_entries[0]
     lbl = html.escape(_format_chat_label_from_entry(entry))
     chats = chat_store.list_chats()
     await callback.answer(f"Добавлен чат «{chosen_title}»")
@@ -2831,7 +2876,7 @@ async def cb_private_pick(callback: CallbackQuery, state: FSMContext) -> None:
 
     await _safe_edit_text(
         callback.message,
-        f"✅ Приватный чат <b>{lbl}</b> добавлен в список.\n\n{build_main_menu_text(chats, telethon_mgr)}",
+        f"{added_notice}\n\n{build_main_menu_text(chats, telethon_mgr)}",
         reply_markup=build_main_menu_keyboard(chats),
     )
 
