@@ -306,7 +306,7 @@ class TelethonManager:
                 except Exception:
                     pass
 
-    async def list_private_dialogs(self, limit: int = 300) -> List[Dict[str, Any]]:
+    async def list_private_dialogs(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """
         Возвращает список приватных чатов подключённого Telegram-аккаунта (без публичного @username):
         приватные каналы, приватные супергруппы/форумы, обычные группы и личные диалоги (без ботов).

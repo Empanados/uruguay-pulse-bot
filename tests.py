@@ -2439,11 +2439,18 @@ class PrivateChatsTests(unittest.TestCase):
             {"key": "priv_u_3", "title": "Алексей Python Dev", "chat_type": "personal_chat"},
         ]
 
-        # 1. Поиск по названию (без учёта регистра, подстрока и мультислово)
+        # 1. Поиск по названию (без учёта регистра, подстрока, мультислово и омоглифы кириллица/латиница)
+        dialogs_with_homoglyph = dialogs + [
+            {"key": "priv_c_99", "title": "Свои в Уругвае 🇺🇾 on/off-line club", "chat_type": "private_supergroup"}
+        ]
         matches = bot.search_private_dialogs(dialogs, "python")
         self.assertEqual([d["key"] for d in matches], ["priv_c_1", "priv_u_3"])
         matches_multi = bot.search_private_dialogs(dialogs, "закрыт новости")
         self.assertEqual([d["key"] for d in matches_multi], ["priv_c_2"])
+        matches_homoglyph = bot.search_private_dialogs(
+            dialogs_with_homoglyph, "Свои в Уругвае 🇺🇾 оn/off-line club"
+        )
+        self.assertEqual([d["key"] for d in matches_homoglyph], ["priv_c_99"])
         self.assertEqual(bot.search_private_dialogs(dialogs, "несуществующий"), [])
 
         # 2. Клавиатура результатов поиска

@@ -841,25 +841,57 @@ def build_download_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+_HOMOGLYPH_TRANS = str.maketrans(
+    {
+        "ё": "е",
+        "а": "a",
+        "в": "b",
+        "е": "e",
+        "к": "k",
+        "м": "m",
+        "н": "h",
+        "о": "o",
+        "р": "p",
+        "с": "c",
+        "т": "t",
+        "у": "y",
+        "х": "x",
+    }
+)
+
+
+def _normalize_search_text(text: str) -> str:
+    """Нормализует строку для нечёткого поиска: регистр, ё->е, омоглифы кириллица/латиница, невидимые символы."""
+    cleaned = str(text or "").replace("\ufe0f", "").replace("\u200d", "").casefold()
+    cleaned = " ".join(cleaned.split())
+    return cleaned.translate(_HOMOGLYPH_TRANS)
+
+
 def search_private_dialogs(
     dialogs: List[Dict[str, Any]], query: str
 ) -> List[Dict[str, Any]]:
-    """Ищет приватные чаты по названию (без учёта регистра; сначала точное вхождение фразы, затем по всем словам)."""
-    norm_q = " ".join(str(query or "").split()).casefold()
+    """
+    Ищет приватные чаты по названию:
+    - без учёта регистра, ё/е и визуально одинаковых букв кириллицы/латиницы (например, о/o в оn/off-line);
+    - сначала точное вхождение фразы, затем совпадение всех слов (с учётом разделителей / - _).
+    """
+    import re
+
+    norm_q = _normalize_search_text(query)
     if not norm_q:
         return []
-    tokens = norm_q.split()
+    tokens = [t for t in re.split(r"[\s/\-_.,:;!?()\[\]{}\"']+", norm_q) if t]
     exact_matches: List[Dict[str, Any]] = []
     token_matches: List[Dict[str, Any]] = []
     for dlg in dialogs:
         if not isinstance(dlg, dict):
             continue
-        title = " ".join(str(dlg.get("title") or "").split()).casefold()
+        title = _normalize_search_text(str(dlg.get("title") or ""))
         if not title:
             continue
         if norm_q in title:
             exact_matches.append(dlg)
-        elif len(tokens) > 1 and all(tok in title for tok in tokens):
+        elif tokens and all(tok in title for tok in tokens):
             token_matches.append(dlg)
     return exact_matches + token_matches
 
@@ -2644,7 +2676,7 @@ async def _run_private_chat_search(
     )
 
     try:
-        all_private_dialogs = await tm.list_private_dialogs(limit=500)
+        all_private_dialogs = await tm.list_private_dialogs(limit=None)
     except TelethonNotAuthorizedError as e:
         await state.clear()
         text = f"🟡 {html.escape(str(e))}"
