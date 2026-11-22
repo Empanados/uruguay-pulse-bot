@@ -61,6 +61,7 @@ from src.bot_views import (
     _truncate_btn_text,
     build_batch_sync_report_parts as _views_build_batch_sync_report_parts,
     build_chat_list_view,
+    build_chats_menu_view,
     build_code_keypad_keyboard,
     build_code_keypad_text,
     build_digest_models_view as _views_build_digest_models_view,
@@ -2260,6 +2261,20 @@ async def cb_menu_refresh(callback: CallbackQuery, state: FSMContext) -> None:
             reply_markup=build_main_menu_keyboard(chats),
         )
     await callback.answer()
+
+
+@router.callback_query(F.data == "menu:chats")
+async def cb_menu_chats(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await _safe_callback_answer(callback, "Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    chats = chat_store.list_chats()
+    text, kb = build_chats_menu_view(chats)
+    if callback.message:
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await _safe_callback_answer(callback)
 
 
 @router.callback_query(F.data.startswith("menu:list:"))

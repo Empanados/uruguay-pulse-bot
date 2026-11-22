@@ -577,15 +577,28 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertNotIn("menu:download", flat_callbacks)
                 self.assertFalse(any("Синхронизировать @uruguays" in t for t in flat_texts))
                 self.assertFalse(any("Выбрать чат для синхронизации" in t for t in flat_texts))
-                self.assertIn("menu:add", flat_callbacks)
-                self.assertIn("menu:list:public:0", flat_callbacks)
-                self.assertIn("menu:list:private:0", flat_callbacks)
-                self.assertIn("menu:remove", flat_callbacks)
+                self.assertIn("menu:chats", flat_callbacks)
+                self.assertIn("menu:digest", flat_callbacks)
                 self.assertIn("menu:settings", flat_callbacks)
                 self.assertIn("menu:refresh", flat_callbacks)
+                self.assertNotIn("menu:add", flat_callbacks)
+                self.assertNotIn("menu:add_private", flat_callbacks)
+                self.assertNotIn("menu:list:public:0", flat_callbacks)
+                self.assertNotIn("menu:list:private:0", flat_callbacks)
+                self.assertNotIn("menu:remove", flat_callbacks)
                 self.assertNotIn("menu:gdrive", flat_callbacks)
                 self.assertNotIn("menu:schedule", flat_callbacks)
                 self.assertNotIn("menu:auth", flat_callbacks)
+
+                chats_text, chats_kb = bot.build_chats_menu_view(chats)
+                chats_cbs = [btn.callback_data for row in chats_kb.inline_keyboard for btn in row]
+                self.assertIn("Управление чатами", chats_text)
+                self.assertIn("menu:list:public:0", chats_cbs)
+                self.assertIn("menu:list:private:0", chats_cbs)
+                self.assertIn("menu:add", chats_cbs)
+                self.assertIn("menu:add_private", chats_cbs)
+                self.assertIn("menu:remove", chats_cbs)
+                self.assertIn("menu:refresh", chats_cbs)
 
                 settings_gdrive = GoogleDriveManager(loaded)
                 settings_sched = ScheduleStore(loaded.SCHEDULE_CONFIG_PATH, loaded.BOT_TIMEZONE)
@@ -2583,7 +2596,10 @@ class PrivateChatsTests(unittest.TestCase):
 
         main_kb = bot.build_main_menu_keyboard(mixed_chats)
         main_cbs = [btn.callback_data for row in main_kb.inline_keyboard for btn in row]
-        self.assertIn("menu:add_private", main_cbs)
+        self.assertIn("menu:chats", main_cbs)
+        _, chats_kb = bot.build_chats_menu_view(mixed_chats)
+        chats_cbs = [btn.callback_data for row in chats_kb.inline_keyboard for btn in row]
+        self.assertIn("menu:add_private", chats_cbs)
 
         with tempfile.TemporaryDirectory() as tmp:
             storage = Path(tmp) / "storage"

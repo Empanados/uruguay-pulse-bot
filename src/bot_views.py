@@ -271,18 +271,26 @@ def build_chat_list_view(
     other_kind = "public" if is_private_view else "private"
     other_label = "🌐 Публичные чаты и каналы" if is_private_view else "🔒 Приватные чаты и каналы"
     kb_rows.append([InlineKeyboardButton(text=other_label, callback_data=f"menu:list:{other_kind}:0")])
-    kb_rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu:refresh")])
+    kb_rows.append(
+        [
+            InlineKeyboardButton(text="⬅️ К чатам", callback_data="menu:chats"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu:refresh"),
+        ]
+    )
     return "\n".join(body_lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
-def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
+def build_chats_menu_view(chats: List[Dict]) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит отдельный экран управления отслеживаемыми чатами и каналами."""
     pub_count = sum(1 for c in chats if not is_private_chat_entry(c))
     priv_count = sum(1 for c in chats if is_private_chat_entry(c))
-    rows: List[List[InlineKeyboardButton]] = []
-    if chats:
-        rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
-
-    rows.append(
+    text = (
+        "💬 <b>Управление чатами</b>\n\n"
+        f"Отслеживаемых источников: <b>{len(chats)}</b> "
+        f"(🌐 публичных: {pub_count}, 🔒 приватных: {priv_count})\n"
+        "Выберите действие:"
+    )
+    rows: List[List[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
                 text=f"🌐 Публичные ({pub_count})",
@@ -292,17 +300,27 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
                 text=f"🔒 Приватные ({priv_count})",
                 callback_data="menu:list:private:0",
             ),
-        ]
-    )
-    rows.append(
+        ],
         [
             InlineKeyboardButton(text="➕ Добавить публичный", callback_data="menu:add"),
             InlineKeyboardButton(text="🔒 Добавить приватный", callback_data="menu:add_private"),
-        ]
-    )
+        ],
+    ]
+    if chats:
+        rows.append([InlineKeyboardButton(text="🗑 Удалить чат", callback_data="menu:remove")])
+    rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu:refresh")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
+    rows: List[List[InlineKeyboardButton]] = []
+    if chats:
+        rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
+
+    chats_label = f"💬 Чаты ({len(chats)})" if chats else "💬 Чаты"
     rows.append(
         [
-            InlineKeyboardButton(text="🗑 Удалить чат", callback_data="menu:remove"),
+            InlineKeyboardButton(text=chats_label, callback_data="menu:chats"),
             InlineKeyboardButton(text="📰 Дайджест", callback_data="menu:digest"),
         ]
     )
