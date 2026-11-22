@@ -4254,7 +4254,9 @@ class DigestChannelTests(unittest.TestCase):
 
         asyncio.run(_run())
         self.assertEqual(len(sent_texts), 1)
-        self.assertEqual(sent_texts[0], "✏️ <b>Дополнительные инструкции для редактора дайджеста</b>")
+        self.assertIn("✏️ <b>Дополнительные инструкции для редактора дайджеста</b>", sent_texts[0])
+        self.assertIn("Отправьте текст инструкций ответным сообщением", sent_texts[0])
+        self.assertIn("/cancel", sent_texts[0])
 
 
 if __name__ == "__main__":

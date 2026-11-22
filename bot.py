@@ -4062,16 +4062,25 @@ async def cb_digest_clear_channel(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "digest:set_instructions")
 async def cb_digest_set_instructions(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
+        await _safe_callback_answer(callback, "Нет доступа", show_alert=True)
         return
     await state.set_state(BotStates.waiting_digest_instructions)
+    current = digest_store.load().custom_instructions
+    cur_block = (
+        f"\n\nТекущие инструкции:\n<i>{html.escape(current)}</i>"
+        if current
+        else "\n\n<i>Текущие инструкции не заданы.</i>"
+    )
     if callback.message:
         await send_safe_message(
             callback.message.bot,
             callback.message.chat.id,
-            "✏️ <b>Дополнительные инструкции для редактора дайджеста</b>",
+            "✏️ <b>Дополнительные инструкции для редактора дайджеста</b>\n\n"
+            "Отправьте текст инструкций ответным сообщением.\n"
+            "Чтобы очистить инструкции, отправьте <code>-</code>.\n"
+            f"Для отмены: /cancel{cur_block}",
         )
-    await callback.answer()
+    await _safe_callback_answer(callback)
 
 
 @router.callback_query(F.data == "digest:test")
