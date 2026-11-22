@@ -317,9 +317,147 @@ def _strip_redundant_category_prefix(text: str) -> str:
     return stripped
 
 
+_STOP_WORDS = frozenset(
+    {
+        "это",
+        "как",
+        "что",
+        "для",
+        "при",
+        "или",
+        "так",
+        "уже",
+        "ещё",
+        "еще",
+        "без",
+        "под",
+        "над",
+        "про",
+        "все",
+        "всё",
+        "было",
+        "будет",
+        "быть",
+        "можно",
+        "нужно",
+        "также",
+        "только",
+        "после",
+        "через",
+        "очень",
+        "более",
+        "менее",
+        "чате",
+        "чата",
+        "канале",
+        "участники",
+        "обсуждали",
+        "сообщили",
+        "уругвай",
+        "уругвая",
+        "уругвае",
+        "монтевидео",
+    }
+)
+_WORD_TOKEN_RE = re.compile(r"[a-zа-яё0-9]{3,}", re.IGNORECASE)
+
+
+def _significant_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in _WORD_TOKEN_RE.findall((text or "").lower())
+        if tok not in _STOP_WORDS
+    }
+
+
+def _items_lexically_similar(text_a: str, text_b: str) -> bool:
+    """Консервативный локальный фоллбэк похожести на случай отсутствия LLM-кластеров."""
+    ta = _significant_tokens(text_a)
+    tb = _significant_tokens(text_b)
+    if len(ta) < 4 or len(tb) < 4:
+        return False
+    inter = ta & tb
+    if len(inter) < 4:
+        return False
+    jaccard = len(inter) / len(ta | tb)
+    overlap = len(inter) / min(len(ta), len(tb))
+    return jaccard >= 0.48 or overlap >= 0.68
+
+
+def _iter_ordered_category_items(
+    verified_sources: Sequence[VerifiedSourceDigest],
+) -> List[Tuple[str, VerifiedSourceDigest, VerifiedItem]]:
+    """Возвращает упорядоченный список (category, src, item) для детерминированной индексации I1..IN."""
+    by_category: Dict[str, List[Tuple[VerifiedSourceDigest, VerifiedItem]]] = {}
+    for src in verified_sources:
+        if not src.items:
+            continue
+        for item in src.items:
+            cat = _normalize_category(item.category, text=item.text)
+            by_category.setdefault(cat, []).append((src, item))
+
+    ordered_all: List[Tuple[str, VerifiedSourceDigest, VerifiedItem]] = []
+    for cat_key, _, _ in DIGEST_CATEGORIES:
+        entries = by_category.get(cat_key)
+        if not entries:
+            continue
+        entries_sorted = sorted(
+            entries,
+            key=lambda pair: (
+                _source_family_key(pair[0].username),
+                0 if pair[0].is_channel else 1,
+                pair[0].username,
+            ),
+        )
+        for src, item in entries_sorted:
+            ordered_all.append((cat_key, src, item))
+    return ordered_all
+
+
+def build_dedup_prompt_items(
+    verified_sources: Sequence[VerifiedSourceDigest],
+) -> List[Dict[str, Any]]:
+    """Формирует компактный список верифицированных тезисов I1..IN для второго прохода склейки."""
+    ordered = _iter_ordered_category_items(verified_sources)
+    result: List[Dict[str, Any]] = []
+    for idx, (cat_key, src, item) in enumerate(ordered, start=1):
+        cleaned = _strip_redundant_category_prefix(item.text)
+        result.append(
+            {
+                "id": f"I{idx}",
+                "category": cat_key,
+                "source_key": src.username,
+                "source_title": src.title,
+                "text": cleaned,
+            }
+        )
+    return result
+
+
+def _merge_source_citations(
+    src_entries: Sequence[Tuple[VerifiedSourceDigest, List[Tuple[int, str]]]],
+) -> List[Tuple[str, List[Tuple[int, str]]]]:
+    """Группирует ссылки по источникам без дублирования названий и message_id."""
+    by_user: Dict[str, Tuple[str, List[Tuple[int, str]], set[int]]] = {}
+    order: List[str] = []
+    for src, cits in src_entries:
+        if src.username not in by_user:
+            by_user[src.username] = (src.title, [], set())
+            order.append(src.username)
+        _, cit_list, seen_ids = by_user[src.username]
+        for mid, url in cits:
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                cit_list.append((mid, url))
+    return [(by_user[u][0], by_user[u][1]) for u in order if by_user[u][1]]
+
+
 def _render_category_block_lines(
     category_key: str,
     entries: Sequence[Tuple[VerifiedSourceDigest, VerifiedItem]],
+    *,
+    dedup_clusters: Optional[Sequence[Dict[str, Any]]] = None,
+    id_by_item_obj: Optional[Dict[int, str]] = None,
 ) -> Tuple[str, List[str]]:
     emoji, cat_title = _CATEGORY_META.get(category_key, ("📌", "Другое важное"))
     header = f"{emoji} <b>{html.escape(cat_title)}</b>"
@@ -334,21 +472,75 @@ def _render_category_block_lines(
         ),
     )
 
-    # Лёгкая кросс-источниковая дедупликация: одинаковый тезис из канала и его чата склеиваем со ссылками обоих
-    merged: List[Tuple[str, List[Tuple[str, List[Tuple[int, str]]]]]] = []
-    seen_index: Dict[str, int] = {}
+    id_to_pair: Dict[str, Tuple[VerifiedSourceDigest, VerifiedItem]] = {}
+    if id_by_item_obj is not None:
+        for src, item in ordered:
+            iid = id_by_item_obj.get(id(item))
+            if iid:
+                id_to_pair[iid] = (src, item)
+
+    # 1. Применяем LLM-кластеры дублей (если переданы), проверяя валидность ID внутри этой рубрики
+    merged_groups: List[Tuple[str, List[Tuple[VerifiedSourceDigest, List[Tuple[int, str]]]]]] = []
+    consumed_ids: set[int] = set()
+
+    if dedup_clusters and id_to_pair:
+        for cluster in dedup_clusters:
+            if not isinstance(cluster, dict):
+                continue
+            raw_ids = cluster.get("item_ids")
+            if not isinstance(raw_ids, list):
+                continue
+            picked: List[Tuple[VerifiedSourceDigest, VerifiedItem]] = []
+            for raw_id in raw_ids:
+                iid = str(raw_id or "").strip().upper()
+                pair = id_to_pair.get(iid)
+                if pair is None or id(pair[1]) in consumed_ids:
+                    continue
+                picked.append(pair)
+            if len(picked) < 2:
+                continue
+            for _, it in picked:
+                consumed_ids.add(id(it))
+            raw_merged = _clean_item_text(str(cluster.get("merged_text") or ""))
+            merged_text = _strip_redundant_category_prefix(raw_merged)
+            if not merged_text:
+                merged_text = max(
+                    (_strip_redundant_category_prefix(it.text) for _, it in picked),
+                    key=len,
+                )
+            merged_groups.append(
+                (merged_text, [(s, list(it.citations)) for s, it in picked])
+            )
+
+    # 2. Все оставшиеся пункты доклеиваем точным/лексическим фоллбэком (если это дубль с другим источником)
     for src, item in ordered:
+        if id(item) in consumed_ids:
+            continue
         cleaned_text = _strip_redundant_category_prefix(item.text)
         norm_key = re.sub(r"\s+", " ", cleaned_text.strip().lower())
-        if norm_key in seen_index:
-            merged[seen_index[norm_key]][1].append((src.title, item.citations))
+        matched_idx: Optional[int] = None
+        for idx, (existing_text, existing_srcs) in enumerate(merged_groups):
+            existing_norm = re.sub(r"\s+", " ", existing_text.strip().lower())
+            if norm_key == existing_norm:
+                matched_idx = idx
+                break
+            if any(s.username != src.username for s, _ in existing_srcs) and _items_lexically_similar(
+                cleaned_text, existing_text
+            ):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            ex_text, ex_srcs = merged_groups[matched_idx]
+            best_text = ex_text if len(ex_text) >= len(cleaned_text) else cleaned_text
+            ex_srcs.append((src, list(item.citations)))
+            merged_groups[matched_idx] = (best_text, ex_srcs)
         else:
-            seen_index[norm_key] = len(merged)
-            merged.append((cleaned_text, [(src.title, item.citations)]))
+            merged_groups.append((cleaned_text, [(src, list(item.citations))]))
 
     bullet_lines: List[str] = []
     cite_num = 1
-    for item_text, src_cites in merged:
+    for item_text, raw_src_cites in merged_groups:
+        src_cites = _merge_source_citations(raw_src_cites)
         body_html = _format_item_html(item_text)
         source_refs: List[str] = []
         for src_title, citations in src_cites:
@@ -373,6 +565,7 @@ def render_digest_messages(
     dry_run: bool = False,
     max_len: int = TELEGRAM_MAX_POST_LEN,
     group_by_topic: bool = True,
+    dedup_clusters: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[str]:
     """
     Собирает готовые Telegram HTML-сообщения.
@@ -408,15 +601,22 @@ def render_digest_messages(
 
     raw_sections: List[Tuple[str, List[str]]] = []
     if group_by_topic:
+        ordered_all = _iter_ordered_category_items(active_sources)
+        id_by_item_obj = {id(it): f"I{idx}" for idx, (_, _, it) in enumerate(ordered_all, start=1)}
         by_category: Dict[str, List[Tuple[VerifiedSourceDigest, VerifiedItem]]] = {}
-        for src in active_sources:
-            for item in src.items:
-                cat = _normalize_category(item.category, text=item.text)
-                by_category.setdefault(cat, []).append((src, item))
+        for cat, src, item in ordered_all:
+            by_category.setdefault(cat, []).append((src, item))
         for cat_key, _, _ in DIGEST_CATEGORIES:
             entries = by_category.get(cat_key)
             if entries:
-                raw_sections.append(_render_category_block_lines(cat_key, entries))
+                raw_sections.append(
+                    _render_category_block_lines(
+                        cat_key,
+                        entries,
+                        dedup_clusters=dedup_clusters,
+                        id_by_item_obj=id_by_item_obj,
+                    )
+                )
     else:
         for src in active_sources:
             raw_sections.append(_render_source_block_lines(src))

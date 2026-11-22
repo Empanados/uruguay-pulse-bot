@@ -89,7 +89,7 @@ from src.chat_store import (
 from src.config import BotConfig, config as default_config
 from src.digest_llm import DigestApiError, DigestNotConfiguredError, GeminiDigestClient
 from src.digest_prep import prepare_public_digest_input
-from src.digest_render import render_digest_messages, verify_digest_sources
+from src.digest_render import build_dedup_prompt_items, render_digest_messages, verify_digest_sources
 from src.digest_store import DigestSettings, DigestStore
 from src.gdrive_client import (
     GDocsApiDisabledError,
@@ -1020,12 +1020,24 @@ async def perform_digest_generation(
         primary_model=model_chain[0],
         fallback_models=model_chain[1:],
     )
+    dedup_clusters: Optional[List[Dict[str, Any]]] = None
     try:
         gen = await client.generate_digest(
             prepared.sources,
             custom_instructions=dcfg.custom_instructions,
             inter_batch_delay_seconds=13.0 if owns_client else 0.0,
         )
+        verified = verify_digest_sources(gen.raw_sources, prepared.sources)
+        dedup_input = build_dedup_prompt_items(verified)
+        if len(dedup_input) >= 2 and len({str(x.get("source_key") or "") for x in dedup_input}) >= 2:
+            try:
+                dedup_clusters, _dedup_model, d_in, d_out = await client.deduplicate_items(dedup_input)
+                gen.input_tokens += d_in
+                gen.output_tokens += d_out
+                gen.api_calls += 1
+            except Exception as dedup_exc:
+                logger.warning("Умная склейка дублей пропущена (%s) — использую локальный фоллбэк.", dedup_exc)
+                dedup_clusters = None
     except Exception as exc:
         err_msg = format_telethon_error(exc)
         logger.warning("Ошибка генерации дайджеста: %s", err_msg)
@@ -1047,7 +1059,6 @@ async def perform_digest_generation(
         if owns_client:
             await client.close()
 
-    verified = verify_digest_sources(gen.raw_sources, prepared.sources)
     dropped_unverified = sum(v.dropped_unverified_count for v in verified)
     active_verified = [v for v in verified if v.items]
     total_items = sum(len(v.items) for v in active_verified)
@@ -1060,6 +1071,7 @@ async def perform_digest_generation(
         timezone_name=scfg.timezone,
         channel_title=dcfg.target_channel_title or "Пульс Уругвая · Сводки",
         dry_run=dry_run,
+        dedup_clusters=dedup_clusters,
     )
 
     if not rendered_parts:
@@ -4053,17 +4065,11 @@ async def cb_digest_set_instructions(callback: CallbackQuery, state: FSMContext)
         await callback.answer("Нет доступа", show_alert=True)
         return
     await state.set_state(BotStates.waiting_digest_instructions)
-    current = digest_store.load().custom_instructions
-    cur_block = f"\n\nТекущие инструкции:\n<i>{html.escape(current)}</i>" if current else ""
     if callback.message:
         await send_safe_message(
             callback.message.bot,
             callback.message.chat.id,
-            "✏️ <b>Дополнительные инструкции для редактора дайджеста</b>\n\n"
-            "Например: <i>«Выделяй курсы валют, изменения законов, аренду и важные объявления в Монтевидео. "
-            "Игнорируй споры и мемы.»</i>\n"
-            "Чтобы очистить инструкции, отправьте <code>-</code>.\n"
-            f"Для отмены: /cancel{cur_block}",
+            "✏️ <b>Дополнительные инструкции для редактора дайджеста</b>",
         )
     await callback.answer()
 

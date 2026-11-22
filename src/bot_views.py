@@ -750,10 +750,7 @@ def build_digest_panel_view(
         f"• Фильтр рекламы: <b>{ads_line}</b>",
     ]
     if dcfg.custom_instructions:
-        preview_instr = html.escape(dcfg.custom_instructions[:120])
-        if len(dcfg.custom_instructions) > 120:
-            preview_instr += "…"
-        lines.append(f"• Доп. инструкции: <i>{preview_instr}</i>")
+        lines.append(f"• Доп. инструкции: <i>{html.escape(dcfg.custom_instructions)}</i>")
 
     if dcfg.last_run_at:
         try:

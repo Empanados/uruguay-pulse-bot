@@ -4058,6 +4058,204 @@ class DigestChannelTests(unittest.TestCase):
             "Жильё в Поситос подорожало на 5%.",
         )
 
+    def test_smart_cross_source_deduplication_llm_and_lexical_fallback(self) -> None:
+        from src.digest_llm import GeminiDigestClient
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_render import build_dedup_prompt_items, render_digest_messages, verify_digest_sources
+
+        src1 = PreparedSource(
+            username="uru_news",
+            title="Новости Уругвая",
+            chat_type="public_channel",
+            is_channel=True,
+            total_new_messages=2,
+            kept_messages=2,
+            max_msg_id=102,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 101, "uru_news", "https://t.me/uru_news/101", "A", "2026-11-22 10:00", 1_795_340_000, "BPS"),
+                "M2": IndexedMessage("M2", 102, "uru_news", "https://t.me/uru_news/102", "A", "2026-11-22 11:00", 1_795_343_600, "Bus"),
+            },
+        )
+        src2 = PreparedSource(
+            username="uruguays_chat",
+            title="Уругвай Чат",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=5,
+            kept_messages=1,
+            max_msg_id=501,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 501, "uruguays_chat", "https://t.me/uruguays_chat/501", "Bob", "2026-11-22 12:00", 1_795_347_200, "BPS"),
+            },
+        )
+
+        # Перефразы одной и той же новости в двух разных источниках + 1 уникальная новость в другой рубрике
+        raw_llm = [
+            {
+                "source_key": "uru_news",
+                "items": [
+                    {
+                        "text": "На выборах BPS участки открыты с 8:00, за неявку предусмотрен штраф.",
+                        "category": "docs_laws",
+                        "source_ids": ["M1"],
+                    },
+                    {
+                        "text": "Автобусы № 121 сменили маршрут на улице 18 de Julio.",
+                        "category": "general",
+                        "source_ids": ["M2"],
+                    },
+                ],
+            },
+            {
+                "source_key": "uruguays_chat",
+                "items": [
+                    {
+                        "text": "Голосование в BPS проходит с 8 утра; оправдать отсутствие можно до 21 января 2027 года.",
+                        "category": "docs_laws",
+                        "source_ids": ["M1"],
+                    }
+                ],
+            },
+        ]
+
+        verified = verify_digest_sources(raw_llm, [src1, src2])
+        dedup_items = build_dedup_prompt_items(verified)
+        self.assertEqual(len(dedup_items), 3)
+
+        # 1. Склейка через GeminiDigestClient.deduplicate_items (одиночный пункт I3 не возвращён -> должен сохраниться)
+        docs_ids = [x["id"] for x in dedup_items if x["category"] == "docs_laws"]
+        self.assertEqual(len(docs_ids), 2)
+
+        async def fake_dedup_request(model: str, payload: dict) -> tuple[int, str]:
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "clusters": [
+                                                    {
+                                                        "item_ids": docs_ids,
+                                                        "merged_text": "Выборы BPS проходят с 8:00; за неявку предусмотрен штраф, оправдаться можно до 21 января 2027 года.",
+                                                    }
+                                                ]
+                                            },
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 40},
+                }
+            )
+
+        client = GeminiDigestClient("fake-key", max_retries=0, request_fn=fake_dedup_request)
+        clusters, used_model, in_t, out_t = asyncio.run(client.deduplicate_items(dedup_items))
+        self.assertTrue(used_model)
+        self.assertEqual((in_t, out_t), (120, 40))
+
+        posts = render_digest_messages(
+            verified,
+            total_public_sources=2,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            timezone_name="America/Montevideo",
+            channel_title="Пульс Уругвая",
+            dedup_clusters=clusters,
+        )
+        self.assertEqual(len(posts), 1)
+        out = posts[0]
+        # Объединённый тезис содержит обе ссылки (и канал, и чат), а уникальная новость про автобус сохранена
+        self.assertEqual(out.count("оправдаться можно до 21 января 2027 года"), 1)
+        self.assertIn('href="https://t.me/uru_news/101"', out)
+        self.assertIn('href="https://t.me/uruguays_chat/501"', out)
+        self.assertIn("Автобусы № 121 сменили маршрут", out)
+        self.assertIn('href="https://t.me/uru_news/102"', out)
+
+        # 2. Локальный лексический фоллбэк без LLM (dedup_clusters=None)
+        raw_lex = [
+            {
+                "source_key": "uru_news",
+                "items": [
+                    {
+                        "text": "Переводчик документов присяжный принимает заказы в Монтевидео, стоимость 25 USD за страницу.",
+                        "category": "services",
+                        "source_ids": ["M1"],
+                    }
+                ],
+            },
+            {
+                "source_key": "uruguays_chat",
+                "items": [
+                    {
+                        "text": "Присяжный переводчик документов в Монтевидео принимает заказы, 25 USD за страницу.",
+                        "category": "services",
+                        "source_ids": ["M1"],
+                    }
+                ],
+            },
+        ]
+        ver_lex = verify_digest_sources(raw_lex, [src1, src2])
+        posts_lex = render_digest_messages(
+            ver_lex,
+            total_public_sources=2,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            timezone_name="America/Montevideo",
+            channel_title="Пульс Уругвая",
+            dedup_clusters=None,
+        )
+        self.assertEqual(posts_lex[0].lower().count("переводчик"), 1)
+        self.assertIn('href="https://t.me/uru_news/101"', posts_lex[0])
+        self.assertIn('href="https://t.me/uruguays_chat/501"', posts_lex[0])
+
+    def test_digest_custom_instructions_display_and_prompt(self) -> None:
+        from unittest.mock import AsyncMock
+        from src.digest_store import DigestSettings
+        from src.scheduler import ScheduleSettings
+
+        long_instr = (
+            "Выделяй курсы валют, изменения законов, аренду и важные объявления в Монтевидео, "
+            "а также новости про ВНЖ, банки, налоги, транспорт и важные мероприятия для экспатов."
+        )
+        self.assertGreater(len(long_instr), 120)
+        dcfg = DigestSettings(custom_instructions=long_instr)
+        scfg = ScheduleSettings()
+        panel_text, _ = bot.build_digest_panel_view(dcfg, scfg, [], bot_cfg=bot.cfg)
+        self.assertIn(long_instr, panel_text)
+        self.assertNotIn("…", panel_text)
+
+        sent_texts = []
+
+        async def _run() -> None:
+            fake_msg = SimpleNamespace(bot=object(), chat=SimpleNamespace(id=111))
+            fake_cb = SimpleNamespace(
+                from_user=SimpleNamespace(id=111),
+                message=fake_msg,
+                answer=AsyncMock(),
+            )
+            fake_state = SimpleNamespace(set_state=AsyncMock())
+            with patch.object(bot, "is_user_allowed", return_value=True), patch.object(
+                bot,
+                "send_safe_message",
+                AsyncMock(side_effect=lambda _b, _cid, txt, **kw: sent_texts.append(txt)),
+            ):
+                await bot.cb_digest_set_instructions(fake_cb, fake_state)
+
+        asyncio.run(_run())
+        self.assertEqual(len(sent_texts), 1)
+        self.assertEqual(sent_texts[0], "✏️ <b>Дополнительные инструкции для редактора дайджеста</b>")
+
 
 if __name__ == "__main__":
     unittest.main()
