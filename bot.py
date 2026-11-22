@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
