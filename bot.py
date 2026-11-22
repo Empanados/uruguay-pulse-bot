@@ -380,6 +380,159 @@ def _format_digest_status_short(
     return f"⏸ выключен ({target})"
 
 
+def _is_channel_entry(entry: Dict[str, Any]) -> bool:
+    """Возвращает True для Telegram-каналов (public_channel / private_channel) и False для чатов/групп."""
+    ct = str(entry.get("chat_type") or "").strip().lower()
+    return "channel" in ct and "group" not in ct
+
+
+def _parse_iso_datetime_utc(raw: Optional[str]) -> Optional[datetime]:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        if len(cleaned) == 10 and cleaned[4] == "-" and cleaned[7] == "-":
+            dt = datetime.fromisoformat(cleaned).replace(tzinfo=timezone.utc)
+            return dt
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _format_last_general_sync_line(
+    chats: Sequence[Dict[str, Any]],
+    sched_cfg: ScheduleSettings,
+) -> str:
+    """Определяет время последней общей синхронизации по расписанию и архивам чатов."""
+    candidates: List[datetime] = []
+    sched_dt = _parse_iso_datetime_utc(sched_cfg.last_run_at)
+    if sched_dt is not None:
+        candidates.append(sched_dt)
+    for item in chats:
+        chat_dt = _parse_iso_datetime_utc(item.get("last_sync_at"))
+        if chat_dt is not None:
+            candidates.append(chat_dt)
+    if not candidates:
+        return "ещё не выполнялась"
+    latest_utc = max(candidates)
+    try:
+        tz = ZoneInfo(sched_cfg.timezone)
+    except Exception:
+        tz = timezone.utc
+    local_dt = latest_utc.astimezone(tz)
+    return f"{local_dt.strftime('%d.%m.%Y %H:%M')} ({html.escape(sched_cfg.timezone)})"
+
+
+def _format_chat_list_entry_line(idx: int, item: Dict[str, Any]) -> str:
+    uname = html.escape(str(item.get("username") or ""))
+    title = html.escape(str(item.get("title") or ""))
+    total = item.get("total_messages")
+    last_sync = item.get("last_sync_at")
+    if total is not None:
+        sync_day = str(last_sync)[:10] if last_sync else ""
+        date_note = f", обн. {sync_day}" if sync_day else ""
+        stats_part = f" ({int(total):,} сообщ.{date_note})".replace(",", " ")
+    else:
+        stats_part = " (ещё не выгружен)"
+    if is_private_chat_entry(item):
+        priv_label = title or uname
+        return f"{idx}. 🔒 {priv_label}{stats_part}"
+    title_part = f" — {title}" if title else ""
+    return f"{idx}. @{uname}{title_part}{stats_part}"
+
+
+def build_chat_list_view(
+    chats: List[Dict[str, Any]],
+    kind: str,
+    *,
+    page: int = 0,
+    max_chars: int = 3500,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """
+    Строит экран со списком только публичных ('public') или только приватных ('private')
+    отслеживаемых источников, разделённым на заголовки 'Каналы' и 'Чаты' с пагинацией.
+    """
+    is_private_view = str(kind).strip().lower() == "private"
+    subset = [c for c in chats if is_private_chat_entry(c) == is_private_view]
+    channels = [c for c in subset if _is_channel_entry(c)]
+    group_chats = [c for c in subset if not _is_channel_entry(c)]
+
+    header_title = (
+        f"🔒 <b>Приватные чаты и каналы ({len(subset)})</b>"
+        if is_private_view
+        else f"🌐 <b>Публичные чаты и каналы ({len(subset)})</b>"
+    )
+
+    lines_with_sections: List[str] = []
+    lines_with_sections.append(f"📢 <b>Каналы ({len(channels)}):</b>")
+    if channels:
+        for idx, item in enumerate(channels, start=1):
+            lines_with_sections.append(_format_chat_list_entry_line(idx, item))
+    else:
+        lines_with_sections.append("<i>— нет —</i>")
+
+    lines_with_sections.append("")
+    lines_with_sections.append(f"💬 <b>Чаты ({len(group_chats)}):</b>")
+    if group_chats:
+        for idx, item in enumerate(group_chats, start=1):
+            lines_with_sections.append(_format_chat_list_entry_line(idx, item))
+    else:
+        lines_with_sections.append("<i>— нет —</i>")
+
+    # Разбиваем на страницы с учётом лимита Telegram 4096 символов
+    pages: List[List[str]] = []
+    cur_page: List[str] = []
+    cur_len = len(header_title) + 40
+    for line in lines_with_sections:
+        add_len = len(line) + 1
+        if cur_page and cur_len + add_len > max_chars:
+            pages.append(cur_page)
+            cur_page = [line]
+            cur_len = len(header_title) + 40 + add_len
+        else:
+            cur_page.append(line)
+            cur_len += add_len
+    if cur_page:
+        pages.append(cur_page)
+    if not pages:
+        pages = [[]]
+
+    total_pages = len(pages)
+    safe_page = max(0, min(int(page), total_pages - 1))
+    page_note = f" · стр. {safe_page + 1}/{total_pages}" if total_pages > 1 else ""
+    body_lines = [f"{header_title}{page_note}", "", *pages[safe_page]]
+
+    kb_rows: List[List[InlineKeyboardButton]] = []
+    if total_pages > 1:
+        nav_row: List[InlineKeyboardButton] = []
+        kind_key = "private" if is_private_view else "public"
+        if safe_page > 0:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="⬅️ Назад",
+                    callback_data=f"menu:list:{kind_key}:{safe_page - 1}",
+                )
+            )
+        if safe_page + 1 < total_pages:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="Вперёд ➡️",
+                    callback_data=f"menu:list:{kind_key}:{safe_page + 1}",
+                )
+            )
+        if nav_row:
+            kb_rows.append(nav_row)
+
+    other_kind = "public" if is_private_view else "private"
+    other_label = "🌐 Публичные чаты и каналы" if is_private_view else "🔒 Приватные чаты и каналы"
+    kb_rows.append([InlineKeyboardButton(text=other_label, callback_data=f"menu:list:{other_kind}:0")])
+    kb_rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu:refresh")])
+    return "\n".join(body_lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
 def build_main_menu_text(
     chats: List[Dict],
     mgr: TelethonManager,
@@ -415,6 +568,10 @@ def build_main_menu_text(
     sched_line = f"⏰ <b>Автовыгрузка:</b> {html.escape(format_schedule_line(sched_cfg))}"
     digest_cfg = active_digest.load()
     digest_line = f"📰 <b>Дайджест в канал:</b> {_format_digest_status_short(digest_cfg)}"
+    last_sync_line = f"🕒 <b>Последняя общая синхронизация:</b> {_format_last_general_sync_line(chats, sched_cfg)}"
+
+    pub_count = sum(1 for c in chats if not is_private_chat_entry(c))
+    priv_count = sum(1 for c in chats if is_private_chat_entry(c))
 
     lines = [
         "📚 <b>Telegram → Google Drive (NotebookLM) Экспортёр</b>",
@@ -423,64 +580,46 @@ def build_main_menu_text(
         gd_line,
         sched_line,
         digest_line,
+        last_sync_line,
+        f"📋 <b>Отслеживаемые источники:</b> {len(chats)} (🌐 публичных: {pub_count}, 🔒 приватных: {priv_count})",
     ]
     if is_sync_busy():
         busy_desc = html.escape(_active_sync_label or "выгрузка чатов")
         lines.append(f"⏳ <b>Сейчас выполняется:</b> {busy_desc}")
+
     lines.extend(
         [
             "",
-            f"📋 <b>Отслеживаемые чаты ({len(chats)}):</b>",
+            "💡 Выгружается только текст (без медиа) в <code>.md</code> + live Google Документ для NotebookLM. "
+            "Файлы сохраняются на Google Диске, в чат приходит отчёт.",
         ]
     )
-    footer_lines = [
-        "",
-        "💡 Выгружается только текст (без медиа) в <code>.md</code> + live Google Документ для NotebookLM. "
-        "Файлы сохраняются на Google Диске, в чат приходит отчёт.",
-    ]
-    max_menu_chars = 3700
-    reserved_len = sum(len(x) + 1 for x in lines) + sum(len(x) + 1 for x in footer_lines) + 80
-
-    if not chats:
-        lines.append("<i>Список пуст. Добавьте публичный @username или выберите приватный чат кнопками ниже.</i>")
-    else:
-        shown = 0
-        used_len = reserved_len
-        for idx, item in enumerate(chats, start=1):
-            uname = html.escape(item["username"])
-            title = html.escape(str(item.get("title") or ""))
-            total = item.get("total_messages")
-            last_sync = item.get("last_sync_at")
-            if total is not None:
-                sync_day = str(last_sync)[:10] if last_sync else ""
-                date_note = f", обн. {sync_day}" if sync_day else ""
-                stats_part = f" ({total:,} сообщ.{date_note})".replace(",", " ")
-            else:
-                stats_part = " (ещё не выгружен)"
-            if is_private_chat_entry(item):
-                priv_label = title or uname
-                row_line = f"{idx}. 🔒 {priv_label}{stats_part}"
-            else:
-                title_part = f" — {title}" if title else ""
-                row_line = f"{idx}. @{uname}{title_part}{stats_part}"
-
-            if shown > 0 and used_len + len(row_line) + 1 > max_menu_chars:
-                remaining = len(chats) - shown
-                lines.append(f"<i>… и ещё {remaining} чат(ов) (всего {len(chats)}).</i>")
-                break
-            lines.append(row_line)
-            used_len += len(row_line) + 1
-            shown += 1
-
-    lines.extend(footer_lines)
     return "\n".join(lines)
 
 
 def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
+    pub_count = sum(1 for c in chats if not is_private_chat_entry(c))
+    priv_count = sum(1 for c in chats if is_private_chat_entry(c))
     rows: List[List[InlineKeyboardButton]] = []
     if chats:
         rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
 
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"🌐 Публичные чаты и каналы ({pub_count})",
+                callback_data="menu:list:public:0",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"🔒 Приватные чаты и каналы ({priv_count})",
+                callback_data="menu:list:private:0",
+            )
+        ]
+    )
     rows.append(
         [
             InlineKeyboardButton(text="➕ Публичный чат", callback_data="menu:add"),
@@ -3203,6 +3342,26 @@ async def cb_menu_refresh(callback: CallbackQuery, state: FSMContext) -> None:
             build_main_menu_text(chats, telethon_mgr),
             reply_markup=build_main_menu_keyboard(chats),
         )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("menu:list:"))
+async def cb_menu_chat_list(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    parts = (callback.data or "").split(":")
+    kind = parts[2] if len(parts) >= 3 and parts[2] in ("public", "private") else "public"
+    try:
+        page = int(parts[3]) if len(parts) >= 4 else 0
+    except ValueError:
+        page = 0
+
+    chats = chat_store.list_chats()
+    text, kb = build_chat_list_view(chats, kind, page=page)
+    if callback.message:
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
     await callback.answer()
 
 

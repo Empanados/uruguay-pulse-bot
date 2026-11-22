@@ -541,10 +541,27 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertEqual(len(called), 1)
 
                 mgr = TelethonManager(loaded)
-                chats = [{"username": "uruguays", "title": "Уругвай", "total_messages": 120, "last_sync_at": "2026-11-13"}]
+                chats = [
+                    {
+                        "username": "uruguays",
+                        "title": "Уругвай",
+                        "chat_type": "public_channel",
+                        "total_messages": 120,
+                        "last_sync_at": "2026-11-13T15:00:00+00:00",
+                    }
+                ]
                 text = bot.build_main_menu_text(chats, mgr)
-                self.assertIn("@uruguays", text)
-                self.assertIn("Уругвай", text)
+                self.assertIn("Последняя общая синхронизация", text)
+                self.assertIn("публичных: 1", text)
+                self.assertNotIn("@uruguays", text)
+
+                pub_text, pub_kb = bot.build_chat_list_view(chats, "public")
+                self.assertIn("Каналы (1)", pub_text)
+                self.assertIn("Чаты (0)", pub_text)
+                self.assertIn("@uruguays", pub_text)
+                self.assertIn("Уругвай", pub_text)
+                pub_cbs = [btn.callback_data for row in pub_kb.inline_keyboard for btn in row]
+                self.assertIn("menu:refresh", pub_cbs)
 
                 empty_kb = bot.build_main_menu_keyboard([])
                 empty_cbs = [btn.callback_data for row in empty_kb.inline_keyboard for btn in row]
@@ -561,6 +578,8 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertFalse(any("Синхронизировать @uruguays" in t for t in flat_texts))
                 self.assertFalse(any("Выбрать чат для синхронизации" in t for t in flat_texts))
                 self.assertIn("menu:add", flat_callbacks)
+                self.assertIn("menu:list:public:0", flat_callbacks)
+                self.assertIn("menu:list:private:0", flat_callbacks)
                 self.assertIn("menu:remove", flat_callbacks)
                 self.assertIn("menu:settings", flat_callbacks)
                 self.assertIn("menu:refresh", flat_callbacks)
@@ -2572,8 +2591,18 @@ class PrivateChatsTests(unittest.TestCase):
             mgr = TelethonManager(cfg_local)
             gd = GoogleDriveManager(cfg_local)
             menu_text = bot.build_main_menu_text(mixed_chats, mgr, gdrive=gd)
-            self.assertIn("🔒 Закрытая группа Python", menu_text)
+            self.assertIn("публичных: 1, 🔒 приватных: 1", menu_text)
+            self.assertNotIn("@alpha", menu_text)
             self.assertNotIn("@priv_c_1", menu_text)
+
+            priv_text, priv_kb = bot.build_chat_list_view(mixed_chats, "private")
+            self.assertIn("Каналы", priv_text)
+            self.assertIn("Чаты", priv_text)
+            self.assertIn("🔒 Закрытая группа Python", priv_text)
+            self.assertNotIn("@priv_c_1", priv_text)
+            self.assertNotIn("@alpha", priv_text)
+            priv_cbs = [btn.callback_data for row in priv_kb.inline_keyboard for btn in row]
+            self.assertIn("menu:list:public:0", priv_cbs)
 
 
 class DigestChannelTests(unittest.TestCase):
@@ -3281,19 +3310,34 @@ class DigestChannelTests(unittest.TestCase):
             self.assertEqual(reverted.fixed_times, [])
             self.assertIn("Раз в 8 часов", format_schedule_line(reverted, now_utc=t_1800_utc))
 
-            # Проверка ограничения длины главного меню при большом числе чатов (50+ чатов)
+            # Проверка компактного главного меню и пагинации списков при большом числе чатов (80 чатов)
             many_chats = [
                 {
                     "username": f"uruguay_channel_{i:02d}",
                     "title": f"Очень длинное название канала номер {i}",
+                    "chat_type": "public_channel" if i % 2 == 0 else "public_supergroup",
                     "total_messages": 1000 + i,
                     "last_sync_at": "2026-11-22T12:00:00+00:00",
                 }
                 for i in range(1, 81)
             ]
-            long_menu = bot.build_main_menu_text(many_chats, bot.telethon_mgr)
-            self.assertLessEqual(len(long_menu), 3900)
-            self.assertIn("всего 80", long_menu)
+            long_menu = bot.build_main_menu_text(many_chats, bot.telethon_mgr, sched_store=store)
+            self.assertLessEqual(len(long_menu), 1500)
+            self.assertIn("Отслеживаемые источники:</b> 80", long_menu)
+            self.assertIn("22.11.2026", long_menu)
+            self.assertNotIn("uruguay_channel_01", long_menu)
+
+            page0_text, page0_kb = bot.build_chat_list_view(many_chats, "public", page=0)
+            self.assertLessEqual(len(page0_text), 3900)
+            self.assertIn("Каналы (40)", page0_text)
+            page0_cbs = [btn.callback_data for row in page0_kb.inline_keyboard for btn in row]
+            self.assertIn("menu:list:public:1", page0_cbs)
+
+            page1_text, page1_kb = bot.build_chat_list_view(many_chats, "public", page=1)
+            self.assertLessEqual(len(page1_text), 3900)
+            self.assertIn("Чаты (40)", page1_text + page0_text)
+            page1_cbs = [btn.callback_data for row in page1_kb.inline_keyboard for btn in row]
+            self.assertIn("menu:list:public:0", page1_cbs)
 
 
 if __name__ == "__main__":
