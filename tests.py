@@ -3281,6 +3281,20 @@ class DigestChannelTests(unittest.TestCase):
             self.assertEqual(reverted.fixed_times, [])
             self.assertIn("Раз в 8 часов", format_schedule_line(reverted, now_utc=t_1800_utc))
 
+            # Проверка ограничения длины главного меню при большом числе чатов (50+ чатов)
+            many_chats = [
+                {
+                    "username": f"uruguay_channel_{i:02d}",
+                    "title": f"Очень длинное название канала номер {i}",
+                    "total_messages": 1000 + i,
+                    "last_sync_at": "2026-11-22T12:00:00+00:00",
+                }
+                for i in range(1, 81)
+            ]
+            long_menu = bot.build_main_menu_text(many_chats, bot.telethon_mgr)
+            self.assertLessEqual(len(long_menu), 3900)
+            self.assertIn("всего 80", long_menu)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -433,9 +433,19 @@ def build_main_menu_text(
             f"📋 <b>Отслеживаемые чаты ({len(chats)}):</b>",
         ]
     )
+    footer_lines = [
+        "",
+        "💡 Выгружается только текст (без медиа) в <code>.md</code> + live Google Документ для NotebookLM. "
+        "Файлы сохраняются на Google Диске, в чат приходит отчёт.",
+    ]
+    max_menu_chars = 3700
+    reserved_len = sum(len(x) + 1 for x in lines) + sum(len(x) + 1 for x in footer_lines) + 80
+
     if not chats:
         lines.append("<i>Список пуст. Добавьте публичный @username или выберите приватный чат кнопками ниже.</i>")
     else:
+        shown = 0
+        used_len = reserved_len
         for idx, item in enumerate(chats, start=1):
             uname = html.escape(item["username"])
             title = html.escape(str(item.get("title") or ""))
@@ -449,18 +459,20 @@ def build_main_menu_text(
                 stats_part = " (ещё не выгружен)"
             if is_private_chat_entry(item):
                 priv_label = title or uname
-                lines.append(f"{idx}. 🔒 {priv_label}{stats_part}")
+                row_line = f"{idx}. 🔒 {priv_label}{stats_part}"
             else:
                 title_part = f" — {title}" if title else ""
-                lines.append(f"{idx}. @{uname}{title_part}{stats_part}")
+                row_line = f"{idx}. @{uname}{title_part}{stats_part}"
 
-    lines.extend(
-        [
-            "",
-            "💡 Выгружается только текст (без медиа) в <code>.md</code> + live Google Документ для NotebookLM. "
-            "Файлы сохраняются на Google Диске, в чат приходит отчёт.",
-        ]
-    )
+            if shown > 0 and used_len + len(row_line) + 1 > max_menu_chars:
+                remaining = len(chats) - shown
+                lines.append(f"<i>… и ещё {remaining} чат(ов) (всего {len(chats)}).</i>")
+                break
+            lines.append(row_line)
+            used_len += len(row_line) + 1
+            shown += 1
+
+    lines.extend(footer_lines)
     return "\n".join(lines)
 
 
