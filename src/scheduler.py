@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 MIN_INTERVAL_HOURS = 1
 MAX_INTERVAL_HOURS = 720  # 30 дней
-INTERVAL_PRESETS_HOURS: Tuple[int, ...] = (1, 2, 4, 6, 12, 24, 48, 168)
+INTERVAL_PRESETS_HOURS: Tuple[int, ...] = (1, 2, 4, 6, 8, 12, 24, 48, 168)
 DEFAULT_INTERVAL_HOURS = 24
 _INT_HOURS_RE = re.compile(r"^\s*(\d{1,4})\s*(?:ч(?:ас(?:а|ов)?)?|h(?:ours?)?)?\s*$", re.IGNORECASE)
 

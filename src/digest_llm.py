@@ -1,0 +1,522 @@
+import asyncio
+from dataclasses import dataclass, field
+import json
+import logging
+import re
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+
+import aiohttp
+
+from src.digest_prep import PreparedSource, estimate_tokens, pack_sources_into_batches
+
+logger = logging.getLogger(__name__)
+
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+FALLBACK_TRIGGER_STATUS_CODES = {404, 429, 500, 502, 503, 504}
+MAP_REDUCE_TOKEN_THRESHOLD = 85_000
+MAP_CHUNK_TARGET_TOKENS = 40_000
+
+
+class DigestNotConfiguredError(RuntimeError):
+    """Не задан GEMINI_API_KEY."""
+
+
+class DigestApiError(RuntimeError):
+    """Ошибка вызова Gemini Developer API."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+DIGEST_RESPONSE_SCHEMA: Dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "sources": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "source_key": {"type": "STRING"},
+                    "skip_reason": {"type": "STRING", "nullable": True},
+                    "items": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "text": {"type": "STRING"},
+                                "source_ids": {
+                                    "type": "ARRAY",
+                                    "items": {"type": "STRING"},
+                                },
+                            },
+                            "required": ["text", "source_ids"],
+                        },
+                    },
+                },
+                "required": ["source_key", "items"],
+            },
+        }
+    },
+    "required": ["sources"],
+}
+
+MAP_EXTRACTION_SCHEMA: Dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "facts": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "text": {"type": "STRING"},
+                    "source_ids": {
+                        "type": "ARRAY",
+                        "items": {"type": "STRING"},
+                    },
+                },
+                "required": ["text", "source_ids"],
+            },
+        }
+    },
+    "required": ["facts"],
+}
+
+
+@dataclass
+class DigestGenerationResult:
+    raw_sources: List[Dict[str, Any]] = field(default_factory=list)
+    models_used: List[str] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    api_calls: int = 0
+
+    @property
+    def primary_model_label(self) -> str:
+        seen: List[str] = []
+        for m in self.models_used:
+            if m and m not in seen:
+                seen.append(m)
+        return ", ".join(seen)
+
+
+def build_digest_system_instruction(custom_instructions: str = "") -> str:
+    base = (
+        "Ты — строгий, точный редактор новостного и аналитического дайджеста Telegram-каналов и чатов "
+        "(в стиле Google NotebookLM: строго по источникам, без домыслов и воды).\n\n"
+        "ЖЁСТКИЕ ПРАВИЛА:\n"
+        "1. ЯЗЫК: весь итоговый текст пиши СТРОГО НА РУССКОМ ЯЗЫКЕ, даже если исходные сообщения на испанском, "
+        "английском или другом языке. Сохраняй оригинальные имена собственные, названия ведомств, банков, сервисов "
+        "и географические названия там, где это важно для точности.\n"
+        "2. ЗАПРЕТ НА ГАЛЛЮЦИНАЦИИ (closed-world grounding): используй ТОЛЬКО факты, явно указанные в переданных "
+        "сообщениях. Запрещено додумывать причины, последствия, даты, цифры или привлекать внешние знания. "
+        "Если в источнике подробностей нет — не выдумывай их.\n"
+        "3. РАЗЛИЧАЙ КАНАЛ И ЧАТ:\n"
+        "   - Для источника типа КАНАЛ фиксируй конкретные новости, факты, цифры, даты, объявления и полезные материалы.\n"
+        "   - Для источника типа ЧАТ выделяй главные темы обсуждений: какой вопрос подняли, какой опыт или аргументы "
+        "привели участники, к какому выводу пришли (или что вопрос остался спорным). НИКОГДА не выдавай частную "
+        "реплику участника чата за официальную новость — используй формулировки «участники обсуждали…», "
+        "«по отзывам…», «мнения разделились…».\n"
+        "4. ОБЯЗАТЕЛЬНЫЕ ЦИТАТЫ (source_ids): каждый пункт в items ОБЯЗАН содержать от 1 до 4 точных тегов "
+        "сообщений (например, [\"M3\", \"M7\"]) из блока ИМЕННО ЭТОГО source_key. Запрещено выдумывать теги "
+        "или брать теги из другого источника. Не вставляй сами теги [M3] внутрь поля text.\n"
+        "5. ПЛОТНОСТЬ И СТРУКТУРА: для каждого источника сформируй от 1 до 5 (максимум 6) самых значимых пунктов. "
+        "Каждый пункт — 1–3 информативных предложения с конкретикой (цифры, места, сроки). Можно начинать пункт "
+        "с короткой жирной метки темы вида «**Тема:** ...».\n"
+        "6. ФИЛЬТР ШУМА И ПОВТОРОВ: если в источнике были только бытовой флуд, приветствия, реклама или "
+        "незначительные реплики — верни пустой список items: [] и короткую skip_reason. Если тема уже указана "
+        "в списке прошлого выпуска и новых существенных фактов нет — пропусти её; если появилось развитие — "
+        "начни с «Обновление: …».\n"
+        "7. ФОРМАТ ОТВЕТА: верни строго валидный JSON по заданной схеме для всех переданных source_key."
+    )
+    extra = (custom_instructions or "").strip()
+    if extra:
+        base += f"\n\nДОПОЛНИТЕЛЬНЫЕ ПОЖЕЛАНИЯ ВЛАДЕЛЬЦА КАНАЛА:\n{extra}"
+    return base
+
+
+def _build_map_system_instruction() -> str:
+    return (
+        "Ты извлекаешь ключевые факты и темы обсуждений из фрагмента Telegram-чата строго на русском языке.\n"
+        "Правила:\n"
+        "1. Никаких домыслов — только факты и тезисы, явно присутствующие в тексте.\n"
+        "2. Сохраняй конкретику (цифры, даты, названия, имена/ведомства) и различай новости vs мнения участников.\n"
+        "3. Для каждого извлечённого факта обязательно укажи точные теги исходных сообщений из этого фрагмента "
+        "в source_ids (например [\"M12\", \"M15\"]). Не выдумывай теги и не вставляй их внутрь text.\n"
+        "4. Верни 5–12 самых значимых фактов в формате строгого JSON."
+    )
+
+
+def _parse_json_response(raw_text: str) -> Dict[str, Any]:
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise DigestApiError("Gemini API вернул пустой ответ.")
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        # Попытка вырезать первый JSON-объект, если вокруг есть лишний текст
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if not match:
+            raise DigestApiError(f"Некорректный JSON от Gemini API: {exc}") from exc
+        try:
+            parsed = json.loads(match.group(0))
+        except json.JSONDecodeError as exc2:
+            raise DigestApiError(f"Некорректный JSON от Gemini API: {exc2}") from exc2
+    if not isinstance(parsed, dict):
+        raise DigestApiError("Ожидался JSON-объект от Gemini API.")
+    return parsed
+
+
+def _extract_text_and_usage(data: Dict[str, Any]) -> Tuple[str, int, int]:
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        block_reason = ""
+        prompt_fb = data.get("promptFeedback")
+        if isinstance(prompt_fb, dict) and prompt_fb.get("blockReason"):
+            block_reason = f" (blockReason={prompt_fb['blockReason']})"
+        raise DigestApiError(f"Gemini API не вернул кандидатов ответа{block_reason}.")
+
+    cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = cand0.get("content") if isinstance(cand0.get("content"), dict) else {}
+    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+    text_chunks = [
+        str(p.get("text"))
+        for p in parts
+        if isinstance(p, dict) and p.get("text") is not None and not p.get("thought")
+    ]
+    if not text_chunks:
+        text_chunks = [
+            str(p.get("text"))
+            for p in parts
+            if isinstance(p, dict) and p.get("text") is not None
+        ]
+    joined = "".join(text_chunks).strip()
+
+    usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+    in_tok = int(usage.get("promptTokenCount") or 0)
+    out_tok = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
+    return joined, in_tok, out_tok
+
+
+RequestFn = Callable[[str, Dict[str, Any]], Awaitable[Tuple[int, str]]]
+
+
+class GeminiDigestClient:
+    """Лёгкий async REST-клиент Gemini Developer API (на базе aiohttp, без сторонних SDK)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        primary_model: str = "gemini-flash-latest",
+        fallback_model: str = "gemini-3.5-flash-lite",
+        timeout_seconds: float = 90.0,
+        max_retries: int = 2,
+        request_fn: Optional[RequestFn] = None,
+    ) -> None:
+        self.api_key = (api_key or "").strip()
+        self.primary_model = (primary_model or "gemini-flash-latest").strip()
+        self.fallback_model = (fallback_model or "gemini-3.5-flash-lite").strip()
+        self.timeout_seconds = float(timeout_seconds)
+        self.max_retries = max(0, int(max_retries))
+        self._request_fn = request_fn
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    def has_api_key(self) -> bool:
+        return bool(self.api_key)
+
+    async def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+        return self._session
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def _post_generate_content(
+        self,
+        model: str,
+        payload: Dict[str, Any],
+    ) -> Tuple[int, str]:
+        if not self.api_key:
+            raise DigestNotConfiguredError(
+                "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY). Добавьте ключ Google AI Studio в переменные окружения."
+            )
+        if self._request_fn is not None:
+            return await self._request_fn(model, payload)
+
+        url = f"{GEMINI_API_BASE}/{model}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
+        session = await self._ensure_session()
+        async with session.post(url, headers=headers, json=payload) as resp:
+            body_text = await resp.text()
+            return resp.status, body_text
+
+    async def _call_model_with_retries(
+        self,
+        model: str,
+        payload: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], int, int]:
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                status, raw_body = await self._post_generate_content(model, payload)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_exc = DigestApiError(f"Сетевая ошибка Gemini API ({model}): {exc}")
+                if attempt < self.max_retries:
+                    await asyncio.sleep(1.5 * (2**attempt))
+                    continue
+                raise last_exc from exc
+
+            if status == 200:
+                try:
+                    data = json.loads(raw_body)
+                except json.JSONDecodeError as exc:
+                    raise DigestApiError(f"Некорректный JSON-ответ HTTP 200 ({model}): {exc}") from exc
+                text, in_tok, out_tok = _extract_text_and_usage(data)
+                parsed = _parse_json_response(text)
+                return parsed, in_tok, out_tok
+
+            err_detail = raw_body[:300].strip()
+            try:
+                err_json = json.loads(raw_body)
+                if isinstance(err_json, dict) and isinstance(err_json.get("error"), dict):
+                    err_detail = str(err_json["error"].get("message") or err_detail)
+            except Exception:
+                pass
+
+            last_exc = DigestApiError(
+                f"Gemini API ({model}) вернул HTTP {status}: {err_detail}",
+                status_code=status,
+            )
+            if status in RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                await asyncio.sleep(2.0 * (2**attempt))
+                continue
+            raise last_exc
+
+        assert last_exc is not None
+        raise last_exc
+
+    async def _call_with_fallback(
+        self,
+        payload: Dict[str, Any],
+        *,
+        preferred_model: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], str, int, int]:
+        first_model = (preferred_model or self.primary_model).strip()
+        try:
+            parsed, in_tok, out_tok = await self._call_model_with_retries(first_model, payload)
+            return parsed, first_model, in_tok, out_tok
+        except DigestApiError as exc:
+            can_fallback = (
+                bool(self.fallback_model)
+                and self.fallback_model != first_model
+                and (exc.status_code is None or exc.status_code in FALLBACK_TRIGGER_STATUS_CODES)
+            )
+            if not can_fallback:
+                raise
+            logger.warning(
+                "Модель %s недоступна (%s), переключаюсь на резервную %s.",
+                first_model,
+                exc,
+                self.fallback_model,
+            )
+            parsed, in_tok, out_tok = await self._call_model_with_retries(self.fallback_model, payload)
+            return parsed, self.fallback_model, in_tok, out_tok
+
+    def _build_payload(
+        self,
+        *,
+        system_instruction: str,
+        user_text: str,
+        schema: Dict[str, Any],
+        temperature: float = 0.15,
+        max_output_tokens: int = 8192,
+    ) -> Dict[str, Any]:
+        return {
+            "systemInstruction": {"parts": [{"text": system_instruction}]},
+            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "generationConfig": {
+                "temperature": temperature,
+                "maxOutputTokens": max_output_tokens,
+                "responseMimeType": "application/json",
+                "responseSchema": schema,
+            },
+        }
+
+    async def _summarize_oversized_source_map_reduce(
+        self,
+        source: PreparedSource,
+        custom_instructions: str,
+    ) -> Tuple[List[Dict[str, Any]], List[str], int, int, int]:
+        """Двухшаговый Map-Reduce для сверхактивных чатов (> MAP_REDUCE_TOKEN_THRESHOLD токенов)."""
+        chunks: List[List[str]] = []
+        cur_lines: List[str] = []
+        cur_tokens = 0
+        for msg in source.messages:
+            line = f"[{msg.tag}] {msg.date_str}"
+            if not source.is_channel and msg.author:
+                line += f" · {msg.author}"
+            if msg.topic_title:
+                line += f" · ветка: {msg.topic_title}"
+            block = f"{line}\n{msg.text}\n"
+            t = estimate_tokens(block)
+            if cur_lines and cur_tokens + t > MAP_CHUNK_TARGET_TOKENS:
+                chunks.append(cur_lines)
+                cur_lines = []
+                cur_tokens = 0
+            cur_lines.append(block)
+            cur_tokens += t
+        if cur_lines:
+            chunks.append(cur_lines)
+
+        map_sys = _build_map_system_instruction()
+        extracted_lines: List[str] = []
+        models_used: List[str] = []
+        total_in = 0
+        total_out = 0
+        calls = 0
+
+        for idx, chunk_lines in enumerate(chunks, start=1):
+            user_prompt = (
+                f"Источник: {source.title} (source_key={source.username}, "
+                f"тип={'КАНАЛ' if source.is_channel else 'ЧАТ'}), фрагмент {idx}/{len(chunks)}.\n\n"
+                + "\n".join(chunk_lines)
+            )
+            payload = self._build_payload(
+                system_instruction=map_sys,
+                user_text=user_prompt,
+                schema=MAP_EXTRACTION_SCHEMA,
+                temperature=0.1,
+                max_output_tokens=4096,
+            )
+            parsed, used_model, in_t, out_t = await self._call_with_fallback(
+                payload,
+                preferred_model=self.fallback_model or self.primary_model,
+            )
+            models_used.append(used_model)
+            total_in += in_t
+            total_out += out_t
+            calls += 1
+            for fact in parsed.get("facts") or []:
+                if not isinstance(fact, dict):
+                    continue
+                ftext = str(fact.get("text") or "").strip()
+                fids = [str(x).strip() for x in (fact.get("source_ids") or []) if str(x).strip()]
+                if ftext and fids:
+                    extracted_lines.append(f"- {ftext} (source_ids: {', '.join(fids)})")
+
+        if not extracted_lines:
+            return (
+                [{"source_key": source.username, "skip_reason": "значимых обновлений нет", "items": []}],
+                models_used,
+                total_in,
+                total_out,
+                calls,
+            )
+
+        reduce_header = (
+            f"=== ИСТОЧНИК: source_key={source.username} | "
+            f"тип={'КАНАЛ' if source.is_channel else 'ЧАТ'} | название={source.title} ===\n"
+        )
+        if source.recent_items:
+            reduce_header += "Уже было в прошлом выпуске:\n" + "\n".join(
+                f"  - {x}" for x in source.recent_items[-5:]
+            ) + "\n"
+        reduce_user = (
+            reduce_header
+            + "Ниже предварительно извлечённые факты с исходными тегами source_ids. "
+            + "Объедини дубли и собери финальную сводку (сохраняй оригинальные теги M... в source_ids):\n\n"
+            + "\n".join(extracted_lines)
+        )
+        reduce_payload = self._build_payload(
+            system_instruction=build_digest_system_instruction(custom_instructions),
+            user_text=reduce_user,
+            schema=DIGEST_RESPONSE_SCHEMA,
+            temperature=0.15,
+            max_output_tokens=4096,
+        )
+        parsed_final, used_model, in_t, out_t = await self._call_with_fallback(
+            reduce_payload,
+            preferred_model=self.primary_model,
+        )
+        models_used.append(used_model)
+        total_in += in_t
+        total_out += out_t
+        calls += 1
+        raw_sources = parsed_final.get("sources")
+        return (
+            raw_sources if isinstance(raw_sources, list) else [],
+            models_used,
+            total_in,
+            total_out,
+            calls,
+        )
+
+    async def generate_digest(
+        self,
+        sources: Sequence[PreparedSource],
+        *,
+        custom_instructions: str = "",
+        inter_batch_delay_seconds: float = 0.0,
+    ) -> DigestGenerationResult:
+        """Генерирует структурированное саммари по всем переданным публичным источникам."""
+        result = DigestGenerationResult()
+        if not sources:
+            return result
+
+        batches = pack_sources_into_batches(sources)
+        sys_instruction = build_digest_system_instruction(custom_instructions)
+
+        for batch_idx, batch in enumerate(batches):
+            if batch_idx > 0 and inter_batch_delay_seconds > 0:
+                await asyncio.sleep(inter_batch_delay_seconds)
+
+            if len(batch) == 1 and batch[0].estimated_tokens > MAP_REDUCE_TOKEN_THRESHOLD:
+                raw_list, used_models, in_t, out_t, calls = await self._summarize_oversized_source_map_reduce(
+                    batch[0], custom_instructions
+                )
+                result.raw_sources.extend(raw_list)
+                result.models_used.extend(used_models)
+                result.input_tokens += in_t
+                result.output_tokens += out_t
+                result.api_calls += calls
+                continue
+
+            user_blocks = "\n\n".join(src.formatted_block for src in batch)
+            source_keys_line = ", ".join(src.username for src in batch)
+            user_text = (
+                f"Подготовь русскоязычную сводку строго по фактам для источников: {source_keys_line}.\n"
+                "Каждый пункт обязан ссылаться на реальные теги M... из блока своего источника.\n\n"
+                f"{user_blocks}"
+            )
+            payload = self._build_payload(
+                system_instruction=sys_instruction,
+                user_text=user_text,
+                schema=DIGEST_RESPONSE_SCHEMA,
+                temperature=0.15,
+                max_output_tokens=8192,
+            )
+            parsed, used_model, in_t, out_t = await self._call_with_fallback(
+                payload,
+                preferred_model=self.primary_model,
+            )
+            result.models_used.append(used_model)
+            result.input_tokens += in_t
+            result.output_tokens += out_t
+            result.api_calls += 1
+            raw_list = parsed.get("sources")
+            if isinstance(raw_list, list):
+                result.raw_sources.extend(item for item in raw_list if isinstance(item, dict))
+
+        return result

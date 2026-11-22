@@ -1,0 +1,447 @@
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from src.chat_downloader import is_private_chat_key, load_chat_archive
+from src.chat_store import ChatListStore, is_private_chat_entry
+from src.digest_store import DigestSettings
+from src.notebook_export import render_entities_markdown
+
+MAX_MESSAGE_CHARS = 2200
+MAX_CONTEXT_SNIPPET_CHARS = 180
+MAX_MESSAGES_PER_SOURCE = 450
+
+_TRIVIAL_CHAT_TEXT_RE = re.compile(
+    r"^(?:"
+    r"[+!?.…\-_*~()\"'«»\s]+"
+    r"|(?:ок|окей|ok|okay|да|нет|ага|угу|ясно|понял|поняла|понятно|спасибо|спс|благодарю|thx|thanks|"
+    r"привет|прив|здравствуйте|добрый день|доброе утро|добрый вечер|пока|лол|lol|хаха+|ахах+|кек|плюс|"
+    r"супер|класс|круто|отлично|удачи|пожалуйста|пж|плз|норм|согласен|согласна|верно|точно)"
+    r"[!?.…)\s]*"
+    r")$",
+    re.IGNORECASE,
+)
+_NO_WORD_CHARS_RE = re.compile(r"^[\W_]+$", re.UNICODE)
+_AD_DISCLOSURE_RE = re.compile(
+    r"(?:"
+    r"(?:^|\s)#реклама\b"
+    r"|\berid\s*[:=]\s*[A-Za-z0-9_-]{4,}"
+    r"|\bреклама\.\s*(?:ооо|ип|ао|пао|зао|инн|erid|огрн)"
+    r"|\bтокен\s+рекламы\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class IndexedMessage:
+    tag: str
+    msg_id: int
+    chat_username: str
+    url: str
+    author: str
+    date_str: str
+    unixtime: int
+    text: str
+    reply_to_id: Optional[int] = None
+    topic_title: Optional[str] = None
+
+
+@dataclass
+class PreparedSource:
+    username: str
+    title: str
+    chat_type: str
+    is_channel: bool
+    total_new_messages: int
+    kept_messages: int
+    max_msg_id: int
+    min_unixtime: int
+    max_unixtime: int
+    index_map: Dict[str, IndexedMessage] = field(default_factory=dict)
+    messages: List[IndexedMessage] = field(default_factory=list)
+    formatted_block: str = ""
+    estimated_tokens: int = 0
+    recent_items: List[str] = field(default_factory=list)
+    skipped_ads: int = 0
+    skipped_noise: int = 0
+
+
+@dataclass
+class PreparedDigestInput:
+    sources: List[PreparedSource]
+    total_public_sources: int
+    skipped_empty_sources: List[str]
+    skipped_private_count: int
+    window_start_ts: int
+    window_end_ts: int
+    cursors_for_empty: Dict[str, int] = field(default_factory=dict)
+
+
+def estimate_tokens(text: str) -> int:
+    """Консервативная оценка токенов для русско/испаноязычного текста (~3 символа на токен)."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 2) // 3)
+
+
+def _extract_msg_unixtime(msg: Dict[str, Any]) -> int:
+    raw_ts = msg.get("date_unixtime")
+    if raw_ts is not None:
+        try:
+            return int(raw_ts)
+        except (TypeError, ValueError):
+            pass
+    raw_date = str(msg.get("date") or "").strip()
+    if raw_date:
+        try:
+            dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp())
+        except ValueError:
+            pass
+    return 0
+
+
+def _format_short_dt(msg: Dict[str, Any], unix_ts: int) -> str:
+    if unix_ts > 0:
+        dt = datetime.fromtimestamp(unix_ts, tz=timezone.utc)
+        return dt.strftime("%Y-%m-%d %H:%M")
+    raw_date = str(msg.get("date") or "").strip()
+    if len(raw_date) >= 16:
+        return raw_date[:16].replace("T", " ")
+    return "без даты"
+
+
+def _is_channel_type(chat_type: str) -> bool:
+    ct = (chat_type or "").strip().lower()
+    return "channel" in ct and "group" not in ct
+
+
+def is_ad_message(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_AD_DISCLOSURE_RE.search(text))
+
+
+def is_trivial_chat_noise(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    if _NO_WORD_CHARS_RE.fullmatch(cleaned):
+        return True
+    if len(cleaned) <= 24 and _TRIVIAL_CHAT_TEXT_RE.fullmatch(cleaned):
+        return True
+    return False
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    cleaned = re.sub(r"\n{3,}", "\n\n", (text or "").strip())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
+def _build_source_prompt_block(
+    *,
+    username: str,
+    title: str,
+    is_channel: bool,
+    indexed_messages: Sequence[IndexedMessage],
+    id_to_tag: Dict[int, str],
+    all_by_id: Dict[int, Dict[str, Any]],
+    recent_items: Sequence[str],
+) -> str:
+    source_kind = "КАНАЛ" if is_channel else "ЧАТ"
+    lines: List[str] = [
+        f"=== ИСТОЧНИК: source_key={username} | тип={source_kind} | название={title} ===",
+    ]
+    if recent_items:
+        lines.append("Уже было в прошлом выпуске (не повторяй без новых фактов):")
+        for prev in recent_items[-5:]:
+            lines.append(f"  - {prev}")
+
+    lines.append("Сообщения за период:")
+    for item in indexed_messages:
+        meta_parts = [f"[{item.tag}]", item.date_str]
+        if not is_channel and item.author:
+            meta_parts.append(item.author)
+        if item.topic_title:
+            meta_parts.append(f"ветка: {item.topic_title}")
+
+        context_note = ""
+        if item.reply_to_id is not None:
+            parent_tag = id_to_tag.get(item.reply_to_id)
+            if parent_tag:
+                meta_parts.append(f"ответ на [{parent_tag}]")
+            else:
+                parent_msg = all_by_id.get(item.reply_to_id)
+                if parent_msg is not None:
+                    parent_text = render_entities_markdown(parent_msg)
+                    if parent_text:
+                        parent_author = str(parent_msg.get("from") or "").replace("\n", " ").strip()
+                        snippet = _truncate_text(parent_text.replace("\n", " "), MAX_CONTEXT_SNIPPET_CHARS)
+                        who = f" ({parent_author})" if parent_author else ""
+                        context_note = f' [контекст родителя{who}: "{snippet}"]'
+
+        header = " · ".join(meta_parts) + context_note
+        lines.append(header)
+        lines.append(item.text)
+        lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def prepare_public_digest_input(
+    *,
+    chat_store: ChatListStore,
+    archive_dir: Path,
+    digest_settings: DigestSettings,
+    lookback_hours: int = 8,
+    dry_run: bool = False,
+    now_utc: Optional[datetime] = None,
+) -> PreparedDigestInput:
+    """
+    Собирает срез новых сообщений по всем публичным чатам/каналам из списка бота,
+    исключая приватные чаты и сам целевой канал-дайджест.
+    """
+    ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_ts = int(ref_utc.timestamp())
+    cutoff_ts = now_ts - max(1, int(lookback_hours)) * 3600
+
+    all_entries = chat_store.list_chats()
+    sources: List[PreparedSource] = []
+    skipped_empty: List[str] = []
+    cursors_for_empty: Dict[str, int] = {}
+    skipped_private = 0
+    total_public = 0
+
+    for entry in all_entries:
+        uname = str(entry.get("username") or "").strip().lower()
+        if not uname:
+            continue
+        if is_private_chat_entry(entry) or is_private_chat_key(uname):
+            skipped_private += 1
+            continue
+        if digest_settings.matches_target_channel(username=uname, chat_id=entry.get("chat_id")):
+            continue
+
+        total_public += 1
+        archive_path = Path(archive_dir) / f"{uname}.json"
+        if not archive_path.exists():
+            skipped_empty.append(uname)
+            continue
+
+        meta, raw_messages, _, archive_last_id = load_chat_archive(archive_path)
+        title = str(meta.get("name") or entry.get("title") or f"@{uname}").strip()
+        chat_type = str(meta.get("type") or entry.get("chat_type") or "public_chat")
+        is_channel = _is_channel_type(chat_type)
+        raw_topics = meta.get("topics")
+        topics_map: Dict[str, str] = (
+            {str(k): str(v) for k, v in raw_topics.items() if v}
+            if isinstance(raw_topics, dict)
+            else {}
+        )
+
+        cursor_id = int(digest_settings.cursors.get(uname, 0))
+        use_time_window = dry_run or cursor_id <= 0
+
+        all_by_id: Dict[int, Dict[str, Any]] = {}
+        window_raw: List[Tuple[int, int, Dict[str, Any]]] = []
+        max_seen_id = max(int(archive_last_id or 0), int(entry.get("last_message_id") or 0))
+
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            try:
+                mid = int(msg.get("id", 0))
+            except (TypeError, ValueError):
+                continue
+            if mid <= 0:
+                continue
+            all_by_id[mid] = msg
+            if mid > max_seen_id:
+                max_seen_id = mid
+            msg_ts = _extract_msg_unixtime(msg)
+            if use_time_window:
+                if msg_ts >= cutoff_ts:
+                    window_raw.append((mid, msg_ts, msg))
+            else:
+                if mid > cursor_id:
+                    window_raw.append((mid, msg_ts, msg))
+
+        if not window_raw:
+            skipped_empty.append(uname)
+            if not dry_run and max_seen_id > cursor_id:
+                cursors_for_empty[uname] = max_seen_id
+            continue
+
+        window_raw.sort(key=lambda item: (item[0], item[1]))
+        total_new_count = len(window_raw)
+        max_window_id = max(item[0] for item in window_raw)
+
+        # Определяем, на какие сообщения внутри окна есть ответы (чтобы не выбросить родительскую короткую реплику)
+        replied_in_window: Set[int] = set()
+        for _, _, msg in window_raw:
+            rid = msg.get("reply_to_message_id")
+            if rid is not None:
+                try:
+                    replied_in_window.add(int(rid))
+                except (TypeError, ValueError):
+                    pass
+
+        filtered_candidates: List[Tuple[int, int, Dict[str, Any], str]] = []
+        skipped_ads = 0
+        skipped_noise = 0
+        for mid, msg_ts, msg in window_raw:
+            body = render_entities_markdown(msg)
+            if not body:
+                skipped_noise += 1
+                continue
+            if digest_settings.filter_ads and is_ad_message(body):
+                skipped_ads += 1
+                continue
+            if not is_channel and mid not in replied_in_window and is_trivial_chat_noise(body):
+                skipped_noise += 1
+                continue
+            filtered_candidates.append((mid, msg_ts, msg, _truncate_text(body, MAX_MESSAGE_CHARS)))
+
+        if not filtered_candidates:
+            skipped_empty.append(uname)
+            if not dry_run and max_window_id > cursor_id:
+                cursors_for_empty[uname] = max_window_id
+            continue
+
+        # Если за окно накопилось слишком много сообщений, берём самые свежие MAX_MESSAGES_PER_SOURCE
+        if len(filtered_candidates) > MAX_MESSAGES_PER_SOURCE:
+            filtered_candidates = filtered_candidates[-MAX_MESSAGES_PER_SOURCE:]
+
+        indexed_messages: List[IndexedMessage] = []
+        index_map: Dict[str, IndexedMessage] = {}
+        id_to_tag: Dict[int, str] = {}
+        min_ts = 0
+        max_ts = 0
+
+        for idx_num, (mid, msg_ts, msg, body) in enumerate(filtered_candidates, start=1):
+            tag = f"M{idx_num}"
+            id_to_tag[mid] = tag
+            if msg_ts > 0:
+                min_ts = msg_ts if min_ts == 0 else min(min_ts, msg_ts)
+                max_ts = max(max_ts, msg_ts)
+
+            topic_id = msg.get("topic_id")
+            raw_topic_title = msg.get("topic_title") or (
+                topics_map.get(str(topic_id)) if topic_id is not None else None
+            )
+            clean_topic = str(raw_topic_title).replace("\n", " ").strip() if raw_topic_title else None
+
+            reply_id: Optional[int] = None
+            raw_reply = msg.get("reply_to_message_id")
+            if raw_reply is not None:
+                try:
+                    rid_int = int(raw_reply)
+                    if topic_id is None or rid_int != int(topic_id):
+                        reply_id = rid_int
+                except (TypeError, ValueError):
+                    pass
+
+            author = str(msg.get("from") or "").replace("\n", " ").strip()
+            item = IndexedMessage(
+                tag=tag,
+                msg_id=mid,
+                chat_username=uname,
+                url=f"https://t.me/{uname}/{mid}",
+                author=author,
+                date_str=_format_short_dt(msg, msg_ts),
+                unixtime=msg_ts,
+                text=body,
+                reply_to_id=reply_id,
+                topic_title=clean_topic,
+            )
+            indexed_messages.append(item)
+            index_map[tag] = item
+
+        recent = list(digest_settings.recent_items.get(uname, []))
+        formatted_block = _build_source_prompt_block(
+            username=uname,
+            title=title,
+            is_channel=is_channel,
+            indexed_messages=indexed_messages,
+            id_to_tag=id_to_tag,
+            all_by_id=all_by_id,
+            recent_items=recent,
+        )
+        sources.append(
+            PreparedSource(
+                username=uname,
+                title=title,
+                chat_type=chat_type,
+                is_channel=is_channel,
+                total_new_messages=total_new_count,
+                kept_messages=len(indexed_messages),
+                max_msg_id=max_window_id,
+                min_unixtime=min_ts or cutoff_ts,
+                max_unixtime=max_ts or now_ts,
+                index_map=index_map,
+                messages=indexed_messages,
+                formatted_block=formatted_block,
+                estimated_tokens=estimate_tokens(formatted_block),
+                recent_items=recent,
+                skipped_ads=skipped_ads,
+                skipped_noise=skipped_noise,
+            )
+        )
+
+    return PreparedDigestInput(
+        sources=sources,
+        total_public_sources=total_public,
+        skipped_empty_sources=skipped_empty,
+        skipped_private_count=skipped_private,
+        window_start_ts=cutoff_ts,
+        window_end_ts=now_ts,
+        cursors_for_empty=cursors_for_empty,
+    )
+
+
+def pack_sources_into_batches(
+    sources: Sequence[PreparedSource],
+    *,
+    max_batch_tokens: int = 28_000,
+    large_source_threshold: int = 22_000,
+    max_sources_per_batch: int = 8,
+) -> List[List[PreparedSource]]:
+    """
+    Адаптивно упаковывает источники в батчи для Gemini API:
+    - Крупные активные чаты (>= large_source_threshold токенов) идут отдельным запросом.
+    - Небольшие каналы/чаты объединяются в компактные батчи до max_batch_tokens (экономия RPD/RPM).
+    """
+    batches: List[List[PreparedSource]] = []
+    current_batch: List[PreparedSource] = []
+    current_tokens = 0
+
+    for src in sources:
+        if src.estimated_tokens >= large_source_threshold:
+            if current_batch:
+                batches.append(current_batch)
+                current_batch = []
+                current_tokens = 0
+            batches.append([src])
+            continue
+
+        if current_batch and (
+            current_tokens + src.estimated_tokens > max_batch_tokens
+            or len(current_batch) >= max_sources_per_batch
+        ):
+            batches.append(current_batch)
+            current_batch = []
+            current_tokens = 0
+
+        current_batch.append(src)
+        current_tokens += src.estimated_tokens
+
+    if current_batch:
+        batches.append(current_batch)
+    return batches

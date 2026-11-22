@@ -2576,5 +2576,636 @@ class PrivateChatsTests(unittest.TestCase):
             self.assertNotIn("@priv_c_1", menu_text)
 
 
+class DigestChannelTests(unittest.TestCase):
+    def test_digest_store_and_target_matching(self) -> None:
+        from src.digest_store import DigestStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DigestStore(Path(tmp) / "digest_settings.json")
+            empty = store.load()
+            self.assertFalse(empty.enabled)
+            self.assertFalse(empty.is_ready_to_publish())
+
+            with self.assertRaises(ValueError):
+                store.update(enabled=True)
+
+            saved = store.set_target_channel(
+                chat_id=-100999888,
+                title="Пульс Уругвая · Сводки",
+                username="uy_pulse",
+                auto_enable=True,
+            )
+            self.assertTrue(saved.is_ready_to_publish())
+            self.assertTrue(saved.matches_target_channel(username="@UY_PULSE"))
+            self.assertTrue(saved.matches_target_channel(chat_id=999888))
+            self.assertTrue(saved.matches_target_channel(chat_id=-100999888))
+            self.assertFalse(saved.matches_target_channel(username="uruguays", chat_id=12345))
+
+            store.commit_digest_run(
+                new_cursors={"uruguays": 500},
+                new_recent_items={"uruguays": ["Курс доллара вырос"]},
+                status="ok",
+                summary="1/1",
+                model_used="gemini-flash-latest",
+                input_tokens=1200,
+                output_tokens=300,
+            )
+            after_commit = store.load()
+            self.assertEqual(after_commit.cursors["uruguays"], 500)
+            self.assertEqual(after_commit.total_runs, 1)
+            self.assertEqual(after_commit.total_input_tokens, 1200)
+            self.assertEqual(after_commit.total_output_tokens, 300)
+
+            # Ошибка не сдвигает курсор и не увеличивает total_runs
+            store.record_run_result(status="error", summary="HTTP 503")
+            after_err = store.load()
+            self.assertEqual(after_err.cursors["uruguays"], 500)
+            self.assertEqual(after_err.total_runs, 1)
+            self.assertEqual(after_err.last_run_status, "error")
+
+    def test_digest_prep_public_only_noise_ads_threads_and_batches(self) -> None:
+        from src.chat_downloader import save_chat_archive_atomic
+        from src.digest_prep import pack_sources_into_batches, prepare_public_digest_input
+        from src.digest_store import DigestSettings
+
+        now_dt = datetime.now(timezone.utc)
+        now_ts = int(now_dt.timestamp())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            archive_dir = storage / "chats"
+            archive_dir.mkdir(parents=True)
+            seed = Path(tmp) / "chats.txt"
+            seed.write_text("", encoding="utf-8")
+
+            cs = ChatListStore(storage / "chats_list.json", archive_dir, seed)
+            cs.add_chats(["@uy_news", "@uy_chat", "@uy_pulse"])
+            cs.add_private_chats(
+                [
+                    {
+                        "key": "priv_c_777",
+                        "chat_id": 777,
+                        "peer_type": "channel",
+                        "title": "Приватный чат",
+                        "chat_type": "private_supergroup",
+                    }
+                ]
+            )
+
+            # Канал: 1 нормальная новость + 1 реклама
+            save_chat_archive_atomic(
+                archive_path=archive_dir / "uy_news.json",
+                chat_id=101,
+                chat_title="Новости Уругвая",
+                chat_type="public_channel",
+                username="uy_news",
+                last_message_id=20,
+                messages=[
+                    {
+                        "id": 19,
+                        "date_unixtime": str(now_ts - 3600),
+                        "from": "Новости Уругвая",
+                        "text": "В Монтевидео открылась новая велодорожка на Рамбле.",
+                    },
+                    {
+                        "id": 20,
+                        "date_unixtime": str(now_ts - 1800),
+                        "from": "Новости Уругвая",
+                        "text": "Скидка 50% на курсы! #реклама erid: 2Vtzqw12345",
+                    },
+                ],
+            )
+
+            # Чат: старое родительское сообщение (12ч назад) + ответ на него в окне + шум + шум, на который ответили
+            save_chat_archive_atomic(
+                archive_path=archive_dir / "uy_chat.json",
+                chat_id=102,
+                chat_title="Чат переезда",
+                chat_type="public_supergroup",
+                username="uy_chat",
+                last_message_id=55,
+                topics={"10": "Банки"},
+                messages=[
+                    {
+                        "id": 40,
+                        "date_unixtime": str(now_ts - 12 * 3600),
+                        "from": "Иван",
+                        "text": "Кто недавно открывал счёт в BROU по новому паспорту?",
+                        "topic_id": 10,
+                    },
+                    {
+                        "id": 51,
+                        "date_unixtime": str(now_ts - 2 * 3600),
+                        "from": "Анна",
+                        "text": "Да, вчера открыла за 20 минут, нужна седула и подтверждение адреса.",
+                        "reply_to_message_id": 40,
+                        "topic_id": 10,
+                    },
+                    {
+                        "id": 52,
+                        "date_unixtime": str(now_ts - 3600),
+                        "from": "Петр",
+                        "text": "спасибо!",
+                    },
+                    {
+                        "id": 53,
+                        "date_unixtime": str(now_ts - 3500),
+                        "from": "Мария",
+                        "text": "+++",
+                    },
+                    {
+                        "id": 54,
+                        "date_unixtime": str(now_ts - 3400),
+                        "from": "Олег",
+                        "text": "да",
+                    },
+                    {
+                        "id": 55,
+                        "date_unixtime": str(now_ts - 3300),
+                        "from": "Елена",
+                        "text": "Уточните, в каком именно отделении открывали?",
+                        "reply_to_message_id": 54,
+                    },
+                ],
+            )
+
+            # Приватный чат и сам целевой канал — не должны попасть
+            save_chat_archive_atomic(
+                archive_path=archive_dir / "priv_c_777.json",
+                chat_id=777,
+                chat_title="Приватный чат",
+                chat_type="private_supergroup",
+                username="priv_c_777",
+                last_message_id=5,
+                messages=[
+                    {"id": 5, "date_unixtime": str(now_ts - 600), "from": "X", "text": "Секретное сообщение"}
+                ],
+            )
+            save_chat_archive_atomic(
+                archive_path=archive_dir / "uy_pulse.json",
+                chat_id=999888,
+                chat_title="Пульс Уругвая · Сводки",
+                chat_type="public_channel",
+                username="uy_pulse",
+                last_message_id=5,
+                messages=[
+                    {"id": 5, "date_unixtime": str(now_ts - 600), "from": "Пульс", "text": "Прошлый дайджест"}
+                ],
+            )
+
+            dcfg = DigestSettings(
+                enabled=True,
+                target_channel_id=-100999888,
+                target_channel_username="uy_pulse",
+                target_channel_title="Пульс Уругвая · Сводки",
+                filter_ads=True,
+            )
+
+            prep = prepare_public_digest_input(
+                chat_store=cs,
+                archive_dir=archive_dir,
+                digest_settings=dcfg,
+                lookback_hours=8,
+                dry_run=False,
+                now_utc=now_dt,
+            )
+
+            self.assertEqual(prep.total_public_sources, 2)
+            self.assertEqual(prep.skipped_private_count, 1)
+            keys = [s.username for s in prep.sources]
+            self.assertEqual(keys, ["uy_news", "uy_chat"])
+
+            news_src = prep.sources[0]
+            self.assertTrue(news_src.is_channel)
+            self.assertEqual(news_src.skipped_ads, 1)
+            self.assertEqual(list(news_src.index_map.keys()), ["M1"])
+            self.assertEqual(news_src.index_map["M1"].msg_id, 19)
+
+            chat_src = prep.sources[1]
+            self.assertFalse(chat_src.is_channel)
+            # #52 ("спасибо!") и #53 ("+++") отфильтрованы, а #54 ("да") оставлен, т.к. на него ответил #55
+            kept_ids = [m.msg_id for m in chat_src.messages]
+            self.assertEqual(kept_ids, [51, 54, 55])
+            # Родительский контекст из #40 (вне 8ч окна) подтянут в блок
+            self.assertIn("контекст родителя", chat_src.formatted_block)
+            self.assertIn("ветка: Банки", chat_src.formatted_block)
+            self.assertIn("ответ на [M2]", chat_src.formatted_block)
+
+            batches = pack_sources_into_batches(prep.sources, max_batch_tokens=20_000)
+            self.assertEqual(len(batches), 1)
+            self.assertEqual(len(batches[0]), 2)
+
+    def test_digest_llm_fallback_and_structured_json(self) -> None:
+        from src.digest_llm import GeminiDigestClient
+        from src.digest_prep import IndexedMessage, PreparedSource
+
+        calls: list[str] = []
+
+        async def fake_request(model: str, payload: dict) -> tuple[int, str]:
+            calls.append(model)
+            if model == "gemini-flash-latest":
+                return 429, json.dumps({"error": {"message": "Quota exceeded"}})
+            body = {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": "```json\n"
+                                    + json.dumps(
+                                        {
+                                            "sources": [
+                                                {
+                                                    "source_key": "uruguays",
+                                                    "items": [
+                                                        {
+                                                            "text": "Новая дорога открыта.",
+                                                            "source_ids": ["M1"],
+                                                        }
+                                                    ],
+                                                }
+                                            ]
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n```"
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 500,
+                    "candidatesTokenCount": 80,
+                    "thoughtsTokenCount": 20,
+                },
+            }
+            return 200, json.dumps(body)
+
+        src = PreparedSource(
+            username="uruguays",
+            title="Уругвай",
+            chat_type="public_channel",
+            is_channel=True,
+            total_new_messages=1,
+            kept_messages=1,
+            max_msg_id=10,
+            min_unixtime=1000,
+            max_unixtime=2000,
+            index_map={
+                "M1": IndexedMessage(
+                    tag="M1",
+                    msg_id=10,
+                    chat_username="uruguays",
+                    url="https://t.me/uruguays/10",
+                    author="Уругвай",
+                    date_str="2026-11-22 10:00",
+                    unixtime=1500,
+                    text="Открыли новую дорогу.",
+                )
+            },
+            formatted_block="=== ИСТОЧНИК: source_key=uruguays ===\n[M1] Открыли новую дорогу.",
+            estimated_tokens=50,
+        )
+
+        client = GeminiDigestClient(
+            api_key="test-key",
+            primary_model="gemini-flash-latest",
+            fallback_model="gemini-3.5-flash-lite",
+            max_retries=0,
+            request_fn=fake_request,
+        )
+        res = asyncio.run(client.generate_digest([src]))
+        self.assertEqual(calls, ["gemini-flash-latest", "gemini-3.5-flash-lite"])
+        self.assertEqual(res.primary_model_label, "gemini-3.5-flash-lite")
+        self.assertEqual(res.input_tokens, 500)
+        self.assertEqual(res.output_tokens, 100)
+        self.assertEqual(len(res.raw_sources), 1)
+
+    def test_digest_verifier_anti_hallucination_and_html_split(self) -> None:
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_render import render_digest_messages, verify_digest_sources
+
+        src_a = PreparedSource(
+            username="chan_a",
+            title="Канал A <Новости>",
+            chat_type="public_channel",
+            is_channel=True,
+            total_new_messages=5,
+            kept_messages=2,
+            max_msg_id=102,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 101, "chan_a", "https://t.me/chan_a/101", "A", "2026-11-22 10:00", 1_795_340_000, "Пост 1"),
+                "M2": IndexedMessage("M2", 102, "chan_a", "https://t.me/chan_a/102", "A", "2026-11-22 11:00", 1_795_343_600, "Пост 2"),
+            },
+        )
+        src_b = PreparedSource(
+            username="chat_b",
+            title="Чат B",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=12,
+            kept_messages=1,
+            max_msg_id=501,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 501, "chat_b", "https://t.me/chat_b/501", "Bob", "2026-11-22 12:00", 1_795_347_200, "Обсуждение"),
+            },
+        )
+
+        raw_llm = [
+            {
+                "source_key": "chan_a",
+                "items": [
+                    {
+                        "text": "**Экономика:** Курс вырос <5%> [M1].",
+                        "source_ids": ["M1", "M999"],  # M999 выдуман -> должен быть отброшен, M1 остаётся
+                    },
+                    {
+                        "text": "Выдуманная новость без реального источника.",
+                        "source_ids": ["M777"],  # полностью выдуман -> весь пункт удаляется!
+                    },
+                ],
+            },
+            {
+                "source_key": "chat_b",
+                "items": [
+                    {
+                        "text": "**Банки:** " + ("Подробный разбор условий переводов. " * 25),
+                        "source_ids": ["m1"],
+                    }
+                ],
+            },
+            {
+                "source_key": "invented_channel",
+                "items": [{"text": "Несуществующий канал", "source_ids": ["M1"]}],
+            },
+        ]
+
+        verified = verify_digest_sources(raw_llm, [src_a, src_b])
+        self.assertEqual(len(verified), 2)
+        self.assertEqual(len(verified[0].items), 1)
+        self.assertEqual(verified[0].dropped_unverified_count, 1)
+        self.assertEqual(verified[0].items[0].citations, [(101, "https://t.me/chan_a/101")])
+        self.assertNotIn("[M1]", verified[0].items[0].text)
+
+        # Проверка HTML-рендера и безопасного разбиения по границам каналов
+        parts = render_digest_messages(
+            verified,
+            total_public_sources=3,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            timezone_name="America/Montevideo",
+            channel_title="Пульс Уругвая · Сводки",
+            dry_run=False,
+            max_len=700,
+        )
+        self.assertGreaterEqual(len(parts), 2)
+        joined = "\n".join(parts)
+        self.assertIn("Пульс Уругвая · Сводки", joined)
+        self.assertIn("Канал A &lt;Новости&gt;", joined)
+        self.assertIn("&lt;5%&gt;", joined)
+        self.assertIn("<b>Экономика:</b>", joined)
+        self.assertIn('href="https://t.me/chan_a/101"', joined)
+        self.assertIn('href="https://t.me/chat_b/501"', joined)
+        self.assertNotIn("Выдуманная новость", joined)
+        self.assertNotIn("Несуществующий канал", joined)
+        # Блок chan_a и блок chat_b оказались в разных частях без разрыва внутри блока
+        self.assertIn("chan_a", parts[0])
+        self.assertIn("chat_b", parts[1])
+
+    def test_safe_prune_and_unified_batch_sync_publishes_digest_and_dry_run(self) -> None:
+        from src.chat_downloader import load_chat_archive, save_chat_archive_atomic
+        from src.digest_llm import GeminiDigestClient
+        from src.digest_store import DigestStore
+        from src.gdrive_client import GDriveLiveSyncResult, GDriveUploadResult
+
+        now_dt = datetime.now(timezone.utc)
+        now_ts = int(now_dt.timestamp())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="tok",
+                ALLOWED_USER_IDS=[111],
+                GEMINI_API_KEY="fake-key",
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=Path(tmp) / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule_settings.json",
+                DIGEST_CONFIG_PATH=storage / "digest_settings.json",
+                DIGEST_RETENTION_HOURS=48,
+            )
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+
+            cs = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            cs.add_chats(["@uruguays"])
+            ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
+            ds.set_target_channel(
+                chat_id=-100555444,
+                title="Пульс Уругвая · Сводки",
+                username="uy_pulse",
+                auto_enable=True,
+            )
+            ss = ScheduleStore(cfg_local.SCHEDULE_CONFIG_PATH, default_timezone="America/Montevideo")
+            ss.update(enabled=True, interval_hours=8, now_utc=now_dt)
+
+            class FakeTelethon:
+                def has_credentials(self) -> bool:
+                    return True
+
+                def has_saved_session(self) -> bool:
+                    return True
+
+                async def sync_chat(self, username: str, archive_dir: Path, **kwargs):
+                    arch_path = archive_dir / f"{username}.json"
+                    msgs = [
+                        {
+                            "id": 10,
+                            "date_unixtime": str(now_ts - 10 * 24 * 3600),  # 10 дней назад -> должен вычиститься prune
+                            "from": "Old",
+                            "text": "Старая запись " * 20,
+                        },
+                        {
+                            "id": 11,
+                            "date_unixtime": str(now_ts - 2 * 3600),  # 2 часа назад -> должен сохраниться для дайджеста!
+                            "from": "Уругвай Чат",
+                            "text": "В Монтевидео сегодня солнечно, +24°C, фестиваль на набережной.",
+                        },
+                    ]
+                    save_chat_archive_atomic(
+                        arch_path, 500, "Уругвай Чат", "public_channel", username, 11, msgs
+                    )
+                    return {
+                        "username": username,
+                        "title": "Уругвай Чат",
+                        "type": "public_channel",
+                        "file": str(arch_path),
+                        "new_messages": 2,
+                        "total_messages": 2,
+                        "last_message_id": 11,
+                    }
+
+            class FakeGDrive:
+                def has_credentials(self) -> bool:
+                    return True
+
+                def has_authorized_token(self) -> bool:
+                    return True
+
+                async def sync_chat_markdown_files(self, username: str, files: list):
+                    return GDriveUploadResult(
+                        username=username,
+                        root_folder_id="root",
+                        root_folder_name="tg-sum-bot",
+                        root_folder_url="https://drive.google.com/root",
+                        chat_folder_id="cf1",
+                        chat_folder_url="https://drive.google.com/cf1",
+                        files=[],
+                    )
+
+                async def create_initial_live_doc(self, username: str, title: str, baseline_msg_id: int):
+                    return GDriveLiveSyncResult(
+                        root_folder_id="root",
+                        root_folder_name="tg-sum-bot",
+                        root_folder_url="https://drive.google.com/root",
+                        chat_folder_id="cf1",
+                        chat_folder_url="https://drive.google.com/cf1",
+                        active_doc_id="doc1",
+                        active_doc_name=f"{username}_live",
+                        active_doc_url="https://docs.google.com/doc1",
+                        active_doc_part=1,
+                        last_committed_msg_id=baseline_msg_id,
+                        appended_entries=0,
+                        appended_words=0,
+                    )
+
+                async def close(self) -> None:
+                    pass
+
+            async def fake_gemini(model: str, payload: dict) -> tuple[int, str]:
+                resp = {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "sources": [
+                                                    {
+                                                        "source_key": "uruguays",
+                                                        "items": [
+                                                            {
+                                                                "text": "В Монтевидео солнечно (+24°C) и проходит фестиваль на набережной.",
+                                                                "source_ids": ["M1"],
+                                                            }
+                                                        ],
+                                                    }
+                                                ]
+                                            },
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 300, "candidatesTokenCount": 60},
+                }
+                return 200, json.dumps(resp)
+
+            sent_messages: list[tuple[int, str]] = []
+
+            class FakeBot:
+                async def send_message(self, chat_id: int, text: str, **kwargs):
+                    sent_messages.append((chat_id, text))
+                    return SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=len(sent_messages))
+
+            fake_bot = FakeBot()
+            llm_client = GeminiDigestClient("fake-key", max_retries=0, request_fn=fake_gemini)
+
+            # 1. Единый проход (Вариант 2): Telethon -> GDrive -> безопасный prune -> публикация дайджеста в канал
+            status, summary = asyncio.run(
+                bot.perform_batch_sync(
+                    fake_bot,
+                    notify_chat_ids=[111],
+                    trigger_label="⏰ Автовыгрузка",
+                    active_telethon=FakeTelethon(),
+                    active_gdrive=FakeGDrive(),
+                    active_chat_store=cs,
+                    active_digest_store=ds,
+                    active_schedule_store=ss,
+                    active_llm_client=llm_client,
+                    active_cfg=cfg_local,
+                )
+            )
+            self.assertEqual(status, "ok")
+            self.assertIn("дайджест: ok", summary)
+
+            # В канал -100555444 ушёл дайджест со ссылкой на пост #11
+            channel_msgs = [txt for cid, txt in sent_messages if cid == -100555444]
+            self.assertEqual(len(channel_msgs), 1)
+            self.assertIn("Пульс Уругвая · Сводки", channel_msgs[0])
+            self.assertIn('href="https://t.me/uruguays/11"', channel_msgs[0])
+
+            # Владельцу (111) пришёл объединённый отчёт с блоком о дайджесте
+            owner_msgs = [txt for cid, txt in sent_messages if cid == 111]
+            self.assertTrue(any("Дайджест опубликован" in m for m in owner_msgs))
+
+            # Курсор дайджеста сдвинулся на 11; старое сообщение #10 вычищено, а свежее #11 сохранилось в 48ч хвосте
+            self.assertEqual(ds.get_cursor("uruguays"), 11)
+            _, remaining_msgs, _, _ = load_chat_archive(cfg_local.CHATS_ARCHIVE_DIR / "uruguays.json")
+            self.assertEqual([m["id"] for m in remaining_msgs], [11])
+
+            # 2. Тестовый прогон (dry-run) отправляет превью ТОЛЬКО в личку 111 и НЕ шлёт в канал
+            sent_messages.clear()
+            dry_outcome = asyncio.run(
+                bot.perform_digest_generation(
+                    fake_bot,
+                    dry_run=True,
+                    preview_chat_id=111,
+                    active_chat_store=cs,
+                    active_digest_store=ds,
+                    active_schedule_store=ss,
+                    active_cfg=cfg_local,
+                    active_llm_client=llm_client,
+                    now_utc=now_dt,
+                )
+            )
+            self.assertEqual(dry_outcome.status, "ok")
+            self.assertEqual([cid for cid, _ in sent_messages], [111])
+            self.assertIn("ТЕСТОВЫЙ ДАЙДЖЕСТ", sent_messages[0][1])
+
+            # 3. Проверка UI панели /digest и парсера привязки канала
+            panel_text, panel_kb = bot.build_digest_panel_view(
+                ds.load(), ss.load(), cs.list_chats(), bot_cfg=cfg_local
+            )
+            self.assertIn("Пульс Уругвая · Сводки", panel_text)
+            flat_cbs = [btn.callback_data for row in panel_kb.inline_keyboard for btn in row]
+            self.assertIn("digest:test", flat_cbs)
+            self.assertIn("digest:publish_now", flat_cbs)
+
+            ref1, err1 = bot._parse_digest_channel_input(SimpleNamespace(text="@uy_pulse", forward_origin=None, forward_from_chat=None))
+            self.assertEqual((ref1, err1), ("@uy_pulse", ""))
+            ref2, err2 = bot._parse_digest_channel_input(
+                SimpleNamespace(
+                    text="",
+                    forward_origin=SimpleNamespace(chat=SimpleNamespace(id=-100555444)),
+                    forward_from_chat=None,
+                )
+            )
+            self.assertEqual((ref2, err2), (-100555444, ""))
+
+
 if __name__ == "__main__":
     unittest.main()

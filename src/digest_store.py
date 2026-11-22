@@ -1,0 +1,360 @@
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from src.atomic_io import atomic_write_json
+
+logger = logging.getLogger(__name__)
+
+MAX_RECENT_ITEMS_PER_SOURCE = 6
+MAX_CUSTOM_INSTRUCTIONS_LEN = 1200
+
+
+def _now_iso_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _normalize_username(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().lstrip("@").lower()
+    return cleaned or None
+
+
+def _normalize_raw_channel_id(chat_id: Optional[int]) -> Optional[int]:
+    """Приводит Bot API ID канала (-100123456) и Telethon ID (123456) к единому положительному ID."""
+    if chat_id is None:
+        return None
+    try:
+        val = int(chat_id)
+    except (TypeError, ValueError):
+        return None
+    if val < 0:
+        s = str(abs(val))
+        if s.startswith("100") and len(s) > 3:
+            return int(s[3:])
+        return abs(val)
+    return val
+
+
+@dataclass
+class DigestSettings:
+    """Настройки и состояние автоматического публичного канала-дайджеста."""
+
+    enabled: bool = False
+    target_channel_id: Optional[int] = None
+    target_channel_username: Optional[str] = None
+    target_channel_title: Optional[str] = None
+    filter_ads: bool = True
+    custom_instructions: str = ""
+    cursors: Dict[str, int] = field(default_factory=dict)
+    recent_items: Dict[str, List[str]] = field(default_factory=dict)
+    last_run_at: Optional[str] = None
+    last_run_status: Optional[str] = None
+    last_run_summary: Optional[str] = None
+    last_model_used: Optional[str] = None
+    total_runs: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+
+    def is_ready_to_publish(self) -> bool:
+        return bool(self.enabled and self.target_channel_id is not None)
+
+    def should_retain_tail(self) -> bool:
+        return bool(self.enabled or self.target_channel_id is not None)
+
+    def target_channel_label(self) -> str:
+        title = (self.target_channel_title or "").strip()
+        uname = _normalize_username(self.target_channel_username)
+        if title and uname:
+            return f"{title} (@{uname})"
+        if uname:
+            return f"@{uname}"
+        if title:
+            return title
+        if self.target_channel_id is not None:
+            return f"ID {self.target_channel_id}"
+        return "не подключён"
+
+    def matches_target_channel(
+        self,
+        username: Optional[str] = None,
+        chat_id: Optional[int] = None,
+    ) -> bool:
+        target_uname = _normalize_username(self.target_channel_username)
+        cand_uname = _normalize_username(username)
+        if target_uname and cand_uname and target_uname == cand_uname:
+            return True
+        target_raw_id = _normalize_raw_channel_id(self.target_channel_id)
+        cand_raw_id = _normalize_raw_channel_id(chat_id)
+        if target_raw_id is not None and cand_raw_id is not None and target_raw_id == cand_raw_id:
+            return True
+        return False
+
+    def normalized(self) -> "DigestSettings":
+        clean_cursors: Dict[str, int] = {}
+        if isinstance(self.cursors, dict):
+            for k, v in self.cursors.items():
+                key = _normalize_username(k)
+                if not key:
+                    continue
+                try:
+                    cid = int(v)
+                except (TypeError, ValueError):
+                    continue
+                if cid > 0:
+                    clean_cursors[key] = cid
+
+        clean_recent: Dict[str, List[str]] = {}
+        if isinstance(self.recent_items, dict):
+            for k, v in self.recent_items.items():
+                key = _normalize_username(k)
+                if not key or not isinstance(v, list):
+                    continue
+                items = [str(x).strip()[:240] for x in v if str(x).strip()]
+                if items:
+                    clean_recent[key] = items[-MAX_RECENT_ITEMS_PER_SOURCE:]
+
+        target_id: Optional[int] = None
+        if self.target_channel_id is not None:
+            try:
+                target_id = int(self.target_channel_id)
+            except (TypeError, ValueError):
+                target_id = None
+
+        instructions = str(self.custom_instructions or "").strip()[:MAX_CUSTOM_INSTRUCTIONS_LEN]
+
+        return DigestSettings(
+            enabled=bool(self.enabled and target_id is not None),
+            target_channel_id=target_id,
+            target_channel_username=_normalize_username(self.target_channel_username),
+            target_channel_title=str(self.target_channel_title or "").strip() or None,
+            filter_ads=bool(self.filter_ads),
+            custom_instructions=instructions,
+            cursors=clean_cursors,
+            recent_items=clean_recent,
+            last_run_at=str(self.last_run_at) if self.last_run_at else None,
+            last_run_status=str(self.last_run_status) if self.last_run_status else None,
+            last_run_summary=str(self.last_run_summary) if self.last_run_summary else None,
+            last_model_used=str(self.last_model_used) if self.last_model_used else None,
+            total_runs=max(0, int(self.total_runs or 0)),
+            total_input_tokens=max(0, int(self.total_input_tokens or 0)),
+            total_output_tokens=max(0, int(self.total_output_tokens or 0)),
+        )
+
+
+def _clone_settings(settings: DigestSettings) -> DigestSettings:
+    data = asdict(settings)
+    return DigestSettings(
+        enabled=bool(data["enabled"]),
+        target_channel_id=data["target_channel_id"],
+        target_channel_username=data["target_channel_username"],
+        target_channel_title=data["target_channel_title"],
+        filter_ads=bool(data["filter_ads"]),
+        custom_instructions=str(data["custom_instructions"]),
+        cursors=dict(data["cursors"]),
+        recent_items={k: list(v) for k, v in data["recent_items"].items()},
+        last_run_at=data["last_run_at"],
+        last_run_status=data["last_run_status"],
+        last_run_summary=data["last_run_summary"],
+        last_model_used=data["last_model_used"],
+        total_runs=int(data["total_runs"]),
+        total_input_tokens=int(data["total_input_tokens"]),
+        total_output_tokens=int(data["total_output_tokens"]),
+    )
+
+
+class DigestStore:
+    """Персистентное хранилище настроек и курсоров публичного канала-дайджеста."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._cached_mtime_ns: Optional[int] = None
+        self._cached_settings: Optional[DigestSettings] = None
+
+    def load(self) -> DigestSettings:
+        if not self.path.exists():
+            self._cached_mtime_ns = None
+            self._cached_settings = None
+            return DigestSettings()
+
+        try:
+            mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = None
+
+        if (
+            mtime_ns is not None
+            and mtime_ns == self._cached_mtime_ns
+            and self._cached_settings is not None
+        ):
+            return _clone_settings(self._cached_settings)
+
+        try:
+            raw: Dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.warning("Не удалось прочитать %s: %s", self.path, e)
+            return DigestSettings()
+
+        if not isinstance(raw, dict):
+            return DigestSettings()
+
+        loaded = DigestSettings(
+            enabled=bool(raw.get("enabled", False)),
+            target_channel_id=raw.get("target_channel_id"),
+            target_channel_username=raw.get("target_channel_username"),
+            target_channel_title=raw.get("target_channel_title"),
+            filter_ads=bool(raw.get("filter_ads", True)),
+            custom_instructions=str(raw.get("custom_instructions") or ""),
+            cursors=raw.get("cursors") if isinstance(raw.get("cursors"), dict) else {},
+            recent_items=raw.get("recent_items") if isinstance(raw.get("recent_items"), dict) else {},
+            last_run_at=raw.get("last_run_at"),
+            last_run_status=raw.get("last_run_status"),
+            last_run_summary=raw.get("last_run_summary"),
+            last_model_used=raw.get("last_model_used"),
+            total_runs=int(raw.get("total_runs") or 0),
+            total_input_tokens=int(raw.get("total_input_tokens") or 0),
+            total_output_tokens=int(raw.get("total_output_tokens") or 0),
+        ).normalized()
+
+        self._cached_mtime_ns = mtime_ns
+        self._cached_settings = _clone_settings(loaded)
+        return loaded
+
+    def save(self, settings: DigestSettings) -> DigestSettings:
+        normalized = settings.normalized()
+        atomic_write_json(self.path, asdict(normalized), mode=0o600)
+        try:
+            self._cached_mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+            self._cached_mtime_ns = None
+        self._cached_settings = _clone_settings(normalized)
+        return normalized
+
+    def is_ready_to_publish(self) -> bool:
+        return self.load().is_ready_to_publish()
+
+    def should_retain_tail(self) -> bool:
+        return self.load().should_retain_tail()
+
+    def get_cursor(self, username: str) -> int:
+        key = _normalize_username(username)
+        if not key:
+            return 0
+        return int(self.load().cursors.get(key, 0))
+
+    def set_target_channel(
+        self,
+        chat_id: int,
+        title: Optional[str] = None,
+        username: Optional[str] = None,
+        *,
+        auto_enable: Optional[bool] = None,
+    ) -> DigestSettings:
+        current = self.load()
+        current.target_channel_id = int(chat_id)
+        current.target_channel_title = (title or "").strip() or current.target_channel_title
+        current.target_channel_username = _normalize_username(username)
+        if auto_enable is not None:
+            current.enabled = bool(auto_enable)
+        return self.save(current)
+
+    def clear_target_channel(self) -> DigestSettings:
+        current = self.load()
+        current.enabled = False
+        current.target_channel_id = None
+        current.target_channel_username = None
+        current.target_channel_title = None
+        return self.save(current)
+
+    def update(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        filter_ads: Optional[bool] = None,
+        custom_instructions: Optional[str] = None,
+    ) -> DigestSettings:
+        current = self.load()
+        if enabled is not None:
+            if enabled and current.target_channel_id is None:
+                raise ValueError("Сначала подключите целевой канал для публикации дайджестов.")
+            current.enabled = bool(enabled)
+        if filter_ads is not None:
+            current.filter_ads = bool(filter_ads)
+        if custom_instructions is not None:
+            current.custom_instructions = str(custom_instructions).strip()[:MAX_CUSTOM_INSTRUCTIONS_LEN]
+        return self.save(current)
+
+    def commit_digest_run(
+        self,
+        *,
+        new_cursors: Dict[str, int],
+        new_recent_items: Dict[str, List[str]],
+        status: str,
+        summary: str,
+        model_used: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        now_utc: Optional[datetime] = None,
+    ) -> DigestSettings:
+        current = self.load()
+        for uname, msg_id in new_cursors.items():
+            key = _normalize_username(uname)
+            if not key:
+                continue
+            cid = int(msg_id or 0)
+            if cid > 0:
+                current.cursors[key] = max(int(current.cursors.get(key, 0)), cid)
+
+        for uname, items in new_recent_items.items():
+            key = _normalize_username(uname)
+            if not key:
+                continue
+            cleaned = [str(x).strip()[:240] for x in items if str(x).strip()]
+            if cleaned:
+                current.recent_items[key] = cleaned[-MAX_RECENT_ITEMS_PER_SOURCE:]
+
+        ref_iso = (
+            now_utc.astimezone(timezone.utc).isoformat(timespec="seconds")
+            if now_utc is not None
+            else _now_iso_utc()
+        )
+        current.last_run_at = ref_iso
+        current.last_run_status = status
+        current.last_run_summary = summary
+        if model_used:
+            current.last_model_used = model_used
+        current.total_runs = int(current.total_runs or 0) + 1
+        current.total_input_tokens = int(current.total_input_tokens or 0) + max(0, int(input_tokens))
+        current.total_output_tokens = int(current.total_output_tokens or 0) + max(0, int(output_tokens))
+        return self.save(current)
+
+    def record_run_result(
+        self,
+        *,
+        status: str,
+        summary: str,
+        model_used: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        now_utc: Optional[datetime] = None,
+    ) -> DigestSettings:
+        """Фиксирует статус пропуска/ошибки без сдвига курсоров last_digested_msg_id."""
+        current = self.load()
+        ref_iso = (
+            now_utc.astimezone(timezone.utc).isoformat(timespec="seconds")
+            if now_utc is not None
+            else _now_iso_utc()
+        )
+        current.last_run_at = ref_iso
+        current.last_run_status = status
+        current.last_run_summary = summary
+        if model_used:
+            current.last_model_used = model_used
+        if input_tokens > 0 or output_tokens > 0:
+            current.total_input_tokens = int(current.total_input_tokens or 0) + max(0, int(input_tokens))
+            current.total_output_tokens = int(current.total_output_tokens or 0) + max(0, int(output_tokens))
+        return self.save(current)

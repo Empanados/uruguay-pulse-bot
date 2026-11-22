@@ -461,10 +461,18 @@ def save_chat_archive_atomic(
     os.replace(tmp_path, archive_path)
 
 
-def prune_chat_archive(archive_path: Path, up_to_id: int) -> bool:
+def prune_chat_archive(
+    archive_path: Path,
+    up_to_id: int,
+    *,
+    keep_after_id: Optional[int] = None,
+    keep_after_unixtime: Optional[int] = None,
+) -> bool:
     """
     Удаляет из локального JSON-архива уже выгруженные в Google Drive сообщения (id <= up_to_id),
     сохраняя все метаданные, счётчик total_messages, last_message_id и словарь topics.
+    Если заданы keep_after_id / keep_after_unixtime, сообщения новее этих границ сохраняются
+    (например, пока их не обработает дайджест или для контекста reply-тредов).
     Возвращает True, если архив был сжат.
     """
     if up_to_id <= 0 or not archive_path.exists():
@@ -474,15 +482,33 @@ def prune_chat_archive(archive_path: Path, up_to_id: int) -> bool:
     if not meta or not messages:
         return False
 
+    effective_max_prune_id = int(up_to_id)
+    if keep_after_id is not None and keep_after_id >= 0:
+        effective_max_prune_id = min(effective_max_prune_id, int(keep_after_id))
+    if effective_max_prune_id <= 0:
+        return False
+
     remaining: List[Dict[str, Any]] = []
     pruned_now = 0
+    max_pruned_id = 0
     for m in messages:
         try:
             mid = int(m.get("id", 0))
         except (TypeError, ValueError):
             continue
-        if mid <= up_to_id:
+        can_prune = mid <= effective_max_prune_id
+        if can_prune and keep_after_unixtime is not None:
+            raw_ts = m.get("date_unixtime")
+            try:
+                msg_ts = int(raw_ts) if raw_ts is not None else 0
+            except (TypeError, ValueError):
+                msg_ts = 0
+            if msg_ts > 0 and msg_ts >= int(keep_after_unixtime):
+                can_prune = False
+        if can_prune:
             pruned_now += 1
+            if mid > max_pruned_id:
+                max_pruned_id = mid
         else:
             remaining.append(m)
 
@@ -506,7 +532,7 @@ def prune_chat_archive(archive_path: Path, up_to_id: int) -> bool:
         last_message_id=max(last_id, up_to_id),
         messages=remaining,
         topics=topics_map,
-        pruned_up_to_id=max(prev_pruned_up_to, up_to_id),
+        pruned_up_to_id=max(prev_pruned_up_to, max_pruned_id),
         pruned_messages_count=prev_pruned_count + pruned_now,
     )
     return True

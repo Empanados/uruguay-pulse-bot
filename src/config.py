@@ -9,6 +9,8 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_BOT_TIMEZONE = "America/Montevideo"
 DEFAULT_GDRIVE_SCOPES = "https://www.googleapis.com/auth/drive.file"
+DEFAULT_DIGEST_MODEL = "gemini-flash-latest"
+DEFAULT_DIGEST_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
 
 def normalize_timezone_name(raw: str, default: str = DEFAULT_BOT_TIMEZONE) -> str:
@@ -93,6 +95,15 @@ class BotConfig:
     SCHEDULE_CONFIG_PATH: Path = field(
         default_factory=lambda: BASE_DIR / "storage" / "schedule_settings.json"
     )
+    DIGEST_CONFIG_PATH: Path = field(
+        default_factory=lambda: BASE_DIR / "storage" / "digest_settings.json"
+    )
+
+    GEMINI_API_KEY: str = ""
+    DIGEST_MODEL: str = DEFAULT_DIGEST_MODEL
+    DIGEST_FALLBACK_MODEL: str = DEFAULT_DIGEST_FALLBACK_MODEL
+    DIGEST_DEFAULT_HOURS: int = 8
+    DIGEST_RETENTION_HOURS: int = 48
 
     GOOGLE_CLIENT_ID: str = ""
     GOOGLE_CLIENT_SECRET: str = ""
@@ -148,6 +159,21 @@ class BotConfig:
             GDRIVE_TOKEN_PATH=storage_dir / "gdrive_token.json",
             GDRIVE_CONFIG_PATH=storage_dir / "gdrive_config.json",
             SCHEDULE_CONFIG_PATH=storage_dir / "schedule_settings.json",
+            DIGEST_CONFIG_PATH=storage_dir / "digest_settings.json",
+            GEMINI_API_KEY=(
+                os.getenv("GEMINI_API_KEY", "").strip()
+                or os.getenv("GOOGLE_API_KEY", "").strip()
+            ),
+            DIGEST_MODEL=(
+                os.getenv("DIGEST_MODEL", DEFAULT_DIGEST_MODEL).strip()
+                or DEFAULT_DIGEST_MODEL
+            ),
+            DIGEST_FALLBACK_MODEL=(
+                os.getenv("DIGEST_FALLBACK_MODEL", DEFAULT_DIGEST_FALLBACK_MODEL).strip()
+                or DEFAULT_DIGEST_FALLBACK_MODEL
+            ),
+            DIGEST_DEFAULT_HOURS=max(1, _parse_int(os.getenv("DIGEST_DEFAULT_HOURS", ""), 8)),
+            DIGEST_RETENTION_HOURS=max(8, _parse_int(os.getenv("DIGEST_RETENTION_HOURS", ""), 48)),
             GOOGLE_CLIENT_ID=os.getenv("GOOGLE_CLIENT_ID", "").strip(),
             GOOGLE_CLIENT_SECRET=os.getenv("GOOGLE_CLIENT_SECRET", "").strip(),
             GOOGLE_DRIVE_SCOPES=os.getenv("GOOGLE_DRIVE_SCOPES", DEFAULT_GDRIVE_SCOPES).strip()
@@ -193,6 +219,7 @@ class BotConfig:
             self.GDRIVE_TOKEN_PATH,
             self.GDRIVE_CONFIG_PATH,
             self.SCHEDULE_CONFIG_PATH,
+            self.DIGEST_CONFIG_PATH,
         ):
             if sensitive_file.exists():
                 try:

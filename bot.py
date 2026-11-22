@@ -42,6 +42,10 @@ from src.chat_store import (
     split_chat_references,
 )
 from src.config import BotConfig, config as default_config
+from src.digest_llm import DigestApiError, DigestNotConfiguredError, GeminiDigestClient
+from src.digest_prep import prepare_public_digest_input
+from src.digest_render import render_digest_messages, verify_digest_sources
+from src.digest_store import DigestSettings, DigestStore
 from src.gdrive_client import (
     GDocsApiDisabledError,
     GDriveApiError,
@@ -96,6 +100,7 @@ chat_store = ChatListStore(
 telethon_mgr = TelethonManager(cfg)
 gdrive_mgr = GoogleDriveManager(cfg)
 schedule_store = ScheduleStore(cfg.SCHEDULE_CONFIG_PATH, default_timezone=cfg.BOT_TIMEZONE)
+digest_store = DigestStore(cfg.DIGEST_CONFIG_PATH)
 _qr_wait_tasks: Dict[int, asyncio.Task] = {}
 _auth_ui_locks: Dict[int, asyncio.Lock] = {}
 _last_auth_phones: Dict[int, str] = {}
@@ -121,6 +126,8 @@ class BotStates(StatesGroup):
     waiting_gdrive_oauth_code = State()
     waiting_schedule_hours = State()
     waiting_schedule_tz = State()
+    waiting_digest_channel = State()
+    waiting_digest_instructions = State()
 
 
 def is_user_allowed(
@@ -212,6 +219,8 @@ def format_telethon_error(exc: Exception) -> str:
             GDriveNotConfiguredError,
             GDriveNotAuthorizedError,
             GDriveApiError,
+            DigestNotConfiguredError,
+            DigestApiError,
             ValueError,
         ),
     ):
@@ -353,14 +362,31 @@ def _format_bytes_human(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.2f} МБ"
 
 
+def _format_digest_status_short(
+    dcfg: DigestSettings,
+    bot_cfg: Optional[BotConfig] = None,
+) -> str:
+    acfg = bot_cfg or cfg
+    if not acfg.GEMINI_API_KEY:
+        return "🔴 нет GEMINI_API_KEY"
+    if dcfg.target_channel_id is None:
+        return "🟡 канал не подключён"
+    target = html.escape(dcfg.target_channel_label())
+    if dcfg.enabled:
+        return f"🟢 → {target}"
+    return f"⏸ выключен ({target})"
+
+
 def build_main_menu_text(
     chats: List[Dict],
     mgr: TelethonManager,
     gdrive: Optional[GoogleDriveManager] = None,
     sched_store: Optional[ScheduleStore] = None,
+    dig_store: Optional[DigestStore] = None,
 ) -> str:
     active_gdrive = gdrive or gdrive_mgr
     active_sched = sched_store or schedule_store
+    active_digest = dig_store or digest_store
 
     if not mgr.has_credentials():
         auth_line = "🔴 Telegram API не настроен (нет <code>TG_API_ID</code> / <code>TG_API_HASH</code>)"
@@ -384,6 +410,8 @@ def build_main_menu_text(
 
     sched_cfg = active_sched.load()
     sched_line = f"⏰ <b>Автовыгрузка:</b> {html.escape(format_schedule_line(sched_cfg))}"
+    digest_cfg = active_digest.load()
+    digest_line = f"📰 <b>Дайджест в канал:</b> {_format_digest_status_short(digest_cfg)}"
 
     lines = [
         "📚 <b>Telegram → Google Drive (NotebookLM) Экспортёр</b>",
@@ -391,6 +419,7 @@ def build_main_menu_text(
         auth_line,
         gd_line,
         sched_line,
+        digest_line,
     ]
     if is_sync_busy():
         busy_desc = html.escape(_active_sync_label or "выгрузка чатов")
@@ -443,7 +472,12 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔒 Приватный чат", callback_data="menu:add_private"),
         ]
     )
-    rows.append([InlineKeyboardButton(text="🗑 Удалить чат", callback_data="menu:remove")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="🗑 Удалить чат", callback_data="menu:remove"),
+            InlineKeyboardButton(text="📰 Дайджест", callback_data="menu:digest"),
+        ]
+    )
     rows.append(
         [
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
@@ -457,10 +491,12 @@ def build_settings_view(
     mgr: TelethonManager,
     gdrive: Optional[GoogleDriveManager] = None,
     sched_store: Optional[ScheduleStore] = None,
+    dig_store: Optional[DigestStore] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Строит экран настроек: Telegram-аккаунт, Google Диск и расписание."""
+    """Строит экран настроек: Telegram-аккаунт, Google Диск, расписание и дайджест."""
     active_gdrive = gdrive or gdrive_mgr
     active_sched = sched_store or schedule_store
+    active_digest = dig_store or digest_store
 
     if not mgr.has_credentials():
         tg_status = "🔴 не настроен (нет TG_API_ID / TG_API_HASH)"
@@ -479,11 +515,13 @@ def build_settings_view(
         gd_line = "🟡 требуется подключение"
 
     sched_line = html.escape(format_schedule_line(active_sched.load()))
+    digest_line = _format_digest_status_short(active_digest.load())
     text = (
         "⚙️ <b>Настройки бота</b>\n\n"
         f"• 🔑 Telegram-аккаунт: {tg_status}\n"
         f"• ☁️ Google Диск: {gd_line}\n"
-        f"• ⏰ Автовыгрузка: {sched_line}\n\n"
+        f"• ⏰ Автовыгрузка: {sched_line}\n"
+        f"• 📰 Дайджест в канал: {digest_line}\n\n"
         "Выберите раздел:"
     )
     kb = InlineKeyboardMarkup(
@@ -491,6 +529,7 @@ def build_settings_view(
             [InlineKeyboardButton(text="🔑 Telegram-аккаунт", callback_data="menu:auth")],
             [InlineKeyboardButton(text="☁️ Google Диск", callback_data="menu:gdrive")],
             [InlineKeyboardButton(text="⏰ Расписание", callback_data="menu:schedule")],
+            [InlineKeyboardButton(text="📰 Дайджест в канал", callback_data="menu:digest")],
             [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="menu:refresh")],
         ]
     )
@@ -782,15 +821,13 @@ def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKe
         return InlineKeyboardButton(text=label, callback_data=f"sched:hours:{hours}")
 
     preset_btns = [_preset_btn(h) for h in INTERVAL_PRESETS_HOURS]
-    preset_row_1 = preset_btns[:4]
-    preset_row_2 = preset_btns[4:]
+    preset_rows = [preset_btns[i : i + 3] for i in range(0, len(preset_btns), 3)]
 
     toggle_label = "⏸ Выключить расписание" if norm.enabled else "▶️ Включить расписание"
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=toggle_label, callback_data="sched:toggle")],
-            preset_row_1,
-            preset_row_2,
+            *preset_rows,
             [
                 InlineKeyboardButton(text="✏️ Свой интервал (ч)", callback_data="sched:hours_custom"),
                 InlineKeyboardButton(text="🌍 Часовой пояс", callback_data="sched:tz_menu"),
@@ -824,6 +861,137 @@ def build_schedule_timezone_keyboard(current_tz: str) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="✏️ Ввести пояс вручную", callback_data="sched:tz_custom")])
     rows.append([InlineKeyboardButton(text="⬅️ Назад к расписанию", callback_data="menu:schedule")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_digest_panel_view(
+    digest_cfg: DigestSettings,
+    sched_cfg: ScheduleSettings,
+    chats: List[Dict[str, Any]],
+    *,
+    bot_cfg: Optional[BotConfig] = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит панель управления публичным каналом-дайджестом (/digest)."""
+    acfg = bot_cfg or cfg
+    dcfg = digest_cfg.normalized()
+    scfg = sched_cfg.normalized()
+
+    public_sources = [
+        c
+        for c in chats
+        if not is_private_chat_entry(c)
+        and not dcfg.matches_target_channel(username=c.get("username"), chat_id=c.get("chat_id"))
+    ]
+    private_count = sum(1 for c in chats if is_private_chat_entry(c))
+
+    api_line = (
+        f"🟢 подключён (<code>{html.escape(acfg.DIGEST_MODEL)}</code>, "
+        f"резерв <code>{html.escape(acfg.DIGEST_FALLBACK_MODEL)}</code>)"
+        if acfg.GEMINI_API_KEY
+        else "🔴 не задан <code>GEMINI_API_KEY</code> (добавьте ключ из Google AI Studio в переменные окружения)"
+    )
+
+    if dcfg.target_channel_id is not None:
+        ch_label = html.escape(dcfg.target_channel_label())
+        if dcfg.target_channel_username:
+            ch_line = f'📢 <a href="https://t.me/{html.escape(dcfg.target_channel_username)}">{ch_label}</a>'
+        else:
+            ch_line = f"📢 <b>{ch_label}</b>"
+    else:
+        ch_line = "🟡 <i>не подключён</i>"
+
+    status_line = "🟢 <b>Включён</b> (публикуется автоматически после плановой выгрузки)" if dcfg.enabled else "⏸ <b>Выключен</b>"
+    sched_line = html.escape(format_schedule_line(scfg))
+    ads_line = "включён" if dcfg.filter_ads else "выключен"
+
+    lines = [
+        "📰 <b>Публичный канал-дайджест (сводки на русском)</b>",
+        "",
+        f"• Автопубликация: {status_line}",
+        f"• Канал: {ch_line}",
+        f"• Gemini API: {api_line}",
+        f"• Общее расписание: {sched_line}",
+        f"• Публичных источников: <b>{len(public_sources)}</b>"
+        + (f" <i>(приватных исключено: {private_count})</i>" if private_count else ""),
+        f"• Фильтр рекламы: <b>{ads_line}</b>",
+    ]
+    if dcfg.custom_instructions:
+        preview_instr = html.escape(dcfg.custom_instructions[:120])
+        if len(dcfg.custom_instructions) > 120:
+            preview_instr += "…"
+        lines.append(f"• Доп. инструкции: <i>{preview_instr}</i>")
+
+    if dcfg.last_run_at:
+        try:
+            last_dt = datetime.fromisoformat(dcfg.last_run_at.replace("Z", "+00:00")).astimezone(
+                ZoneInfo(scfg.timezone)
+            )
+            last_str = last_dt.strftime("%d.%m.%Y %H:%M")
+        except Exception:
+            last_str = dcfg.last_run_at
+        lines.append(f"• Последний выпуск: {last_str} ({html.escape(dcfg.last_run_status or 'ok')})")
+        if dcfg.last_run_summary:
+            lines.append(f"  <i>{html.escape(dcfg.last_run_summary)}</i>")
+
+    if dcfg.total_runs > 0 or dcfg.total_input_tokens > 0:
+        tok_total = dcfg.total_input_tokens + dcfg.total_output_tokens
+        lines.append(
+            f"• Всего выпусков: <b>{dcfg.total_runs}</b> · токенов: "
+            f"<b>{tok_total:,}</b> (in {dcfg.total_input_tokens:,} / out {dcfg.total_output_tokens:,})".replace(",", " ")
+        )
+
+    lines.extend(
+        [
+            "",
+            "💡 <i>Работает в едином проходе с выгрузкой на Google Диск: скачанные публичные посты "
+            "сразу анализируются Gemini без повторного скачивания из Telegram.</i>",
+        ]
+    )
+
+    rows: List[List[InlineKeyboardButton]] = []
+    if dcfg.target_channel_id is not None:
+        toggle_text = "⏸ Выключить автопубликацию" if dcfg.enabled else "▶️ Включить автопубликацию"
+        rows.append([InlineKeyboardButton(text=toggle_text, callback_data="digest:toggle")])
+
+    channel_btn_text = "📢 Сменить канал" if dcfg.target_channel_id is not None else "📢 Подключить канал"
+    channel_row = [InlineKeyboardButton(text=channel_btn_text, callback_data="digest:set_channel")]
+    if dcfg.target_channel_id is not None:
+        channel_row.append(InlineKeyboardButton(text="🔌 Отключить канал", callback_data="digest:clear_channel"))
+    rows.append(channel_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(text="🧪 Тест в личку (dry-run)", callback_data="digest:test"),
+            InlineKeyboardButton(text="🚀 Опубликовать сейчас", callback_data="digest:publish_now"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"🚫 Реклама: {'скрывать' if dcfg.filter_ads else 'показывать'}",
+                callback_data="digest:toggle_ads",
+            ),
+            InlineKeyboardButton(text="✏️ Инструкции", callback_data="digest:set_instructions"),
+        ]
+    )
+    if not scfg.enabled or scfg.interval_hours != acfg.DIGEST_DEFAULT_HOURS:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"⏰ Включить расписание раз в {acfg.DIGEST_DEFAULT_HOURS} ч",
+                    callback_data=f"digest:set_sched:{acfg.DIGEST_DEFAULT_HOURS}",
+                )
+            ]
+        )
+    else:
+        rows.append([InlineKeyboardButton(text="⏰ Настроить расписание", callback_data="menu:schedule")])
+
+    rows.append(
+        [
+            InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+            InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_download_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
@@ -1538,6 +1706,356 @@ def format_batch_sync_report(
     return status, short_summary, full_report
 
 
+@dataclass
+class DigestRunOutcome:
+    status: str  # "ok" | "skipped" | "error"
+    summary: str
+    published_messages: int = 0
+    active_sources: int = 0
+    total_public_sources: int = 0
+    total_items: int = 0
+    dropped_unverified: int = 0
+    model_used: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    rendered_messages: List[str] = field(default_factory=list)
+    error: str = ""
+
+
+def _resolve_active_digest_store(
+    active_digest_store: Optional[DigestStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+) -> DigestStore:
+    if active_digest_store is not None:
+        return active_digest_store
+    if active_cfg is not None:
+        return DigestStore(active_cfg.DIGEST_CONFIG_PATH)
+    return digest_store
+
+
+def _resolve_active_schedule_store(
+    active_schedule_store: Optional[ScheduleStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+) -> ScheduleStore:
+    if active_schedule_store is not None:
+        return active_schedule_store
+    if active_cfg is not None:
+        return ScheduleStore(active_cfg.SCHEDULE_CONFIG_PATH, default_timezone=active_cfg.BOT_TIMEZONE)
+    return schedule_store
+
+
+def _prune_archive_safely(
+    archive_path: Path,
+    username: str,
+    committed_id: int,
+    *,
+    active_digest_store: Optional[DigestStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+    now_ts: Optional[int] = None,
+) -> bool:
+    """
+    Безопасно сжимает локальный архив после выгрузки на Google Диск.
+    Для публичных чатов при подключённом дайджесте сохраняет сообщения, ещё не обработанные
+    дайджестом (id > last_digested_msg_id), а также короткий контекстный хвост (DIGEST_RETENTION_HOURS)
+    для склейки reply-тредов и тестового прогона.
+    """
+    if committed_id <= 0 or not archive_path.exists():
+        return False
+    ds = _resolve_active_digest_store(active_digest_store, active_cfg)
+    acfg = active_cfg or cfg
+    clean_uname = username.lstrip("@").strip().lower()
+    if not is_private_chat_key(clean_uname):
+        dcfg = ds.load()
+        if dcfg.should_retain_tail() and not dcfg.matches_target_channel(username=clean_uname):
+            cursor_id = int(dcfg.cursors.get(clean_uname, 0))
+            keep_after_id = cursor_id if cursor_id > 0 else None
+            ref_ts = int(now_ts if now_ts is not None else time.time())
+            keep_after_ts = ref_ts - max(1, int(acfg.DIGEST_RETENTION_HOURS)) * 3600
+            return prune_chat_archive(
+                archive_path,
+                committed_id,
+                keep_after_id=keep_after_id,
+                keep_after_unixtime=keep_after_ts,
+            )
+    return prune_chat_archive(archive_path, committed_id)
+
+
+def _format_digest_outcome_report_line(
+    outcome: DigestRunOutcome,
+    target_label: str,
+) -> str:
+    if outcome.status == "ok":
+        tok_total = outcome.input_tokens + outcome.output_tokens
+        tok_part = f", {tok_total:,} tok".replace(",", " ") if tok_total > 0 else ""
+        model_part = f" · <code>{html.escape(outcome.model_used)}</code>" if outcome.model_used else ""
+        return (
+            f"📰 <b>Дайджест опубликован</b> в <b>{html.escape(target_label)}</b>: "
+            f"{outcome.active_sources}/{outcome.total_public_sources} источн., "
+            f"{outcome.total_items} тезисов{tok_part}{model_part}"
+        )
+    if outcome.status == "skipped":
+        return f"📰 <b>Дайджест:</b> пропущен ({html.escape(outcome.summary)})"
+    err_text = outcome.error or outcome.summary or "неизвестная ошибка"
+    return f"⚠️ <b>Дайджест не опубликован:</b> {html.escape(err_text)}"
+
+
+async def perform_digest_generation(
+    bot: Bot,
+    *,
+    dry_run: bool = False,
+    preview_chat_id: Optional[int] = None,
+    active_chat_store: Optional[ChatListStore] = None,
+    active_digest_store: Optional[DigestStore] = None,
+    active_schedule_store: Optional[ScheduleStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+    active_llm_client: Optional[GeminiDigestClient] = None,
+    now_utc: Optional[datetime] = None,
+) -> DigestRunOutcome:
+    """
+    Собирает русскоязычный дайджест по публичным источникам из локальных архивов,
+    проверяет все ссылки-цитаты и публикует в целевой канал (или в личку при dry_run=True).
+    """
+    cs = active_chat_store or chat_store
+    acfg = active_cfg or cfg
+    ds = _resolve_active_digest_store(active_digest_store, active_cfg)
+    ss = _resolve_active_schedule_store(active_schedule_store, active_cfg)
+
+    dcfg = ds.load()
+    scfg = ss.load()
+
+    if active_llm_client is None and not acfg.GEMINI_API_KEY:
+        err = (
+            "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY). "
+            "Добавьте ключ Google AI Studio в переменные окружения."
+        )
+        if not dry_run:
+            ds.record_run_result(status="error", summary="нет GEMINI_API_KEY", now_utc=now_utc)
+        if dry_run and preview_chat_id is not None:
+            await send_safe_message(bot, preview_chat_id, f"❌ {html.escape(err)}")
+        return DigestRunOutcome(status="error", summary="нет GEMINI_API_KEY", error=err)
+
+    if not dry_run and dcfg.target_channel_id is None:
+        err = "Целевой канал для дайджеста не подключён. Настройте его через /digest."
+        return DigestRunOutcome(status="error", summary="канал не подключён", error=err)
+
+    lookback_hours = scfg.interval_hours if scfg.enabled else acfg.DIGEST_DEFAULT_HOURS
+    prepared = await asyncio.to_thread(
+        prepare_public_digest_input,
+        chat_store=cs,
+        archive_dir=acfg.CHATS_ARCHIVE_DIR,
+        digest_settings=dcfg,
+        lookback_hours=lookback_hours,
+        dry_run=dry_run,
+        now_utc=now_utc,
+    )
+
+    if not prepared.sources:
+        if not dry_run:
+            if prepared.cursors_for_empty:
+                cur = ds.load()
+                for uname, mid in prepared.cursors_for_empty.items():
+                    if mid > int(cur.cursors.get(uname, 0)):
+                        cur.cursors[uname] = mid
+                ds.save(cur)
+            ds.record_run_result(status="skipped", summary="новых сообщений нет", now_utc=now_utc)
+        if dry_run and preview_chat_id is not None:
+            await send_safe_message(
+                bot,
+                preview_chat_id,
+                f"ℹ️ <b>Тестовый дайджест:</b> за последние {lookback_hours} {format_hours_unit(lookback_hours)} "
+                f"новых содержательных сообщений в публичных источниках не найдено "
+                f"(публичных источников: {prepared.total_public_sources}).\n"
+                "Если чаты ещё не синхронизированы, сначала нажмите <b>🔄 Синхронизировать все</b>.",
+            )
+        return DigestRunOutcome(
+            status="skipped",
+            summary="новых сообщений нет",
+            total_public_sources=prepared.total_public_sources,
+        )
+
+    owns_client = active_llm_client is None
+    client = active_llm_client or GeminiDigestClient(
+        acfg.GEMINI_API_KEY,
+        primary_model=acfg.DIGEST_MODEL,
+        fallback_model=acfg.DIGEST_FALLBACK_MODEL,
+    )
+    try:
+        gen = await client.generate_digest(
+            prepared.sources,
+            custom_instructions=dcfg.custom_instructions,
+            inter_batch_delay_seconds=1.5 if owns_client else 0.0,
+        )
+    except Exception as exc:
+        err_msg = format_telethon_error(exc)
+        logger.warning("Ошибка генерации дайджеста: %s", err_msg)
+        if not dry_run:
+            ds.record_run_result(status="error", summary=err_msg[:200], now_utc=now_utc)
+        if dry_run and preview_chat_id is not None:
+            await send_safe_message(
+                bot,
+                preview_chat_id,
+                f"❌ <b>Ошибка тестового дайджеста:</b> {html.escape(err_msg)}",
+            )
+        return DigestRunOutcome(
+            status="error",
+            summary=err_msg[:200],
+            total_public_sources=prepared.total_public_sources,
+            error=err_msg,
+        )
+    finally:
+        if owns_client:
+            await client.close()
+
+    verified = verify_digest_sources(gen.raw_sources, prepared.sources)
+    dropped_unverified = sum(v.dropped_unverified_count for v in verified)
+    active_verified = [v for v in verified if v.items]
+    total_items = sum(len(v.items) for v in active_verified)
+
+    rendered_parts = render_digest_messages(
+        verified,
+        total_public_sources=prepared.total_public_sources,
+        window_start_ts=prepared.window_start_ts,
+        window_end_ts=prepared.window_end_ts,
+        timezone_name=scfg.timezone,
+        channel_title=dcfg.target_channel_title or "Пульс Уругвая · Сводки",
+        dry_run=dry_run,
+    )
+
+    if not rendered_parts:
+        summary_note = "значимых обновлений нет (только шум/повторы)"
+        if not dry_run:
+            new_cursors = dict(prepared.cursors_for_empty)
+            for s in prepared.sources:
+                new_cursors[s.username] = s.max_msg_id
+            cur = ds.load()
+            for uname, mid in new_cursors.items():
+                if mid > int(cur.cursors.get(uname, 0)):
+                    cur.cursors[uname] = mid
+            ds.save(cur)
+            ds.record_run_result(
+                status="skipped",
+                summary=summary_note,
+                model_used=gen.primary_model_label,
+                input_tokens=gen.input_tokens,
+                output_tokens=gen.output_tokens,
+                now_utc=now_utc,
+            )
+        if dry_run and preview_chat_id is not None:
+            await send_safe_message(
+                bot,
+                preview_chat_id,
+                f"ℹ️ <b>Тестовый дайджест:</b> {html.escape(summary_note)} "
+                f"(проанализировано источников: {len(prepared.sources)}, модель: <code>{html.escape(gen.primary_model_label)}</code>).",
+            )
+        return DigestRunOutcome(
+            status="skipped",
+            summary=summary_note,
+            total_public_sources=prepared.total_public_sources,
+            dropped_unverified=dropped_unverified,
+            model_used=gen.primary_model_label,
+            input_tokens=gen.input_tokens,
+            output_tokens=gen.output_tokens,
+        )
+
+    dest_chat_id = preview_chat_id if dry_run else dcfg.target_channel_id
+    if dest_chat_id is None:
+        return DigestRunOutcome(
+            status="error",
+            summary="не указан чат назначения",
+            error="Не указан чат назначения для отправки дайджеста.",
+        )
+
+    published_count = 0
+    try:
+        for idx, part_html in enumerate(rendered_parts):
+            await bot.send_message(
+                chat_id=dest_chat_id,
+                text=part_html,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                disable_notification=(idx > 0),
+            )
+            published_count += 1
+    except Exception as exc:
+        err_msg = f"Не удалось отправить дайджест в канал: {exc}"
+        logger.error(err_msg)
+        if not dry_run:
+            ds.record_run_result(
+                status="error",
+                summary=err_msg[:200],
+                model_used=gen.primary_model_label,
+                input_tokens=gen.input_tokens,
+                output_tokens=gen.output_tokens,
+                now_utc=now_utc,
+            )
+        return DigestRunOutcome(
+            status="error",
+            summary=err_msg[:200],
+            published_messages=published_count,
+            active_sources=len(active_verified),
+            total_public_sources=prepared.total_public_sources,
+            total_items=total_items,
+            dropped_unverified=dropped_unverified,
+            model_used=gen.primary_model_label,
+            input_tokens=gen.input_tokens,
+            output_tokens=gen.output_tokens,
+            rendered_messages=rendered_parts,
+            error=err_msg,
+        )
+
+    summary_short = (
+        f"источников: {len(active_verified)}/{prepared.total_public_sources}, "
+        f"тезисов: {total_items}, сообщений: {published_count}"
+    )
+
+    if not dry_run:
+        new_cursors = dict(prepared.cursors_for_empty)
+        for s in prepared.sources:
+            new_cursors[s.username] = s.max_msg_id
+        new_recent = {v.username: [it.text for it in v.items] for v in active_verified}
+        ds.commit_digest_run(
+            new_cursors=new_cursors,
+            new_recent_items=new_recent,
+            status="ok",
+            summary=summary_short,
+            model_used=gen.primary_model_label,
+            input_tokens=gen.input_tokens,
+            output_tokens=gen.output_tokens,
+            now_utc=now_utc,
+        )
+        # Безопасно подрезаем уже выгруженные в GDrive и переваренные дайджестом сообщения (с сохранением хвоста 48ч)
+        for s in prepared.sources:
+            entry = cs.get_chat(s.username) or {}
+            gdrive_committed = max(
+                int(entry.get("live_doc_last_id") or 0),
+                int(entry.get("archive_exported_last_id") or 0),
+            )
+            if gdrive_committed > 0:
+                arch_path = acfg.CHATS_ARCHIVE_DIR / f"{s.username}.json"
+                await asyncio.to_thread(
+                    _prune_archive_safely,
+                    arch_path,
+                    s.username,
+                    gdrive_committed,
+                    active_digest_store=ds,
+                    active_cfg=acfg,
+                )
+
+    return DigestRunOutcome(
+        status="ok",
+        summary=summary_short,
+        published_messages=published_count,
+        active_sources=len(active_verified),
+        total_public_sources=prepared.total_public_sources,
+        total_items=total_items,
+        dropped_unverified=dropped_unverified,
+        model_used=gen.primary_model_label,
+        input_tokens=gen.input_tokens,
+        output_tokens=gen.output_tokens,
+        rendered_messages=rendered_parts,
+    )
+
+
 async def _sync_one_chat_pipeline(
     username: str,
     *,
@@ -1546,6 +2064,7 @@ async def _sync_one_chat_pipeline(
     active_telethon: Optional[TelethonManager] = None,
     active_gdrive: Optional[GoogleDriveManager] = None,
     active_chat_store: Optional[ChatListStore] = None,
+    active_digest_store: Optional[DigestStore] = None,
     active_cfg: Optional[BotConfig] = None,
 ) -> ChatSyncOutcome:
     tm = active_telethon or telethon_mgr
@@ -1701,7 +2220,14 @@ async def _sync_one_chat_pipeline(
                 on_doc_committed=_on_doc_committed,
             )
             if last_committed_id > 0:
-                await asyncio.to_thread(prune_chat_archive, archive_path, last_committed_id)
+                await asyncio.to_thread(
+                    _prune_archive_safely,
+                    archive_path,
+                    username,
+                    last_committed_id,
+                    active_digest_store=active_digest_store,
+                    active_cfg=acfg,
+                )
             first_day = entries[0].date_str.split(" ", 1)[0]
             last_day = entries[-1].date_str.split(" ", 1)[0]
             return ChatSyncOutcome(
@@ -1773,7 +2299,14 @@ async def _sync_one_chat_pipeline(
             live_doc_last_id=max_msg_id,
         )
         if max_msg_id > 0:
-            await asyncio.to_thread(prune_chat_archive, archive_path, max_msg_id)
+            await asyncio.to_thread(
+                _prune_archive_safely,
+                archive_path,
+                username,
+                max_msg_id,
+                active_digest_store=active_digest_store,
+                active_cfg=acfg,
+            )
 
         first_period = str(export_res.part_stats[0]["period"]).split(" — ", 1)[0]
         last_period = str(export_res.part_stats[-1]["period"]).split(" — ", 1)[-1]
@@ -1947,16 +2480,26 @@ async def perform_batch_sync(
     *,
     interactive_chat_id: Optional[int] = None,
     only_usernames: Optional[List[str]] = None,
+    run_digest: Optional[bool] = None,
     active_telethon: Optional[TelethonManager] = None,
     active_gdrive: Optional[GoogleDriveManager] = None,
     active_chat_store: Optional[ChatListStore] = None,
+    active_digest_store: Optional[DigestStore] = None,
+    active_schedule_store: Optional[ScheduleStore] = None,
+    active_llm_client: Optional[GeminiDigestClient] = None,
     active_cfg: Optional[BotConfig] = None,
 ) -> tuple[str, str]:
-    """Последовательно выгружает все (или выбранные) чаты в подпапки Google Диска и рассылает отчёт в Telegram."""
+    """Последовательно выгружает все (или выбранные) чаты в Google Диск и (при включённом дайджесте) публикует сводку в канал."""
     tm = active_telethon or telethon_mgr
     gm = active_gdrive or gdrive_mgr
     cs = active_chat_store or chat_store
+    acfg = active_cfg or cfg
+    ds = _resolve_active_digest_store(active_digest_store, active_cfg)
+    ss = _resolve_active_schedule_store(active_schedule_store, active_cfg)
     targets = sorted(set(notify_chat_ids))
+    should_run_digest = (only_usernames is None) if run_digest is None else bool(run_digest)
+    digest_outcome: Optional[DigestRunOutcome] = None
+    digest_target_label: str = ""
 
     async def _broadcast_error(msg: str, err_type: str = "") -> None:
         kb = _build_error_action_keyboard(err_type)
@@ -2067,7 +2610,8 @@ async def perform_batch_sync(
                     active_telethon=tm,
                     active_gdrive=gm,
                     active_chat_store=cs,
-                    active_cfg=active_cfg,
+                    active_digest_store=ds,
+                    active_cfg=acfg,
                 )
                 outcomes.append(outcome)
                 if not outcome.ok and outcome.fatal_auth:
@@ -2091,6 +2635,26 @@ async def perform_batch_sync(
                     return "error", "Telegram-сессия не авторизована"
             else:
                 await _run_batch_loop()
+
+            # Вариант 2 (единый проход): сразу после синхронизации публикуем дайджест по свежим публичным сообщениям
+            dcfg_now = ds.load()
+            if should_run_digest and dcfg_now.is_ready_to_publish() and any(o.ok for o in outcomes):
+                digest_target_label = dcfg_now.target_channel_label()
+                if status_message is not None:
+                    await _safe_edit_text(
+                        status_message,
+                        f"⏳ <b>{html.escape(trigger_label)}</b>: формирую дайджест в "
+                        f"<b>{html.escape(digest_target_label)}</b>...",
+                    )
+                digest_outcome = await perform_digest_generation(
+                    bot,
+                    dry_run=False,
+                    active_chat_store=cs,
+                    active_digest_store=ds,
+                    active_schedule_store=ss,
+                    active_cfg=acfg,
+                    active_llm_client=active_llm_client,
+                )
         finally:
             if status_message is not None:
                 try:
@@ -2108,6 +2672,10 @@ async def perform_batch_sync(
     status, short_summary, summary_html, new_files_html = build_batch_sync_report_parts(
         trigger_label, outcomes
     )
+    if digest_outcome is not None:
+        digest_line = _format_digest_outcome_report_line(digest_outcome, digest_target_label)
+        summary_html = f"{summary_html}\n\n{digest_line}"
+        short_summary = f"{short_summary}; дайджест: {digest_outcome.status}"
     full_report = f"{summary_html}\n\n{new_files_html}" if new_files_html else summary_html
     for cid in targets:
         if new_files_html and len(full_report) > 3900:
@@ -2435,11 +3003,35 @@ async def _show_settings_panel(
     chat_id: int,
     edit_target: Optional[Message] = None,
 ) -> None:
-    text, markup = build_settings_view(telethon_mgr, gdrive_mgr, schedule_store)
+    text, markup = build_settings_view(telethon_mgr, gdrive_mgr, schedule_store, digest_store)
     if edit_target is not None:
         await _safe_edit_text(edit_target, text, reply_markup=markup)
     else:
         await send_safe_message(bot, chat_id, text, reply_markup=markup)
+
+
+async def _show_digest_panel(
+    bot: Bot,
+    chat_id: int,
+    edit_target: Optional[Message] = None,
+) -> None:
+    dcfg = digest_store.load()
+    scfg = schedule_store.load()
+    chats = chat_store.list_chats()
+    text, markup = build_digest_panel_view(dcfg, scfg, chats, bot_cfg=cfg)
+    if edit_target is not None:
+        await _safe_edit_text(edit_target, text, reply_markup=markup)
+    else:
+        await send_safe_message(bot, chat_id, text, reply_markup=markup)
+
+
+@router.message(Command("digest"))
+async def cmd_digest(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(message.from_user.id)
+    await _show_digest_panel(message.bot, message.chat.id)
 
 
 @router.message(Command("settings"))
@@ -3936,6 +4528,407 @@ async def fsm_schedule_tz(message: Message, state: FSMContext) -> None:
     )
 
 
+async def _sync_public_chats_local_only(
+    *,
+    active_telethon: Optional[TelethonManager] = None,
+    active_chat_store: Optional[ChatListStore] = None,
+    active_digest_store: Optional[DigestStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+) -> int:
+    """Докачивает свежие сообщения только в локальные JSON для публичных чатов (без Google Диска)."""
+    tm = active_telethon or telethon_mgr
+    cs = active_chat_store or chat_store
+    acfg = active_cfg or cfg
+    ds = _resolve_active_digest_store(active_digest_store, active_cfg)
+    dcfg = ds.load()
+
+    if not tm.has_credentials() or not tm.has_saved_session():
+        return 0
+
+    public_chats = [
+        c
+        for c in cs.list_chats()
+        if not is_private_chat_entry(c)
+        and not dcfg.matches_target_channel(username=c.get("username"), chat_id=c.get("chat_id"))
+    ]
+    if not public_chats:
+        return 0
+
+    synced = 0
+
+    async def _loop() -> None:
+        nonlocal synced
+        for item in public_chats:
+            uname = str(item.get("username") or "").strip().lower()
+            if not uname:
+                continue
+            try:
+                sync_res = await tm.sync_chat(username=uname, archive_dir=acfg.CHATS_ARCHIVE_DIR)
+                cs.update_chat_stats(uname, sync_res)
+                synced += 1
+            except Exception as exc:
+                logger.warning("Не удалось локально докачать @%s перед дайджестом: %s", uname, exc)
+
+    batch_ctx = getattr(tm, "batch_session", None)
+    if callable(batch_ctx):
+        async with batch_ctx():
+            await _loop()
+    else:
+        await _loop()
+    return synced
+
+
+async def _run_digest_test_task(bot: Bot, chat_id: int) -> None:
+    status_msg = await send_safe_message(
+        bot,
+        chat_id,
+        "⏳ <b>Тестовый дайджест:</b> обновляю публичные чаты и готовлю сводку в личку...",
+    )
+    async with _sync_pipeline_lock:
+        try:
+            try:
+                await _sync_public_chats_local_only()
+            except Exception as exc:
+                logger.warning("Пропускаю Telethon-докачку перед тестом дайджеста: %s", exc)
+            outcome = await perform_digest_generation(
+                bot,
+                dry_run=True,
+                preview_chat_id=chat_id,
+            )
+            if outcome.status == "ok":
+                tok_total = outcome.input_tokens + outcome.output_tokens
+                dropped_note = (
+                    f"\n• Отсеяно без валидных ссылок: <b>{outcome.dropped_unverified}</b>"
+                    if outcome.dropped_unverified
+                    else ""
+                )
+                await send_safe_message(
+                    bot,
+                    chat_id,
+                    "✅ <b>Тестовый прогон завершён</b> <i>(в канал не публиковалось, курсоры не сдвинуты)</i>\n"
+                    f"• Источников в выпуске: <b>{outcome.active_sources}/{outcome.total_public_sources}</b>\n"
+                    f"• Тезисов: <b>{outcome.total_items}</b>{dropped_note}\n"
+                    f"• Модель: <code>{html.escape(outcome.model_used or cfg.DIGEST_MODEL)}</code>\n"
+                    f"• Токенов: <b>{tok_total:,}</b> (in {outcome.input_tokens:,} / out {outcome.output_tokens:,})".replace(",", " "),
+                )
+        finally:
+            if status_msg is not None:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+            release_unused_memory()
+
+
+async def _run_digest_publish_now_task(bot: Bot, chat_id: int) -> None:
+    if gdrive_mgr.has_credentials() and gdrive_mgr.has_authorized_token():
+        await perform_batch_sync(
+            bot,
+            notify_chat_ids=[chat_id],
+            trigger_label="📰 Синхронизация и публикация дайджеста",
+            interactive_chat_id=chat_id,
+            run_digest=True,
+        )
+        return
+
+    status_msg = await send_safe_message(
+        bot,
+        chat_id,
+        "⏳ <b>Публикация дайджеста:</b> обновляю публичные чаты и формирую выпуск...",
+    )
+    async with _sync_pipeline_lock:
+        try:
+            await _sync_public_chats_local_only()
+            dcfg = digest_store.load()
+            outcome = await perform_digest_generation(bot, dry_run=False)
+            report_line = _format_digest_outcome_report_line(outcome, dcfg.target_channel_label())
+            await send_safe_message(bot, chat_id, report_line)
+        finally:
+            if status_msg is not None:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+            release_unused_memory()
+
+
+def _parse_digest_channel_input(message: Message) -> tuple[Optional[Any], str]:
+    """
+    Извлекает идентификатор канала (int ID или '@username') из пересланного поста канала или текста пользователя.
+    Возвращает (chat_ref, error_text).
+    """
+    fwd_origin = getattr(message, "forward_origin", None)
+    fwd_chat = getattr(fwd_origin, "chat", None) if fwd_origin is not None else None
+    if fwd_chat is None:
+        fwd_chat = getattr(message, "forward_from_chat", None)
+    if fwd_chat is not None and getattr(fwd_chat, "id", None) is not None:
+        return int(fwd_chat.id), ""
+
+    raw = (message.text or "").strip()
+    if not raw:
+        return None, "Отправьте @username канала, ссылку https://t.me/username, ID (-100...) или перешлите пост из канала."
+
+    if raw.lstrip("-").isdigit():
+        return int(raw), ""
+
+    try:
+        norm = clean_chat_reference(raw)
+    except ValueError as exc:
+        return None, str(exc)
+
+    if is_private_chat_key(norm):
+        parts = norm.split("_")
+        if len(parts) == 3 and parts[1] == "c" and parts[2].isdigit():
+            return int(f"-100{parts[2]}"), ""
+        return None, "Укажите публичный канал (@username) или перешлите пост прямо из вашего канала."
+
+    return f"@{norm}", ""
+
+
+@router.callback_query(F.data == "menu:digest")
+async def cb_menu_digest(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    if callback.message:
+        await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "digest:toggle")
+async def cb_digest_toggle(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = digest_store.load()
+    try:
+        updated = digest_store.update(enabled=not current.enabled)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    if callback.message:
+        await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer("Автопубликация включена" if updated.enabled else "Автопубликация выключена")
+
+
+@router.callback_query(F.data == "digest:toggle_ads")
+async def cb_digest_toggle_ads(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = digest_store.load()
+    updated = digest_store.update(filter_ads=not current.filter_ads)
+    if callback.message:
+        await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer("Фильтр рекламы включён" if updated.filter_ads else "Фильтр рекламы выключен")
+
+
+@router.callback_query(F.data.startswith("digest:set_sched:"))
+async def cb_digest_set_sched(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    raw_hours = (callback.data or "").split("digest:set_sched:", 1)[1]
+    try:
+        hours = parse_interval_hours(raw_hours)
+        schedule_store.update(enabled=True, interval_hours=hours)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    if callback.message:
+        await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer(f"Расписание включено: раз в {hours} {format_hours_unit(hours)}")
+
+
+@router.callback_query(F.data == "digest:set_channel")
+async def cb_digest_set_channel(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_digest_channel)
+    if callback.message:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "📢 <b>Подключение канала для дайджестов</b>\n\n"
+            "Убедитесь, что этот бот добавлен в администраторы вашего канала "
+            "с правом <b>«Публикация сообщений»</b>, и затем:\n"
+            "• отправьте <code>@username</code> канала (или ссылку <code>https://t.me/...</code>), <b>либо</b>\n"
+            "• просто <b>перешлите сюда любой пост</b> из этого канала.\n\n"
+            "Для отмены: /cancel",
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "digest:clear_channel")
+async def cb_digest_clear_channel(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    digest_store.clear_target_channel()
+    if callback.message:
+        await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer("Канал отключён")
+
+
+@router.callback_query(F.data == "digest:set_instructions")
+async def cb_digest_set_instructions(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_digest_instructions)
+    current = digest_store.load().custom_instructions
+    cur_block = f"\n\nТекущие инструкции:\n<i>{html.escape(current)}</i>" if current else ""
+    if callback.message:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "✏️ <b>Дополнительные инструкции для редактора дайджеста</b>\n\n"
+            "Например: <i>«Выделяй курсы валют, изменения законов, аренду и важные объявления в Монтевидео. "
+            "Игнорируй споры и мемы.»</i>\n"
+            "Чтобы очистить инструкции, отправьте <code>-</code>.\n"
+            f"Для отмены: /cancel{cur_block}",
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "digest:test")
+async def cb_digest_test(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if not callback.message:
+        await callback.answer()
+        return
+    if not cfg.GEMINI_API_KEY:
+        await callback.answer("Сначала добавьте GEMINI_API_KEY в переменные окружения.", show_alert=True)
+        return
+    if is_sync_busy():
+        await callback.answer("Сейчас выполняется другая синхронизация, подождите.", show_alert=True)
+        return
+    await callback.answer("Готовлю тестовый дайджест в личку...")
+    _launch_background_sync(
+        _run_digest_test_task(callback.message.bot, callback.message.chat.id),
+        "тестовый дайджест",
+    )
+
+
+@router.callback_query(F.data == "digest:publish_now")
+async def cb_digest_publish_now(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if not callback.message:
+        await callback.answer()
+        return
+    dcfg = digest_store.load()
+    if dcfg.target_channel_id is None:
+        await callback.answer("Сначала подключите целевой канал.", show_alert=True)
+        return
+    if not cfg.GEMINI_API_KEY:
+        await callback.answer("Сначала добавьте GEMINI_API_KEY в переменные окружения.", show_alert=True)
+        return
+    if is_sync_busy():
+        await callback.answer("Сейчас выполняется другая синхронизация, подождите.", show_alert=True)
+        return
+    await callback.answer("Запускаю синхронизацию и публикацию дайджеста...")
+    _launch_background_sync(
+        _run_digest_publish_now_task(callback.message.bot, callback.message.chat.id),
+        "публикация дайджеста",
+    )
+
+
+@router.message(BotStates.waiting_digest_channel)
+async def fsm_digest_channel(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    chat_ref, err = _parse_digest_channel_input(message)
+    if err or chat_ref is None:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            f"⚠️ {html.escape(err)}\nПопробуйте снова или отправьте /cancel.",
+        )
+        return
+
+    try:
+        target_chat = await message.bot.get_chat(chat_ref)
+    except Exception as exc:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            f"⚠️ Не удалось найти канал <code>{html.escape(str(chat_ref))}</code>: "
+            f"{html.escape(str(exc))}\n\n"
+            "Убедитесь, что бот добавлен в администраторы этого канала, и попробуйте ещё раз (или /cancel).",
+        )
+        return
+
+    if str(getattr(target_chat, "type", "")).lower() != ChatType.CHANNEL:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            "⚠️ Указанный чат не является Telegram-каналом. Укажите канал или перешлите пост из канала (/cancel для отмены).",
+        )
+        return
+
+    try:
+        me = await message.bot.get_me()
+        member = await message.bot.get_chat_member(target_chat.id, me.id)
+        status = str(getattr(member, "status", "")).lower()
+        can_post = getattr(member, "can_post_messages", True)
+        if status not in ("administrator", "creator") or can_post is False:
+            await send_safe_message(
+                message.bot,
+                message.chat.id,
+                "⚠️ Бот должен быть администратором канала с правом <b>«Публикация сообщений»</b>.\n"
+                "Выдайте это право в настройках канала и отправьте канал ещё раз (или /cancel).",
+            )
+            return
+    except Exception as exc:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            f"⚠️ Не удалось проверить права бота в канале: {html.escape(str(exc))}\n"
+            "Убедитесь, что бот добавлен администратором, и попробуйте снова (или /cancel).",
+        )
+        return
+
+    updated = digest_store.set_target_channel(
+        chat_id=target_chat.id,
+        title=getattr(target_chat, "title", None),
+        username=getattr(target_chat, "username", None),
+        auto_enable=True,
+    )
+    await state.clear()
+    text, kb = build_digest_panel_view(updated, schedule_store.load(), chat_store.list_chats(), bot_cfg=cfg)
+    await send_safe_message(
+        message.bot,
+        message.chat.id,
+        f"✅ Канал <b>{html.escape(updated.target_channel_label())}</b> подключён, права проверены!\n\n{text}",
+        reply_markup=kb,
+    )
+
+
+@router.message(BotStates.waiting_digest_instructions)
+async def fsm_digest_instructions(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    raw = (message.text or "").strip()
+    new_instr = "" if raw in ("-", "—", "очистить", "сброс") else raw
+    updated = digest_store.update(custom_instructions=new_instr)
+    await state.clear()
+    text, kb = build_digest_panel_view(updated, schedule_store.load(), chat_store.list_chats(), bot_cfg=cfg)
+    note = "✅ Дополнительные инструкции очищены." if not new_instr else "✅ Дополнительные инструкции сохранены."
+    await send_safe_message(
+        message.bot,
+        message.chat.id,
+        f"{note}\n\n{text}",
+        reply_markup=kb,
+    )
+
+
 @router.message()
 async def fallback_message(message: Message) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
@@ -3960,7 +4953,8 @@ async def configure_bot_commands(bot: Bot) -> None:
         BotCommand(command="add", description="Добавить публичный чат в список"),
         BotCommand(command="add_private", description="Найти и добавить приватный чат"),
         BotCommand(command="remove", description="Удалить чат из списка"),
-        BotCommand(command="settings", description="Настройки (Telegram, Диск, расписание)"),
+        BotCommand(command="settings", description="Настройки (Telegram, Диск, расписание, дайджест)"),
+        BotCommand(command="digest", description="Публичный канал-дайджест (сводки)"),
         BotCommand(command="gdrive", description="Настройки Google Диска"),
         BotCommand(command="schedule", description="Расписание автовыгрузки"),
         BotCommand(command="auth", description="Войти в Telegram-аккаунт"),
@@ -4044,6 +5038,7 @@ def _purge_stale_exports() -> None:
 
 async def _prune_exported_archives_on_startup(
     active_chat_store: Optional[ChatListStore] = None,
+    active_digest_store: Optional[DigestStore] = None,
     active_cfg: Optional[BotConfig] = None,
 ) -> int:
     """
@@ -4053,6 +5048,7 @@ async def _prune_exported_archives_on_startup(
     """
     cs = active_chat_store or chat_store
     acfg = active_cfg or cfg
+    ds = _resolve_active_digest_store(active_digest_store, active_cfg)
     reclaimed_bytes = 0
     pruned_chats = 0
 
@@ -4077,7 +5073,14 @@ async def _prune_exported_archives_on_startup(
         if before_size <= 8 * 1024:
             continue
         try:
-            changed = await asyncio.to_thread(prune_chat_archive, archive_path, committed_id)
+            changed = await asyncio.to_thread(
+                _prune_archive_safely,
+                archive_path,
+                uname,
+                committed_id,
+                active_digest_store=ds,
+                active_cfg=acfg,
+            )
             if changed:
                 after_size = archive_path.stat().st_size if archive_path.exists() else 0
                 reclaimed_bytes += max(0, before_size - after_size)
