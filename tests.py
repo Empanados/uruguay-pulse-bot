@@ -3224,6 +3224,13 @@ class DigestChannelTests(unittest.TestCase):
             self.assertIn("digest:test", flat_cbs)
             self.assertIn("digest:publish_now", flat_cbs)
 
+            test_text, test_kb = bot.build_digest_test_choice_view()
+            self.assertIn("Без синхронизации", test_text)
+            test_cbs = [btn.callback_data for row in test_kb.inline_keyboard for btn in row]
+            self.assertIn("digest:test:sync", test_cbs)
+            self.assertIn("digest:test:nosync", test_cbs)
+            self.assertIn("menu:digest", test_cbs)
+
             ref1, err1 = bot._parse_digest_channel_input(SimpleNamespace(text="@uy_pulse", forward_origin=None, forward_from_chat=None))
             self.assertEqual((ref1, err1), ("@uy_pulse", ""))
             ref2, err2 = bot._parse_digest_channel_input(

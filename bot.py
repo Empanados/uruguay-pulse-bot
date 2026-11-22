@@ -4875,18 +4875,25 @@ async def _sync_public_chats_local_only(
     return synced
 
 
-async def _run_digest_test_task(bot: Bot, chat_id: int) -> None:
-    status_msg = await send_safe_message(
-        bot,
-        chat_id,
-        "⏳ <b>Тестовый дайджест:</b> обновляю публичные чаты и готовлю сводку в личку...",
+async def _run_digest_test_task(
+    bot: Bot,
+    chat_id: int,
+    *,
+    sync_chats: bool = True,
+) -> None:
+    start_text = (
+        "⏳ <b>Тестовый дайджест:</b> обновляю публичные чаты и готовлю сводку в личку..."
+        if sync_chats
+        else "⏳ <b>Тестовый дайджест:</b> формирую сводку по уже скачанным архивам (без синхронизации)..."
     )
+    status_msg = await send_safe_message(bot, chat_id, start_text)
     async with _sync_pipeline_lock:
         try:
-            try:
-                await _sync_public_chats_local_only()
-            except Exception as exc:
-                logger.warning("Пропускаю Telethon-докачку перед тестом дайджеста: %s", exc)
+            if sync_chats:
+                try:
+                    await _sync_public_chats_local_only()
+                except Exception as exc:
+                    logger.warning("Пропускаю Telethon-докачку перед тестом дайджеста: %s", exc)
             outcome = await perform_digest_generation(
                 bot,
                 dry_run=True,
@@ -5091,8 +5098,42 @@ async def cb_digest_set_instructions(callback: CallbackQuery, state: FSMContext)
     await callback.answer()
 
 
+def build_digest_test_choice_view() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "🧪 <b>Тестовый дайджест (dry-run)</b>\n\n"
+        "Выберите режим проверки (результат придёт только вам в личку, курсоры и канал не изменятся):\n\n"
+        "• <b>🔄 Синхронизировать чаты + тест</b> — сначала докачает свежие сообщения из публичных чатов, "
+        "затем соберёт сводку.\n"
+        "• <b>⚡️ Без синхронизации</b> — сразу соберёт сводку по уже сохранённым локальным архивам."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Синхронизировать чаты + тест", callback_data="digest:test:sync")],
+            [InlineKeyboardButton(text="⚡️ Без синхронизации (быстро)", callback_data="digest:test:nosync")],
+            [InlineKeyboardButton(text="⬅️ Назад к дайджесту", callback_data="menu:digest")],
+        ]
+    )
+    return text, kb
+
+
 @router.callback_query(F.data == "digest:test")
 async def cb_digest_test(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if not callback.message:
+        await callback.answer()
+        return
+    if not cfg.GEMINI_API_KEY:
+        await callback.answer("Сначала добавьте GEMINI_API_KEY в переменные окружения.", show_alert=True)
+        return
+    text, kb = build_digest_test_choice_view()
+    await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.in_(("digest:test:sync", "digest:test:nosync")))
+async def cb_digest_test_run(callback: CallbackQuery) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
@@ -5105,10 +5146,13 @@ async def cb_digest_test(callback: CallbackQuery) -> None:
     if is_sync_busy():
         await callback.answer("Сейчас выполняется другая синхронизация, подождите.", show_alert=True)
         return
-    await callback.answer("Готовлю тестовый дайджест в личку...")
+    sync_chats = callback.data == "digest:test:sync"
+    await callback.answer(
+        "Синхронизирую чаты и готовлю тест..." if sync_chats else "Готовлю тест без синхронизации..."
+    )
     _launch_background_sync(
-        _run_digest_test_task(callback.message.bot, callback.message.chat.id),
-        "тестовый дайджест",
+        _run_digest_test_task(callback.message.bot, callback.message.chat.id, sync_chats=sync_chats),
+        "тестовый дайджест" if sync_chats else "тестовый дайджест (без sync)",
     )
 
 
