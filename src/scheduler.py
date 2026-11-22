@@ -1,10 +1,10 @@
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src.atomic_io import atomic_write_json
@@ -16,7 +16,14 @@ MIN_INTERVAL_HOURS = 1
 MAX_INTERVAL_HOURS = 720  # 30 дней
 INTERVAL_PRESETS_HOURS: Tuple[int, ...] = (1, 2, 4, 6, 8, 12, 24, 48, 168)
 DEFAULT_INTERVAL_HOURS = 24
+FIXED_TIME_PRESETS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("00:00, 06:00, 12:00, 18:00 (каждые 6ч)", ("00:00", "06:00", "12:00", "18:00")),
+    ("00:00, 08:00, 16:00 (каждые 8ч)", ("00:00", "08:00", "16:00")),
+    ("09:00, 21:00 (2 раза в день)", ("09:00", "21:00")),
+    ("09:00 (раз в день)", ("09:00",)),
+)
 _INT_HOURS_RE = re.compile(r"^\s*(\d{1,4})\s*(?:ч(?:ас(?:а|ов)?)?|h(?:ours?)?)?\s*$", re.IGNORECASE)
+_TIME_TOKEN_RE = re.compile(r"^\s*(\d{1,2})(?::(\d{2}))?\s*$")
 
 
 def parse_interval_hours(raw: str) -> int:
@@ -62,12 +69,65 @@ def validate_timezone_name(raw: str) -> str:
     return candidate
 
 
+def parse_fixed_times(raw: str) -> List[str]:
+    """
+    Разбирает список времени старта в течение дня (например: '06:00, 12:00, 18:00, 00:00' или '6 12 18 0').
+    Поддерживает '24:00' / '24' как '00:00' (полночь). Возвращает отсортированный список 'HH:MM'.
+    """
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise ValueError(
+            "Укажите хотя бы одно время в формате ЧЧ:ММ или Ч (например: 06:00, 12:00, 18:00, 00:00)."
+        )
+    parts = [p for p in re.split(r"[\s,;]+", cleaned) if p]
+    normalized_set = set()
+    for part in parts:
+        m = _TIME_TOKEN_RE.match(part)
+        if not m:
+            raise ValueError(
+                f"Неверный формат времени '{part}'. Используйте ЧЧ:ММ или час (например: 06:00, 12:00, 18:00, 00:00)."
+            )
+        hour = int(m.group(1))
+        minute = int(m.group(2)) if m.group(2) is not None else 0
+        if hour == 24 and minute == 0:
+            hour = 0
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError(
+                f"Некорректное время '{part}'. Часы должны быть 0–23, минуты 00–59."
+            )
+        normalized_set.add(f"{hour:02d}:{minute:02d}")
+
+    if not normalized_set:
+        raise ValueError("Укажите хотя бы одно время запуска.")
+    if len(normalized_set) > 24:
+        raise ValueError("Можно задать не более 24 фиксированных времён запуска в сутки.")
+    return sorted(normalized_set)
+
+
+def _normalize_fixed_times_list(raw_list: Any) -> List[str]:
+    if not isinstance(raw_list, (list, tuple)):
+        return []
+    result = set()
+    for item in raw_list:
+        m = _TIME_TOKEN_RE.match(str(item or ""))
+        if not m:
+            continue
+        hour = int(m.group(1))
+        minute = int(m.group(2)) if m.group(2) is not None else 0
+        if hour == 24 and minute == 0:
+            hour = 0
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            result.add(f"{hour:02d}:{minute:02d}")
+    return sorted(result)[:24]
+
+
 @dataclass
 class ScheduleSettings:
-    """Единое интервальное расписание автоматической выгрузки всех отслеживаемых чатов."""
+    """Единое расписание автоматической выгрузки: интервал (раз в N ч) или точное время (ЧЧ:ММ)."""
 
     enabled: bool = False
     interval_hours: int = DEFAULT_INTERVAL_HOURS
+    fixed_times: List[str] = field(default_factory=list)
     timezone: str = DEFAULT_BOT_TIMEZONE
     updated_at: Optional[str] = None
     last_slot_key: Optional[str] = None
@@ -85,6 +145,7 @@ class ScheduleSettings:
         return ScheduleSettings(
             enabled=bool(self.enabled),
             interval_hours=hours,
+            fixed_times=_normalize_fixed_times_list(self.fixed_times),
             timezone=tz,
             updated_at=self.updated_at,
             last_slot_key=self.last_slot_key,
@@ -97,6 +158,34 @@ class ScheduleSettings:
 def build_slot_key(target_utc: datetime, interval_hours: int) -> str:
     utc_dt = target_utc.astimezone(timezone.utc)
     return f"every_{int(interval_hours)}h_{utc_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+
+
+def build_fixed_slot_key(target_utc: datetime) -> str:
+    utc_dt = target_utc.astimezone(timezone.utc)
+    return f"fixed_{utc_dt.strftime('%Y-%m-%dT%H:%MZ')}"
+
+
+def _find_next_fixed_slot_utc(
+    fixed_times: Sequence[str],
+    tz_name: str,
+    after_utc: datetime,
+) -> Optional[datetime]:
+    """Возвращает ближайший слот в UTC строго позже after_utc для заданных локальных времен HH:MM."""
+    if not fixed_times:
+        return None
+    tz = ZoneInfo(tz_name)
+    after_local = after_utc.astimezone(tz)
+    base_date = after_local.date()
+    candidates: List[datetime] = []
+    for day_offset in (-1, 0, 1, 2):
+        d = base_date + timedelta(days=day_offset)
+        for t_str in fixed_times:
+            hh_str, mm_str = t_str.split(":", 1)
+            local_dt = datetime(d.year, d.month, d.day, int(hh_str), int(mm_str), tzinfo=tz)
+            slot_utc = local_dt.astimezone(timezone.utc)
+            if slot_utc > after_utc:
+                candidates.append(slot_utc)
+    return min(candidates) if candidates else None
 
 
 def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
@@ -133,7 +222,8 @@ def get_due_slot(
     **_unused: Any,
 ) -> Optional[Tuple[str, datetime]]:
     """
-    Возвращает (slot_key, slot_dt_local), если с момента последнего запуска/настройки прошло >= interval_hours.
+    Возвращает (slot_key, slot_dt_local), если наступило время запуска
+    (по фиксированным часам или по прошествии >= interval_hours).
     """
     cfg = settings.normalized()
     if not cfg.enabled:
@@ -141,6 +231,16 @@ def get_due_slot(
 
     ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     anchor_utc = _resolve_anchor_utc(cfg, ref_utc)
+
+    if cfg.fixed_times:
+        due_utc = _find_next_fixed_slot_utc(cfg.fixed_times, cfg.timezone, anchor_utc)
+        if due_utc is None or ref_utc < due_utc:
+            return None
+        slot_key = build_fixed_slot_key(due_utc)
+        if cfg.last_slot_key == slot_key:
+            return None
+        return slot_key, due_utc.astimezone(ZoneInfo(cfg.timezone))
+
     due_utc = anchor_utc + timedelta(hours=cfg.interval_hours)
     if ref_utc < due_utc:
         return None
@@ -167,6 +267,11 @@ def compute_next_run(
         return due[1]
 
     anchor_utc = _resolve_anchor_utc(cfg, ref_utc)
+    if cfg.fixed_times:
+        next_utc = _find_next_fixed_slot_utc(cfg.fixed_times, cfg.timezone, max(anchor_utc, ref_utc))
+        if next_utc is not None:
+            return next_utc.astimezone(tz)
+
     next_utc = anchor_utc + timedelta(hours=cfg.interval_hours)
     if next_utc <= ref_utc:
         next_utc = ref_utc + timedelta(hours=cfg.interval_hours)
@@ -182,6 +287,13 @@ def format_every_hours_phrase(interval_hours: int) -> str:
 
 def format_schedule_line(settings: ScheduleSettings, now_utc: Optional[datetime] = None) -> str:
     cfg = settings.normalized()
+    if cfg.fixed_times:
+        times_str = ", ".join(cfg.fixed_times)
+        if not cfg.enabled:
+            return f"⏸ выключено (в {times_str})"
+        nxt = compute_next_run(cfg, now_utc=now_utc)
+        return f"🟢 В {times_str} · след.: {nxt.strftime('%d.%m %H:%M')}"
+
     phrase = format_every_hours_phrase(cfg.interval_hours)
     if not cfg.enabled:
         return f"⏸ выключено ({phrase.lower()})"
@@ -231,6 +343,7 @@ class ScheduleStore:
         loaded = ScheduleSettings(
             enabled=bool(raw.get("enabled", False)),
             interval_hours=raw_hours,
+            fixed_times=_normalize_fixed_times_list(raw.get("fixed_times")),
             timezone=str(raw.get("timezone") or self.default_timezone),
             updated_at=raw.get("updated_at"),
             last_slot_key=raw.get("last_slot_key"),
@@ -258,12 +371,15 @@ class ScheduleStore:
         *,
         enabled: Optional[bool] = None,
         interval_hours: Optional[int] = None,
+        fixed_times: Optional[Sequence[str]] = None,
         timezone_name: Optional[str] = None,
         now_utc: Optional[datetime] = None,
     ) -> ScheduleSettings:
         current = self.load()
         was_enabled = current.enabled
         prev_hours = current.interval_hours
+        prev_fixed = list(current.fixed_times)
+        prev_tz = current.timezone
 
         if enabled is not None:
             current.enabled = bool(enabled)
@@ -274,12 +390,16 @@ class ScheduleStore:
                     f"Интервал должен быть от {MIN_INTERVAL_HOURS} до {MAX_INTERVAL_HOURS} часов."
                 )
             current.interval_hours = hours
+        if fixed_times is not None:
+            current.fixed_times = _normalize_fixed_times_list(list(fixed_times))
         if timezone_name is not None:
             current.timezone = validate_timezone_name(timezone_name)
 
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         if (
             (interval_hours is not None and current.interval_hours != prev_hours)
+            or (fixed_times is not None and current.fixed_times != prev_fixed)
+            or (timezone_name is not None and current.timezone != prev_tz)
             or (enabled is True and not was_enabled)
         ):
             current.updated_at = ref_utc.isoformat(timespec="seconds")

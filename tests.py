@@ -3206,6 +3206,81 @@ class DigestChannelTests(unittest.TestCase):
             )
             self.assertEqual((ref2, err2), (-100555444, ""))
 
+    def test_fixed_times_schedule_slots_and_ui(self) -> None:
+        from src.scheduler import (
+            ScheduleStore,
+            compute_next_run,
+            format_schedule_line,
+            get_due_slot,
+            parse_fixed_times,
+            run_scheduler_tick,
+        )
+
+        self.assertEqual(
+            parse_fixed_times("6 12 18 0"),
+            ["00:00", "06:00", "12:00", "18:00"],
+        )
+        self.assertEqual(
+            parse_fixed_times("06:00, 12:00, 18:00, 24:00"),
+            ["00:00", "06:00", "12:00", "18:00"],
+        )
+        with self.assertRaises(ValueError):
+            parse_fixed_times("25:00")
+        with self.assertRaises(ValueError):
+            parse_fixed_times("abc")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ScheduleStore(Path(tmp) / "sched.json", default_timezone="America/Montevideo")
+            # В 11:51 UYT (14:51 UTC) задаём точные времена 00:00, 06:00, 12:00, 18:00
+            t_1151_utc = datetime(2026, 11, 22, 14, 51, tzinfo=timezone.utc)
+            cfg_fixed = store.update(
+                enabled=True,
+                fixed_times=["00:00", "06:00", "12:00", "18:00"],
+                now_utc=t_1151_utc,
+            )
+            self.assertIsNone(get_due_slot(cfg_fixed, now_utc=t_1151_utc))
+            nxt = compute_next_run(cfg_fixed, now_utc=t_1151_utc)
+            self.assertEqual((nxt.year, nxt.month, nxt.day, nxt.hour, nxt.minute), (2026, 11, 22, 12, 0))
+            self.assertIn("00:00, 06:00, 12:00, 18:00", format_schedule_line(cfg_fixed, now_utc=t_1151_utc))
+
+            # В 12:00:05 UYT (15:00:05 UTC) слот 12:00 срабатывает ровно один раз
+            t_1200_utc = datetime(2026, 11, 22, 15, 0, 5, tzinfo=timezone.utc)
+            runs = []
+
+            async def on_run(slot_key: str):
+                runs.append(slot_key)
+                return "ok", "done"
+
+            self.assertTrue(asyncio.run(run_scheduler_tick(store, on_run, now_utc=t_1200_utc)))
+            self.assertFalse(asyncio.run(run_scheduler_tick(store, on_run, now_utc=t_1200_utc)))
+            self.assertEqual(len(runs), 1)
+
+            # Следующий слот — 18:00 сегодня, затем 00:00 следующего дня
+            nxt_after = compute_next_run(store.load(), now_utc=t_1200_utc)
+            self.assertEqual((nxt_after.day, nxt_after.hour, nxt_after.minute), (22, 18, 0))
+
+            t_1800_utc = datetime(2026, 11, 22, 21, 0, 2, tzinfo=timezone.utc)
+            self.assertTrue(asyncio.run(run_scheduler_tick(store, on_run, now_utc=t_1800_utc)))
+            nxt_midnight = compute_next_run(store.load(), now_utc=t_1800_utc)
+            self.assertEqual((nxt_midnight.day, nxt_midnight.hour, nxt_midnight.minute), (23, 0, 0))
+
+            # UI-панели расписания и точного времени
+            panel_text, panel_kb = bot.build_schedule_panel_view(store.load())
+            self.assertIn("00:00, 06:00, 12:00, 18:00", panel_text)
+            panel_cbs = [btn.callback_data for row in panel_kb.inline_keyboard for btn in row]
+            self.assertIn("sched:times_menu", panel_cbs)
+
+            times_text, times_kb = bot.build_schedule_times_view(store.load())
+            self.assertIn("00:00, 06:00, 12:00, 18:00", times_text)
+            times_cbs = [btn.callback_data for row in times_kb.inline_keyboard for btn in row]
+            self.assertIn("sched:times_preset:0", times_cbs)
+            self.assertIn("sched:times_clear", times_cbs)
+
+            # Возврат в режим интервала
+            reverted = store.update(interval_hours=8, fixed_times=[], now_utc=t_1800_utc)
+            self.assertEqual(reverted.fixed_times, [])
+            self.assertIn("Раз в 8 часов", format_schedule_line(reverted, now_utc=t_1800_utc))
+
 
 if __name__ == "__main__":
     unittest.main()

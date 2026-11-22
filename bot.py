@@ -60,6 +60,7 @@ from src.memory_utils import release_unused_memory
 from src.notebook_export import export_notebooklm_markdown, render_live_doc_entries
 from src.public_web import register_public_routes, start_public_web_server
 from src.scheduler import (
+    FIXED_TIME_PRESETS,
     INTERVAL_PRESETS_HOURS,
     MAX_INTERVAL_HOURS,
     MIN_INTERVAL_HOURS,
@@ -69,6 +70,7 @@ from src.scheduler import (
     format_every_hours_phrase,
     format_hours_unit,
     format_schedule_line,
+    parse_fixed_times,
     parse_interval_hours,
     scheduler_loop,
     validate_timezone_name,
@@ -125,6 +127,7 @@ class BotStates(StatesGroup):
     waiting_auth_2fa = State()
     waiting_gdrive_oauth_code = State()
     waiting_schedule_hours = State()
+    waiting_schedule_times = State()
     waiting_schedule_tz = State()
     waiting_digest_channel = State()
     waiting_digest_instructions = State()
@@ -785,13 +788,18 @@ def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKe
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(ZoneInfo(norm.timezone))
     next_local = compute_next_run(norm, now_utc=now_utc)
-    phrase = format_every_hours_phrase(norm.interval_hours)
+
+    if norm.fixed_times:
+        mode_line = f"• Точное время старта: <b>{html.escape(', '.join(norm.fixed_times))}</b>"
+    else:
+        phrase = format_every_hours_phrase(norm.interval_hours)
+        mode_line = f"• Периодичность (на все чаты): <b>{html.escape(phrase)}</b>"
 
     lines = [
         "⏰ <b>Настройка расписания автовыгрузки</b>",
         "",
         f"• Статус: {'🟢 <b>Включено</b>' if norm.enabled else '⏸ <b>Выключено</b>'}",
-        f"• Периодичность (на все чаты): <b>{html.escape(phrase)}</b>",
+        mode_line,
         f"• Часовой пояс: <code>{html.escape(norm.timezone)}</code> (сейчас {now_local.strftime('%d.%m %H:%M')})",
     ]
     if norm.enabled:
@@ -809,7 +817,7 @@ def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKe
             lines.append(f"  <i>{html.escape(norm.last_run_summary)}</i>")
 
     def _preset_btn(hours: int) -> InlineKeyboardButton:
-        mark = "✅ " if norm.interval_hours == hours else ""
+        mark = "✅ " if (not norm.fixed_times and norm.interval_hours == hours) else ""
         if hours == 168:
             label = f"{mark}168 ч (7 д)"
         elif hours == 48:
@@ -824,14 +832,20 @@ def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKe
     preset_rows = [preset_btns[i : i + 3] for i in range(0, len(preset_btns), 3)]
 
     toggle_label = "⏸ Выключить расписание" if norm.enabled else "▶️ Включить расписание"
+    times_btn_label = (
+        f"🕒 Точное время ({len(norm.fixed_times)}) ✅"
+        if norm.fixed_times
+        else "🕒 Точное время старта"
+    )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=toggle_label, callback_data="sched:toggle")],
             *preset_rows,
             [
                 InlineKeyboardButton(text="✏️ Свой интервал (ч)", callback_data="sched:hours_custom"),
-                InlineKeyboardButton(text="🌍 Часовой пояс", callback_data="sched:tz_menu"),
+                InlineKeyboardButton(text=times_btn_label, callback_data="sched:times_menu"),
             ],
+            [InlineKeyboardButton(text="🌍 Часовой пояс", callback_data="sched:tz_menu")],
             [InlineKeyboardButton(text="🚀 Запустить все чаты сейчас", callback_data="sched:run_now")],
             [
                 InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
@@ -840,6 +854,27 @@ def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKe
         ]
     )
     return "\n".join(lines), kb
+
+
+def build_schedule_times_view(settings: ScheduleSettings) -> tuple[str, InlineKeyboardMarkup]:
+    norm = settings.normalized()
+    current_str = ", ".join(norm.fixed_times) if norm.fixed_times else "не задано (режим интервала)"
+    text = (
+        "🕒 <b>Точное время старта по часам</b>\n\n"
+        f"• Текущее: <b>{html.escape(current_str)}</b>\n"
+        f"• Часовой пояс: <code>{html.escape(norm.timezone)}</code>\n\n"
+        "Выберите готовый пресет или введите свои часы старта "
+        "(например: <code>06:00, 12:00, 18:00, 00:00</code>):"
+    )
+    rows: List[List[InlineKeyboardButton]] = []
+    for idx, (label, preset_times) in enumerate(FIXED_TIME_PRESETS):
+        mark = "✅ " if list(norm.fixed_times) == list(preset_times) else ""
+        rows.append([InlineKeyboardButton(text=f"{mark}{label}", callback_data=f"sched:times_preset:{idx}")])
+    rows.append([InlineKeyboardButton(text="✏️ Ввести своё время (ЧЧ:ММ)", callback_data="sched:times_custom")])
+    if norm.fixed_times:
+        rows.append([InlineKeyboardButton(text="🔄 Вернуться к интервалу (раз в N ч)", callback_data="sched:times_clear")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад к расписанию", callback_data="menu:schedule")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_schedule_timezone_keyboard(current_tz: str) -> InlineKeyboardMarkup:
@@ -1838,7 +1873,12 @@ async def perform_digest_generation(
         err = "Целевой канал для дайджеста не подключён. Настройте его через /digest."
         return DigestRunOutcome(status="error", summary="канал не подключён", error=err)
 
-    lookback_hours = scfg.interval_hours if scfg.enabled else acfg.DIGEST_DEFAULT_HOURS
+    if scfg.enabled and scfg.fixed_times:
+        lookback_hours = max(1, round(24 / len(scfg.fixed_times)))
+    elif scfg.enabled:
+        lookback_hours = scfg.interval_hours
+    else:
+        lookback_hours = acfg.DIGEST_DEFAULT_HOURS
     prepared = await asyncio.to_thread(
         prepare_public_digest_input,
         chat_store=cs,
@@ -3880,7 +3920,7 @@ async def cb_sched_hours_preset(callback: CallbackQuery) -> None:
     raw_hours = (callback.data or "").split(":", 2)[2]
     try:
         hours = parse_interval_hours(raw_hours)
-        updated = schedule_store.update(interval_hours=hours)
+        updated = schedule_store.update(interval_hours=hours, fixed_times=[])
     except ValueError as e:
         await callback.answer(str(e), show_alert=True)
         return
@@ -3888,6 +3928,70 @@ async def cb_sched_hours_preset(callback: CallbackQuery) -> None:
         text, kb = build_schedule_panel_view(updated)
         await _safe_edit_text(callback.message, text, reply_markup=kb)
     await callback.answer(format_every_hours_phrase(updated.interval_hours))
+
+
+@router.callback_query(F.data == "sched:times_menu")
+async def cb_sched_times_menu(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = schedule_store.load()
+    if callback.message:
+        text, kb = build_schedule_times_view(current)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sched:times_preset:"))
+async def cb_sched_times_preset(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    raw_idx = (callback.data or "").split("sched:times_preset:", 1)[1]
+    try:
+        idx = int(raw_idx)
+        _, times = FIXED_TIME_PRESETS[idx]
+    except (ValueError, IndexError):
+        await callback.answer("Неверный пресет времени", show_alert=True)
+        return
+    updated = schedule_store.update(fixed_times=times, enabled=True)
+    if callback.message:
+        text, kb = build_schedule_panel_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer(f"Время старта: {', '.join(updated.fixed_times)}")
+
+
+@router.callback_query(F.data == "sched:times_clear")
+async def cb_sched_times_clear(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    updated = schedule_store.update(fixed_times=[])
+    if callback.message:
+        text, kb = build_schedule_panel_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer("Возвращено интервальное расписание")
+
+
+@router.callback_query(F.data == "sched:times_custom")
+async def cb_sched_times_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_schedule_times)
+    if callback.message:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "🕒 Отправьте одно или несколько времён старта в формате <code>ЧЧ:ММ</code> или <code>Ч</code> "
+            "(через запятую или пробел).\n\n"
+            "Примеры:\n"
+            "• <code>06:00, 12:00, 18:00, 00:00</code>\n"
+            "• <code>6 12 18 0</code>\n"
+            "• <code>09:30</code>\n\n"
+            "Для отмены отправьте /cancel.",
+        )
+    await callback.answer()
 
 
 @router.callback_query(F.data == "sched:tz_menu")
@@ -4483,7 +4587,7 @@ async def fsm_schedule_hours(message: Message, state: FSMContext) -> None:
         return
     try:
         hours = parse_interval_hours(message.text or "")
-        updated = schedule_store.update(interval_hours=hours)
+        updated = schedule_store.update(interval_hours=hours, fixed_times=[])
     except ValueError as e:
         await send_safe_message(
             message.bot,
@@ -4499,6 +4603,32 @@ async def fsm_schedule_hours(message: Message, state: FSMContext) -> None:
         message.bot,
         message.chat.id,
         f"✅ Периодичность обновлена: <b>{html.escape(phrase)}</b> ({updated.interval_hours} {format_hours_unit(updated.interval_hours)}).\n\n{panel_text}",
+        reply_markup=panel_kb,
+    )
+
+
+@router.message(BotStates.waiting_schedule_times)
+async def fsm_schedule_times(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    try:
+        times = parse_fixed_times(message.text or "")
+        updated = schedule_store.update(fixed_times=times, enabled=True)
+    except ValueError as e:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            f"⚠️ {html.escape(str(e))}\nПопробуйте снова (например <code>06:00, 12:00, 18:00, 00:00</code>) или отправьте /cancel.",
+        )
+        return
+
+    await state.clear()
+    panel_text, panel_kb = build_schedule_panel_view(updated)
+    await send_safe_message(
+        message.bot,
+        message.chat.id,
+        f"✅ Точное время старта установлено: <b>{html.escape(', '.join(updated.fixed_times))}</b> "
+        f"(<code>{html.escape(updated.timezone)}</code>).\n\n{panel_text}",
         reply_markup=panel_kb,
     )
 
@@ -4733,7 +4863,7 @@ async def cb_digest_set_sched(callback: CallbackQuery) -> None:
     raw_hours = (callback.data or "").split("digest:set_sched:", 1)[1]
     try:
         hours = parse_interval_hours(raw_hours)
-        schedule_store.update(enabled=True, interval_hours=hours)
+        schedule_store.update(enabled=True, interval_hours=hours, fixed_times=[])
     except ValueError as exc:
         await callback.answer(str(exc), show_alert=True)
         return
