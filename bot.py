@@ -5,6 +5,7 @@ import html
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
@@ -131,6 +132,7 @@ class BotStates(StatesGroup):
     waiting_schedule_tz = State()
     waiting_digest_channel = State()
     waiting_digest_instructions = State()
+    waiting_digest_models = State()
 
 
 def is_user_allowed(
@@ -1065,9 +1067,12 @@ def build_digest_panel_view(
     ]
     private_count = sum(1 for c in chats if is_private_chat_entry(c))
 
+    model_chain = acfg.get_digest_model_chain(dcfg.model_chain)
+    chain_preview = " → ".join(f"<code>{html.escape(m)}</code>" for m in model_chain[:3])
+    if len(model_chain) > 3:
+        chain_preview += f" <i>(+{len(model_chain) - 3})</i>"
     api_line = (
-        f"🟢 подключён (<code>{html.escape(acfg.DIGEST_MODEL)}</code>, "
-        f"резерв <code>{html.escape(acfg.DIGEST_FALLBACK_MODEL)}</code>)"
+        f"🟢 подключён ({chain_preview})"
         if acfg.GEMINI_API_KEY
         else "🔴 не задан <code>GEMINI_API_KEY</code> (добавьте ключ из Google AI Studio в переменные окружения)"
     )
@@ -1155,6 +1160,7 @@ def build_digest_panel_view(
             InlineKeyboardButton(text="✏️ Инструкции", callback_data="digest:set_instructions"),
         ]
     )
+    rows.append([InlineKeyboardButton(text="🤖 Модели Gemini (цепочка / проверка)", callback_data="digest:models")])
     if not scfg.enabled or scfg.interval_hours != acfg.DIGEST_DEFAULT_HOURS:
         rows.append(
             [
@@ -1173,6 +1179,53 @@ def build_digest_panel_view(
             InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
         ]
     )
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_digest_models_view(
+    digest_cfg: DigestSettings,
+    bot_cfg: Optional[BotConfig] = None,
+    available_models: Optional[Sequence[Dict[str, str]]] = None,
+    fetch_error: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит экран выбора и проверки доступных моделей Gemini без правки кода."""
+    acfg = bot_cfg or cfg
+    dcfg = digest_cfg.normalized()
+    active_chain = acfg.get_digest_model_chain(dcfg.model_chain)
+    mode_label = "пользовательская" if dcfg.model_chain else "авто (по умолчанию)"
+
+    lines = [
+        "🤖 <b>Настройка моделей Gemini для дайджеста</b>",
+        "",
+        f"• Режим: <b>{mode_label}</b>",
+        "• Активная цепочка (при 429/503/404 бот автоматически переходит к следующей):",
+    ]
+    for idx, model_id in enumerate(active_chain, start=1):
+        role = "основная" if idx == 1 else f"резерв #{idx - 1}"
+        lines.append(f"  {idx}. <code>{html.escape(model_id)}</code> <i>({role})</i>")
+
+    if fetch_error:
+        lines.append("")
+        lines.append(f"⚠️ <i>Не удалось загрузить live-список моделей: {html.escape(fetch_error)}</i>")
+    elif available_models is not None:
+        lines.append("")
+        lines.append(
+            f"📡 <b>Доступно на вашем ключе ({len(available_models)}):</b> "
+            "<i>нажмите на модель, чтобы сделать её основной</i>"
+        )
+
+    rows: List[List[InlineKeyboardButton]] = []
+    if available_models:
+        # Показываем до 10 наиболее релевантных моделей кнопками (по 2 в ряд, если влезают, или по 1)
+        for idx, item in enumerate(available_models[:10]):
+            mid = item["id"]
+            mark = "✅ " if mid == active_chain[0] else ""
+            rows.append([InlineKeyboardButton(text=f"{mark}{mid}", callback_data=f"digest:mp:{idx}")])
+
+    rows.append([InlineKeyboardButton(text="✏️ Ввести модель / цепочку вручную", callback_data="digest:model_custom")])
+    if dcfg.model_chain:
+        rows.append([InlineKeyboardButton(text="🔄 Сбросить на авто (по умолчанию)", callback_data="digest:model_reset")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад к дайджесту", callback_data="menu:digest")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -2061,10 +2114,11 @@ async def perform_digest_generation(
         )
 
     owns_client = active_llm_client is None
+    model_chain = acfg.get_digest_model_chain(dcfg.model_chain)
     client = active_llm_client or GeminiDigestClient(
         acfg.GEMINI_API_KEY,
-        primary_model=acfg.DIGEST_MODEL,
-        fallback_model=acfg.DIGEST_FALLBACK_MODEL,
+        primary_model=model_chain[0],
+        fallback_models=model_chain[1:],
     )
     try:
         gen = await client.generate_digest(
@@ -5268,6 +5322,139 @@ async def fsm_digest_instructions(message: Message, state: FSMContext) -> None:
         f"{note}\n\n{text}",
         reply_markup=kb,
     )
+
+
+@router.callback_query(F.data == "digest:models")
+async def cb_digest_models(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    available: Optional[List[Dict[str, str]]] = None
+    fetch_err = ""
+    if cfg.GEMINI_API_KEY:
+        client = GeminiDigestClient(cfg.GEMINI_API_KEY, max_retries=0)
+        try:
+            available = await client.list_available_models()
+            # Сортируем: flash (не lite) -> pro -> flash-lite -> остальные
+            def _sort_key(item: Dict[str, str]) -> tuple[int, str]:
+                mid = item["id"].lower()
+                if "flash" in mid and "lite" not in mid:
+                    return (0, mid)
+                if "pro" in mid:
+                    return (1, mid)
+                if "lite" in mid:
+                    return (2, mid)
+                return (3, mid)
+
+            available.sort(key=_sort_key)
+            await state.update_data(digest_available_models=[m["id"] for m in available[:10]])
+        except Exception as exc:
+            fetch_err = str(exc)
+        finally:
+            await client.close()
+    else:
+        fetch_err = "GEMINI_API_KEY не задан"
+
+    if callback.message:
+        text, kb = build_digest_models_view(
+            digest_store.load(),
+            bot_cfg=cfg,
+            available_models=available,
+            fetch_error=fetch_err,
+        )
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("digest:mp:"))
+async def cb_digest_model_pick(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    raw_idx = (callback.data or "").split("digest:mp:", 1)[1]
+    data = await state.get_data()
+    model_ids = data.get("digest_available_models") or []
+    try:
+        picked = str(model_ids[int(raw_idx)]).strip()
+    except (ValueError, IndexError):
+        await callback.answer("Список моделей устарел, обновите экран.", show_alert=True)
+        return
+
+    current_chain = cfg.get_digest_model_chain(digest_store.load().model_chain)
+    new_chain = [picked] + [m for m in current_chain if m != picked]
+    updated = digest_store.set_model_chain(new_chain)
+    if callback.message:
+        available_objs = [{"id": m, "display_name": m} for m in model_ids]
+        text, kb = build_digest_models_view(updated, bot_cfg=cfg, available_models=available_objs)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer(f"Основная модель: {picked}")
+
+
+@router.callback_query(F.data == "digest:model_reset")
+async def cb_digest_model_reset(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    updated = digest_store.set_model_chain([])
+    data = await state.get_data()
+    model_ids = data.get("digest_available_models")
+    available_objs = [{"id": m, "display_name": m} for m in model_ids] if model_ids else None
+    if callback.message:
+        text, kb = build_digest_models_view(updated, bot_cfg=cfg, available_models=available_objs)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer("Сброшено на авто-цепочку")
+
+
+@router.callback_query(F.data == "digest:model_custom")
+async def cb_digest_model_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_digest_models)
+    if callback.message:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "🤖 Отправьте название модели Gemini или цепочку резервирования через запятую.\n\n"
+            "Примеры:\n"
+            "• <code>gemini-3.7-flash, gemini-3.5-flash-lite</code>\n"
+            "• <code>gemini-flash-latest</code>\n\n"
+            "Для возврата к стандартной цепочке отправьте <code>auto</code>.\n"
+            "Для отмены: /cancel",
+        )
+    await callback.answer()
+
+
+@router.message(BotStates.waiting_digest_models)
+async def fsm_digest_models(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    raw = (message.text or "").strip()
+    if not raw:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            "⚠️ Укажите хотя бы одно имя модели или отправьте /cancel.",
+        )
+        return
+    if raw.lower() in ("auto", "авто", "reset", "сброс", "-"):
+        updated = digest_store.set_model_chain([])
+        note = "✅ Цепочка моделей сброшена на автоматическую."
+    else:
+        parsed_models = [p.strip() for p in re.split(r"[\s,;]+", raw) if p.strip()]
+        if not parsed_models:
+            await send_safe_message(
+                message.bot,
+                message.chat.id,
+                "⚠️ Не удалось распознать имена моделей. Попробуйте снова или отправьте /cancel.",
+            )
+            return
+        updated = digest_store.set_model_chain(parsed_models)
+        note = f"✅ Цепочка моделей обновлена: <code>{html.escape(' → '.join(updated.model_chain))}</code>"
+
+    await state.clear()
+    text, kb = build_digest_models_view(updated, bot_cfg=cfg)
+    await send_safe_message(message.bot, message.chat.id, f"{note}\n\n{text}", reply_markup=kb)
 
 
 @router.message()

@@ -214,13 +214,31 @@ class GeminiDigestClient:
         *,
         primary_model: str = "gemini-flash-latest",
         fallback_model: str = "gemini-3.5-flash-lite",
+        fallback_models: Optional[Sequence[str]] = None,
         timeout_seconds: float = 90.0,
         max_retries: int = 2,
         request_fn: Optional[RequestFn] = None,
     ) -> None:
         self.api_key = (api_key or "").strip()
-        self.primary_model = (primary_model or "gemini-flash-latest").strip()
-        self.fallback_model = (fallback_model or "gemini-3.5-flash-lite").strip()
+        raw_chain: List[str] = []
+        if primary_model:
+            raw_chain.append(primary_model.strip())
+        if fallback_models:
+            raw_chain.extend(str(m).strip() for m in fallback_models if str(m or "").strip())
+        elif fallback_model:
+            raw_chain.append(fallback_model.strip())
+
+        seen = set()
+        self.model_chain: List[str] = []
+        for m in raw_chain:
+            if m and m not in seen:
+                seen.add(m)
+                self.model_chain.append(m)
+        if not self.model_chain:
+            self.model_chain = ["gemini-flash-latest", "gemini-3.5-flash-lite"]
+
+        self.primary_model = self.model_chain[0]
+        self.fallback_model = self.model_chain[-1] if len(self.model_chain) > 1 else ""
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max(0, int(max_retries))
         self._request_fn = request_fn
@@ -307,32 +325,84 @@ class GeminiDigestClient:
         assert last_exc is not None
         raise last_exc
 
+    async def list_available_models(self) -> List[Dict[str, str]]:
+        """Запрашивает у Gemini API актуальный список доступных моделей генерации текста."""
+        if not self.api_key:
+            raise DigestNotConfiguredError(
+                "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY)."
+            )
+        session = await self._ensure_session()
+        url = GEMINI_API_BASE
+        headers = {"x-goog-api-key": self.api_key}
+        async with session.get(url, headers=headers, params={"pageSize": "100"}) as resp:
+            raw_body = await resp.text()
+            if resp.status != 200:
+                raise DigestApiError(
+                    f"Не удалось получить список моделей Gemini (HTTP {resp.status}): {raw_body[:200]}",
+                    status_code=resp.status,
+                )
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise DigestApiError(f"Некорректный JSON списка моделей: {exc}") from exc
+
+        items: List[Dict[str, str]] = []
+        for raw in data.get("models") or []:
+            if not isinstance(raw, dict):
+                continue
+            methods = raw.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            full_name = str(raw.get("name") or "").strip()
+            model_id = full_name.removeprefix("models/").strip()
+            low = model_id.lower()
+            if not low.startswith("gemini-"):
+                continue
+            # Пропускаем специализированные модели (embedding, tts, image, robotics, veo)
+            if any(skip in low for skip in ("embedding", "-tts", "image", "robotics", "computer-use", "deep-research")):
+                continue
+            items.append(
+                {
+                    "id": model_id,
+                    "display_name": str(raw.get("displayName") or model_id).strip(),
+                }
+            )
+        return items
+
     async def _call_with_fallback(
         self,
         payload: Dict[str, Any],
         *,
         preferred_model: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], str, int, int]:
-        first_model = (preferred_model or self.primary_model).strip()
-        try:
-            parsed, in_tok, out_tok = await self._call_model_with_retries(first_model, payload)
-            return parsed, first_model, in_tok, out_tok
-        except DigestApiError as exc:
-            can_fallback = (
-                bool(self.fallback_model)
-                and self.fallback_model != first_model
-                and (exc.status_code is None or exc.status_code in FALLBACK_TRIGGER_STATUS_CODES)
-            )
-            if not can_fallback:
-                raise
-            logger.warning(
-                "Модель %s недоступна (%s), переключаюсь на резервную %s.",
-                first_model,
-                exc,
-                self.fallback_model,
-            )
-            parsed, in_tok, out_tok = await self._call_model_with_retries(self.fallback_model, payload)
-            return parsed, self.fallback_model, in_tok, out_tok
+        candidates: List[str] = []
+        if preferred_model and preferred_model.strip():
+            candidates.append(preferred_model.strip())
+        for m in self.model_chain:
+            if m not in candidates:
+                candidates.append(m)
+
+        last_exc: Optional[DigestApiError] = None
+        for idx, model_name in enumerate(candidates):
+            try:
+                parsed, in_tok, out_tok = await self._call_model_with_retries(model_name, payload)
+                return parsed, model_name, in_tok, out_tok
+            except DigestApiError as exc:
+                last_exc = exc
+                has_next = idx + 1 < len(candidates)
+                can_fallback = has_next and (
+                    exc.status_code is None or exc.status_code in FALLBACK_TRIGGER_STATUS_CODES
+                )
+                if not can_fallback:
+                    raise
+                logger.warning(
+                    "Модель %s недоступна (%s), переключаюсь на следующую в цепочке (%s).",
+                    model_name,
+                    exc,
+                    candidates[idx + 1],
+                )
+        assert last_exc is not None
+        raise last_exc
 
     def _build_payload(
         self,

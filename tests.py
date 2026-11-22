@@ -2834,6 +2834,8 @@ class DigestChannelTests(unittest.TestCase):
             calls.append(model)
             if model == "gemini-flash-latest":
                 return 429, json.dumps({"error": {"message": "Quota exceeded"}})
+            if model == "gemini-3.7-flash":
+                return 404, json.dumps({"error": {"message": "Model not found"}})
             body = {
                 "candidates": [
                     {
@@ -2900,16 +2902,53 @@ class DigestChannelTests(unittest.TestCase):
         client = GeminiDigestClient(
             api_key="test-key",
             primary_model="gemini-flash-latest",
-            fallback_model="gemini-3.5-flash-lite",
+            fallback_models=["gemini-3.7-flash", "gemini-3.5-flash-lite"],
             max_retries=0,
             request_fn=fake_request,
         )
         res = asyncio.run(client.generate_digest([src]))
-        self.assertEqual(calls, ["gemini-flash-latest", "gemini-3.5-flash-lite"])
+        self.assertEqual(calls, ["gemini-flash-latest", "gemini-3.7-flash", "gemini-3.5-flash-lite"])
         self.assertEqual(res.primary_model_label, "gemini-3.5-flash-lite")
         self.assertEqual(res.input_tokens, 500)
         self.assertEqual(res.output_tokens, 100)
         self.assertEqual(len(res.raw_sources), 1)
+
+        # Проверка цепочки: 503 -> следующая старшая модель 200 (без падения в lite)
+        chain_calls: list[str] = []
+
+        async def fake_chain_request(model: str, payload: dict) -> tuple[int, str]:
+            chain_calls.append(model)
+            if model == "gemini-flash-latest":
+                return 503, json.dumps({"error": {"message": "High demand"}})
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {"sources": [{"source_key": "uruguays", "items": [{"text": "Ок.", "source_ids": ["M1"]}]}]}
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20},
+                }
+            )
+
+        chain_client = GeminiDigestClient(
+            api_key="test-key",
+            primary_model="gemini-flash-latest",
+            fallback_models=["gemini-3.7-flash", "gemini-3.5-flash-lite"],
+            max_retries=0,
+            request_fn=fake_chain_request,
+        )
+        chain_res = asyncio.run(chain_client.generate_digest([src]))
+        self.assertEqual(chain_calls, ["gemini-flash-latest", "gemini-3.7-flash"])
+        self.assertEqual(chain_res.primary_model_label, "gemini-3.7-flash")
 
     def test_digest_verifier_anti_hallucination_and_html_split(self) -> None:
         from src.digest_prep import IndexedMessage, PreparedSource
@@ -3230,6 +3269,19 @@ class DigestChannelTests(unittest.TestCase):
             self.assertIn("digest:test:sync", test_cbs)
             self.assertIn("digest:test:nosync", test_cbs)
             self.assertIn("menu:digest", test_cbs)
+
+            # Настройка цепочки моделей через DigestStore и UI
+            ds.set_model_chain(["gemini-3.7-flash", "gemini-3.5-flash-lite"])
+            models_text, models_kb = bot.build_digest_models_view(
+                ds.load(),
+                bot_cfg=cfg_local,
+                available_models=[{"id": "gemini-3.7-flash", "display_name": "Gemini 3.7 Flash"}],
+            )
+            self.assertIn("gemini-3.7-flash", models_text)
+            models_cbs = [btn.callback_data for row in models_kb.inline_keyboard for btn in row]
+            self.assertIn("digest:mp:0", models_cbs)
+            self.assertIn("digest:model_reset", models_cbs)
+            self.assertIn("digest:model_custom", models_cbs)
 
             ref1, err1 = bot._parse_digest_channel_input(SimpleNamespace(text="@uy_pulse", forward_origin=None, forward_from_chat=None))
             self.assertEqual((ref1, err1), ("@uy_pulse", ""))

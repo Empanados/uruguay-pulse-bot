@@ -11,6 +11,18 @@ DEFAULT_BOT_TIMEZONE = "America/Montevideo"
 DEFAULT_GDRIVE_SCOPES = "https://www.googleapis.com/auth/drive.file"
 DEFAULT_DIGEST_MODEL = "gemini-flash-latest"
 DEFAULT_DIGEST_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_DIGEST_FALLBACK_MODELS = ("gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+
+
+def _parse_str_list(raw: str) -> List[str]:
+    seen = set()
+    result: List[str] = []
+    for item in (raw or "").split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
 
 
 def normalize_timezone_name(raw: str, default: str = DEFAULT_BOT_TIMEZONE) -> str:
@@ -102,6 +114,9 @@ class BotConfig:
     GEMINI_API_KEY: str = ""
     DIGEST_MODEL: str = DEFAULT_DIGEST_MODEL
     DIGEST_FALLBACK_MODEL: str = DEFAULT_DIGEST_FALLBACK_MODEL
+    DIGEST_FALLBACK_MODELS: List[str] = field(
+        default_factory=lambda: list(DEFAULT_DIGEST_FALLBACK_MODELS)
+    )
     DIGEST_DEFAULT_HOURS: int = 8
     DIGEST_RETENTION_HOURS: int = 48
 
@@ -172,6 +187,10 @@ class BotConfig:
                 os.getenv("DIGEST_FALLBACK_MODEL", DEFAULT_DIGEST_FALLBACK_MODEL).strip()
                 or DEFAULT_DIGEST_FALLBACK_MODEL
             ),
+            DIGEST_FALLBACK_MODELS=(
+                _parse_str_list(os.getenv("DIGEST_FALLBACK_MODELS", ""))
+                or list(DEFAULT_DIGEST_FALLBACK_MODELS)
+            ),
             DIGEST_DEFAULT_HOURS=max(1, _parse_int(os.getenv("DIGEST_DEFAULT_HOURS", ""), 8)),
             DIGEST_RETENTION_HOURS=max(8, _parse_int(os.getenv("DIGEST_RETENTION_HOURS", ""), 48)),
             GOOGLE_CLIENT_ID=os.getenv("GOOGLE_CLIENT_ID", "").strip(),
@@ -206,6 +225,23 @@ class BotConfig:
         if self.ADMIN_USER_ID is not None:
             allowed.add(self.ADMIN_USER_ID)
         return allowed
+
+    def get_digest_model_chain(self, custom_chain: Optional[List[str]] = None) -> List[str]:
+        candidates: List[str] = []
+        if custom_chain:
+            candidates.extend(custom_chain)
+        else:
+            candidates.append(self.DIGEST_MODEL)
+            candidates.extend(self.DIGEST_FALLBACK_MODELS)
+            candidates.append(self.DIGEST_FALLBACK_MODEL)
+        seen = set()
+        chain: List[str] = []
+        for m in candidates:
+            cleaned = str(m or "").strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                chain.append(cleaned)
+        return chain or [DEFAULT_DIGEST_MODEL, DEFAULT_DIGEST_FALLBACK_MODEL]
 
     def ensure_dirs(self) -> None:
         for directory in (self.STORAGE_DIR, self.CHATS_ARCHIVE_DIR, self.EXPORTS_DIR):
