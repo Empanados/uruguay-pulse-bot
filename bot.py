@@ -607,23 +607,19 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     rows.append(
         [
             InlineKeyboardButton(
-                text=f"🌐 Публичные чаты и каналы ({pub_count})",
+                text=f"🌐 Публичные ({pub_count})",
                 callback_data="menu:list:public:0",
-            )
-        ]
-    )
-    rows.append(
-        [
+            ),
             InlineKeyboardButton(
-                text=f"🔒 Приватные чаты и каналы ({priv_count})",
+                text=f"🔒 Приватные ({priv_count})",
                 callback_data="menu:list:private:0",
-            )
+            ),
         ]
     )
     rows.append(
         [
-            InlineKeyboardButton(text="➕ Публичный чат", callback_data="menu:add"),
-            InlineKeyboardButton(text="🔒 Приватный чат", callback_data="menu:add_private"),
+            InlineKeyboardButton(text="➕ Добавить публичный", callback_data="menu:add"),
+            InlineKeyboardButton(text="🔒 Добавить приватный", callback_data="menu:add_private"),
         ]
     )
     rows.append(
