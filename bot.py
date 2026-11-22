@@ -843,19 +843,40 @@ def _prune_archive_safely(
     return prune_chat_archive(archive_path, committed_id)
 
 
+def _format_digest_stats_lines(
+    outcome: DigestRunOutcome,
+    *,
+    fallback_model: str = "",
+) -> str:
+    """Форматирует подробную статистику выпуска дайджеста (источники, тезисы, модель, токены)."""
+    tok_total = outcome.input_tokens + outcome.output_tokens
+    dropped_note = (
+        f"\n• Отсеяно без валидных ссылок: <b>{outcome.dropped_unverified}</b>"
+        if outcome.dropped_unverified
+        else ""
+    )
+    model_name = outcome.model_used or fallback_model
+    model_line = f"\n• Модель: <code>{html.escape(model_name)}</code>" if model_name else ""
+    tok_line = (
+        f"\n• Токенов: <b>{tok_total:,}</b> "
+        f"(in {outcome.input_tokens:,} / out {outcome.output_tokens:,})".replace(",", " ")
+        if tok_total > 0 or outcome.model_used or fallback_model
+        else ""
+    )
+    return (
+        f"• Источников в выпуске: <b>{outcome.active_sources}/{outcome.total_public_sources}</b>\n"
+        f"• Тезисов: <b>{outcome.total_items}</b>{dropped_note}{model_line}{tok_line}"
+    )
+
+
 def _format_digest_outcome_report_line(
     outcome: DigestRunOutcome,
     target_label: str,
 ) -> str:
     if outcome.status == "ok":
-        tok_total = outcome.input_tokens + outcome.output_tokens
-        tok_part = f", {tok_total:,} tok".replace(",", " ") if tok_total > 0 else ""
-        model_part = f" · <code>{html.escape(outcome.model_used)}</code>" if outcome.model_used else ""
-        return (
-            f"📰 <b>Дайджест опубликован</b> в <b>{html.escape(target_label)}</b>: "
-            f"{outcome.active_sources}/{outcome.total_public_sources} источн., "
-            f"{outcome.total_items} тезисов{tok_part}{model_part}"
-        )
+        posts_note = f" ({outcome.published_messages} сообщ.)" if outcome.published_messages > 1 else ""
+        stats = _format_digest_stats_lines(outcome)
+        return f"📰 <b>Дайджест опубликован</b> в <b>{html.escape(target_label)}</b>{posts_note}\n{stats}"
     if outcome.status == "skipped":
         return f"📰 <b>Дайджест:</b> пропущен ({html.escape(outcome.summary)})"
     err_text = outcome.error or outcome.summary or "неизвестная ошибка"
@@ -3883,20 +3904,12 @@ async def _run_digest_test_task(
                 preview_chat_id=chat_id,
             )
             if outcome.status == "ok":
-                tok_total = outcome.input_tokens + outcome.output_tokens
-                dropped_note = (
-                    f"\n• Отсеяно без валидных ссылок: <b>{outcome.dropped_unverified}</b>"
-                    if outcome.dropped_unverified
-                    else ""
-                )
+                stats = _format_digest_stats_lines(outcome, fallback_model=cfg.DIGEST_MODEL)
                 await send_safe_message(
                     bot,
                     chat_id,
                     "✅ <b>Тестовый прогон завершён</b> <i>(в канал не публиковалось, курсоры не сдвинуты)</i>\n"
-                    f"• Источников в выпуске: <b>{outcome.active_sources}/{outcome.total_public_sources}</b>\n"
-                    f"• Тезисов: <b>{outcome.total_items}</b>{dropped_note}\n"
-                    f"• Модель: <code>{html.escape(outcome.model_used or cfg.DIGEST_MODEL)}</code>\n"
-                    f"• Токенов: <b>{tok_total:,}</b> (in {outcome.input_tokens:,} / out {outcome.output_tokens:,})".replace(",", " "),
+                    f"{stats}",
                 )
         finally:
             if status_msg is not None:

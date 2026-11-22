@@ -3242,9 +3242,10 @@ class DigestChannelTests(unittest.TestCase):
             self.assertIn("Пульс Уругвая · Сводки", channel_msgs[0])
             self.assertIn('href="https://t.me/uruguays/11"', channel_msgs[0])
 
-            # Владельцу (111) пришёл объединённый отчёт с блоком о дайджесте
+            # Владельцу (111) пришёл объединённый отчёт с подробным блоком о дайджесте
             owner_msgs = [txt for cid, txt in sent_messages if cid == 111]
             self.assertTrue(any("Дайджест опубликован" in m for m in owner_msgs))
+            self.assertTrue(any("Источников в выпуске:" in m and "Тезисов:" in m and "Токенов:" in m for m in owner_msgs))
 
             # Курсор дайджеста сдвинулся на 11; старое сообщение #10 вычищено, а свежее #11 сохранилось в 48ч хвосте
             self.assertEqual(ds.get_cursor("uruguays"), 11)
