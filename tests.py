@@ -3055,11 +3055,14 @@ class DigestChannelTests(unittest.TestCase):
         self.assertIn("<b>Экономика:</b>", joined)
         self.assertIn('href="https://t.me/chan_a/101"', joined)
         self.assertIn('href="https://t.me/chat_b/501"', joined)
+        self.assertIn("Банки, переводы и налоги", joined)
+        self.assertIn("Другое важное", joined)
         self.assertNotIn("Выдуманная новость", joined)
         self.assertNotIn("Несуществующий канал", joined)
-        # Блок chan_a и блок chat_b оказались в разных частях без разрыва внутри блока
-        self.assertIn("chan_a", parts[0])
-        self.assertIn("chat_b", parts[1])
+        # Блок finance (chat_b) и блок general (chan_a) оказались в разных частях без разрыва внутри блока
+        part_with_chat_b = next(i for i, p in enumerate(parts) if "chat_b" in p)
+        part_with_chan_a = next(i for i, p in enumerate(parts) if "chan_a" in p)
+        self.assertNotEqual(part_with_chat_b, part_with_chan_a)
 
     def test_safe_prune_and_unified_batch_sync_publishes_digest_and_dry_run(self) -> None:
         from src.chat_downloader import load_chat_archive, save_chat_archive_atomic
@@ -3759,15 +3762,15 @@ class DigestChannelTests(unittest.TestCase):
                 total_new_messages=3,
                 items=[
                     VerifiedItem(
-                        text=huge_text,
+                        text=f"Новость 1: {huge_text}",
                         citations=[(101, "https://t.me/uruguays/101")],
                     ),
                     VerifiedItem(
-                        text=huge_text,
+                        text=f"Новость 2: {huge_text}",
                         citations=[(102, "https://t.me/uruguays/102")],
                     ),
                     VerifiedItem(
-                        text=huge_text,
+                        text=f"Новость 3: {huge_text}",
                         citations=[(103, "https://t.me/uruguays/103")],
                     ),
                 ],
@@ -3925,6 +3928,113 @@ class DigestChannelTests(unittest.TestCase):
                 self.assertNotIn("<script>", body)
 
         asyncio.run(_test_headers())
+
+    def test_digest_thematic_grouping_dedup_and_service_not_ad(self) -> None:
+        from src.digest_llm import _build_map_system_instruction, build_digest_system_instruction
+        from src.digest_prep import IndexedMessage, PreparedSource, is_ad_message
+        from src.digest_render import render_digest_messages, verify_digest_sources
+
+        # 1. Блокировка рекламы НЕ отсеивает обычные предложения услуг от людей
+        self.assertFalse(is_ad_message("Предлагаю услуги переводчика с испанского в Монтевидео, 25 USD/час."))
+        self.assertFalse(is_ad_message("Делаю ремонт кондиционеров и стиральных машин в Поситос, пишите в ЛС."))
+        self.assertFalse(is_ad_message("Ищу мастера по электрике, готов оплатить сегодня."))
+        self.assertTrue(is_ad_message("Скидка 50% на всё! #реклама"))
+        self.assertTrue(is_ad_message("Выгодный вклад! erid: 2Vtzqwp1234"))
+
+        # 2. Пользовательские инструкции попадают и в основной промпт, и в Map-стадию
+        custom = "Выделяй курсы валют и мероприятия в Монтевидео."
+        self.assertIn(custom, build_digest_system_instruction(custom))
+        self.assertIn(custom, _build_map_system_instruction(custom))
+
+        # 3. Тематическая группировка + склейка дубля между каналом и его чатом
+        src_chan = PreparedSource(
+            username="uruguays",
+            title="Уругвай | Банки",
+            chat_type="public_channel",
+            is_channel=True,
+            total_new_messages=3,
+            kept_messages=2,
+            max_msg_id=10,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 10, "uruguays", "https://t.me/uruguays/10", "Admin", "2026-11-22 10:00", 1_795_340_000, "Itau"),
+            },
+        )
+        src_chat = PreparedSource(
+            username="uruguays_chat",
+            title="Уругвай | Банки | Чат",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=8,
+            kept_messages=3,
+            max_msg_id=50,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 48, "uruguays_chat", "https://t.me/uruguays_chat/48", "Ivan", "2026-11-22 10:30", 1_795_342_000, "Itau"),
+                "M2": IndexedMessage("M2", 49, "uruguays_chat", "https://t.me/uruguays_chat/49", "Maria", "2026-11-22 11:00", 1_795_344_000, "Concert"),
+                "M3": IndexedMessage("M3", 50, "uruguays_chat", "https://t.me/uruguays_chat/50", "Alex", "2026-11-22 11:30", 1_795_346_000, "Service"),
+            },
+        )
+
+        raw_llm = [
+            {
+                "source_key": "uruguays",
+                "items": [
+                    {
+                        "text": "**Itaú:** Комиссия за SWIFT снижена до 15 USD.",
+                        "category": "finance",
+                        "source_ids": ["M1"],
+                    }
+                ],
+            },
+            {
+                "source_key": "uruguays_chat",
+                "items": [
+                    {
+                        # Точный дубль из связанного чата -> должен склеиться в 1 пункт с двумя ссылками
+                        "text": "**Itaú:** Комиссия за SWIFT снижена до 15 USD.",
+                        "category": "finance",
+                        "source_ids": ["M1"],
+                    },
+                    {
+                        "text": "**Концерт:** 25 ноября в 19:00 на Рамбле пройдёт джазовый вечер, вход свободный.",
+                        "category": "events",
+                        "source_ids": ["M2"],
+                    },
+                    {
+                        "text": "**Переводы:** Присяжный переводчик в Монтевидео принимает заказы на справки, 25 USD/стр.",
+                        "category": "services",
+                        "source_ids": ["M3"],
+                    },
+                ],
+            },
+        ]
+
+        verified = verify_digest_sources(raw_llm, [src_chan, src_chat])
+        posts = render_digest_messages(
+            verified,
+            total_public_sources=2,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            timezone_name="America/Montevideo",
+            channel_title="Пульс Уругвая",
+        )
+        self.assertEqual(len(posts), 1)
+        out = posts[0]
+        # Все три рубрики на месте и в правильном порядке
+        idx_fin = out.index("🏦 <b>Банки, переводы и налоги</b>")
+        idx_evt = out.index("📅 <b>Предстоящие мероприятия</b>")
+        idx_srv = out.index("🛠 <b>Услуги</b>")
+        self.assertLess(idx_fin, idx_evt)
+        self.assertLess(idx_evt, idx_srv)
+        # Дубль про Itaú встречается ровно 1 раз, но с обеими ссылками (из канала и из чата)
+        self.assertEqual(out.count("Комиссия за SWIFT снижена до 15 USD."), 1)
+        self.assertIn('href="https://t.me/uruguays/10"', out)
+        self.assertIn('href="https://t.me/uruguays_chat/48"', out)
+        self.assertIn('href="https://t.me/uruguays_chat/49"', out)
+        self.assertIn('href="https://t.me/uruguays_chat/50"', out)
 
 
 if __name__ == "__main__":

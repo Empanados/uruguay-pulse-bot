@@ -12,6 +12,24 @@ MAX_CITATIONS_PER_ITEM = 4
 MAX_ITEMS_PER_SOURCE = 6
 MAX_ITEM_TEXT_CHARS = 1000
 
+DIGEST_CATEGORIES: Tuple[Tuple[str, str, str], ...] = (
+    ("finance", "🏦", "Банки, переводы и налоги"),
+    ("docs_laws", "🛂", "Документы, легализация и законы"),
+    ("housing", "🏠", "Жильё и недвижимость"),
+    ("events", "📅", "Предстоящие мероприятия"),
+    ("services", "🛠", "Услуги"),
+    ("general", "📌", "Другое важное"),
+)
+_CATEGORY_META: Dict[str, Tuple[str, str]] = {k: (emoji, title) for k, emoji, title in DIGEST_CATEGORIES}
+_CATEGORY_PREFIX_HINTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("finance", ("банк", "перевод", "валют", "налог", "крипт", "финанс", "карт", "счёт", "счет", "курс")),
+    ("docs_laws", ("документ", "легализац", "внж", "пмж", "гражданств", "миграц", "закон", "седул", "виз", "паспорт")),
+    ("housing", ("жиль", "аренд", "недвижим", "квартир", "дом", "жкх", "ипотек")),
+    ("events", ("мероприят", "событ", "афиш", "встреч", "концерт", "фестивал", "мастер-класс", "клуб", "турнир")),
+    ("services", ("услуг", "мастер", "врач", "юрист", "переводчик", "доставк", "ремонт", "сервис")),
+)
+_SOURCE_FAMILY_SUFFIX_RE = re.compile(r"(?:_?chats?|_?channel|_?group|_?uy)$", re.IGNORECASE)
+
 _TAG_TOKEN_RE = re.compile(r"\bM(\d+)\b", re.IGNORECASE)
 _INLINE_TAG_LEAK_RE = re.compile(
     r"\s*(?:\(\s*\[?M\d+\]?(?:\s*,\s*\[?M\d+\]?)*\s*\)|\[\s*M\d+(?:\s*,\s*M\d+)*\s*\])",
@@ -40,6 +58,28 @@ _RU_MONTHS_SHORT = {
 class VerifiedItem:
     text: str
     citations: List[Tuple[int, str]] = field(default_factory=list)
+    category: str = "general"
+
+
+def _normalize_category(raw_category: Any, text: str = "") -> str:
+    """Нормализует ключ рубрики; если модель не передала category, мягко определяет по жирному префиксу."""
+    cand = str(raw_category or "").strip().lower()
+    if cand in _CATEGORY_META:
+        return cand
+    match = _LEADING_BOLD_PREFIX_RE.match((text or "").strip())
+    if match:
+        prefix = match.group(1).strip().lower()
+        for cat_key, hints in _CATEGORY_PREFIX_HINTS:
+            if any(h in prefix for h in hints):
+                return cat_key
+    return "general"
+
+
+def _source_family_key(username: str) -> str:
+    """Группирует рядом связанные пары вида @uruguays и @uruguays_chat."""
+    clean = (username or "").strip().lstrip("@").lower()
+    stripped = _SOURCE_FAMILY_SUFFIX_RE.sub("", clean)
+    return stripped or clean
 
 
 @dataclass
@@ -171,7 +211,8 @@ def verify_digest_sources(
             if dedup_key in seen_texts:
                 continue
             seen_texts.add(dedup_key)
-            verified_items.append(VerifiedItem(text=text, citations=citations))
+            cat = _normalize_category(item.get("category"), text=text)
+            verified_items.append(VerifiedItem(text=text, citations=citations, category=cat))
             if len(verified_items) >= MAX_ITEMS_PER_SOURCE:
                 break
 
@@ -253,6 +294,50 @@ def _render_source_block_lines(src: VerifiedSourceDigest) -> Tuple[str, List[str
     return header, bullet_lines
 
 
+def _render_category_block_lines(
+    category_key: str,
+    entries: Sequence[Tuple[VerifiedSourceDigest, VerifiedItem]],
+) -> Tuple[str, List[str]]:
+    emoji, cat_title = _CATEGORY_META.get(category_key, ("📌", "Другое важное"))
+    header = f"{emoji} <b>{html.escape(cat_title)}</b>"
+
+    # Сортируем пункты внутри рубрики так, чтобы связанные канал+чат и одинаковые источники стояли рядом
+    ordered = sorted(
+        entries,
+        key=lambda pair: (
+            _source_family_key(pair[0].username),
+            0 if pair[0].is_channel else 1,
+            pair[0].username,
+        ),
+    )
+
+    # Лёгкая кросс-источниковая дедупликация: одинаковый тезис из канала и его чата склеиваем со ссылками обоих
+    merged: List[Tuple[str, List[Tuple[str, List[Tuple[int, str]]]]]] = []
+    seen_index: Dict[str, int] = {}
+    for src, item in ordered:
+        norm_key = re.sub(r"\s+", " ", item.text.strip().lower())
+        if norm_key in seen_index:
+            merged[seen_index[norm_key]][1].append((src.title, item.citations))
+        else:
+            seen_index[norm_key] = len(merged)
+            merged.append((item.text, [(src.title, item.citations)]))
+
+    bullet_lines: List[str] = []
+    cite_num = 1
+    for item_text, src_cites in merged:
+        body_html = _format_item_html(item_text)
+        source_refs: List[str] = []
+        for src_title, citations in src_cites:
+            links: List[str] = []
+            for _, url in citations:
+                links.append(f'<a href="{html.escape(url)}">[{cite_num}]</a>')
+                cite_num += 1
+            if links:
+                source_refs.append(f"<i>{html.escape(src_title)}</i> {' '.join(links)}")
+        bullet_lines.append(f"• {body_html} — {'; '.join(source_refs)}")
+    return header, bullet_lines
+
+
 def render_digest_messages(
     verified_sources: Sequence[VerifiedSourceDigest],
     *,
@@ -263,11 +348,13 @@ def render_digest_messages(
     channel_title: Optional[str] = None,
     dry_run: bool = False,
     max_len: int = TELEGRAM_MAX_POST_LEN,
+    group_by_topic: bool = True,
 ) -> List[str]:
     """
     Собирает готовые Telegram HTML-сообщения.
-    Разбиение при превышении max_len выполняется строго по границам блоков каналов
-    (или по границам буллитов, если один блок сам длиннее лимита).
+    При group_by_topic=True (по умолчанию) группирует тезисы по тематическим рубрикам
+    (Банки/налоги, Документы/законы, Жильё, Мероприятия, Услуги, Другое) с указанием источника и ссылок.
+    Разбиение при превышении max_len выполняется строго по границам блоков (или по границам буллитов).
     Возвращает [] если ни по одному источнику нет валидных тезисов.
     """
     active_sources = [s for s in verified_sources if s.items]
@@ -291,25 +378,39 @@ def render_digest_messages(
     else:
         footer_html = f"<i>Источников в выпуске: {len(active_sources)}.</i>"
 
-    # Готовим атомарные блоки по каналам; учитываем длину шапки, чтобы не плодить «пустую» первую часть
+    # Готовим атомарные блоки (по рубрикам или по каналам); учитываем длину шапки, чтобы не плодить «пустую» первую часть
     rendered_blocks: List[str] = []
     block_budget = max(400, max_len - len(header_html) - 2)
 
-    for src in active_sources:
-        src_header, bullet_lines = _render_source_block_lines(src)
-        full_block = "\n".join([src_header, *bullet_lines])
+    raw_sections: List[Tuple[str, List[str]]] = []
+    if group_by_topic:
+        by_category: Dict[str, List[Tuple[VerifiedSourceDigest, VerifiedItem]]] = {}
+        for src in active_sources:
+            for item in src.items:
+                cat = _normalize_category(item.category, text=item.text)
+                by_category.setdefault(cat, []).append((src, item))
+        for cat_key, _, _ in DIGEST_CATEGORIES:
+            entries = by_category.get(cat_key)
+            if entries:
+                raw_sections.append(_render_category_block_lines(cat_key, entries))
+    else:
+        for src in active_sources:
+            raw_sections.append(_render_source_block_lines(src))
+
+    for sec_header, bullet_lines in raw_sections:
+        full_block = "\n".join([sec_header, *bullet_lines])
         if len(full_block) <= block_budget:
             rendered_blocks.append(full_block)
             continue
 
-        cur_header = src_header
+        cur_header = sec_header
         cur_lines = [cur_header]
         cur_len = len(cur_header)
         for bullet in bullet_lines:
             addition = len(bullet) + 1
             if len(cur_lines) > 1 and cur_len + addition > block_budget:
                 rendered_blocks.append("\n".join(cur_lines))
-                cur_header = f"{src_header} <i>(продолжение)</i>"
+                cur_header = f"{sec_header} <i>(продолжение)</i>"
                 cur_lines = [cur_header, bullet]
                 cur_len = len(cur_header) + addition
             else:
