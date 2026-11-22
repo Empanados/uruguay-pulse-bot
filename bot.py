@@ -589,13 +589,6 @@ def build_main_menu_text(
         busy_desc = html.escape(_active_sync_label or "выгрузка чатов")
         lines.append(f"⏳ <b>Сейчас выполняется:</b> {busy_desc}")
 
-    lines.extend(
-        [
-            "",
-            "💡 Выгружается только текст (без медиа) в <code>.md</code> + live Google Документ для NotebookLM. "
-            "Файлы сохраняются на Google Диске, в чат приходит отчёт.",
-        ]
-    )
     return "\n".join(lines)
 
 
@@ -5324,6 +5317,34 @@ async def fsm_digest_instructions(message: Message, state: FSMContext) -> None:
     )
 
 
+_GEMINI_VERSION_RE = re.compile(r"gemini-(?:omni-)?(\d+)(?:\.(\d+))?", re.IGNORECASE)
+
+
+def _sort_gemini_models(models: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Сортирует модели Gemini: сначала актуальные flash, внутри — более новые версии сверху."""
+    def _key(item: Dict[str, str]) -> tuple[int, int, int, int, int, str]:
+        mid = str(item.get("id") or "").lower()
+        if "flash" in mid and "lite" not in mid and "omni" not in mid:
+            tier = 0
+        elif "pro" in mid and "omni" not in mid:
+            tier = 1
+        elif "omni" in mid:
+            tier = 2
+        elif "lite" in mid:
+            tier = 3
+        else:
+            tier = 4
+
+        is_latest = 0 if mid.endswith("-latest") else 1
+        m = _GEMINI_VERSION_RE.search(mid)
+        major = int(m.group(1)) if m else 0
+        minor = int(m.group(2)) if (m and m.group(2) is not None) else 0
+        is_preview = 1 if "preview" in mid else 0
+        return (tier, is_latest, -major, -minor, is_preview, mid)
+
+    return sorted(models, key=_key)
+
+
 @router.callback_query(F.data == "digest:models")
 async def cb_digest_models(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
@@ -5334,19 +5355,7 @@ async def cb_digest_models(callback: CallbackQuery, state: FSMContext) -> None:
     if cfg.GEMINI_API_KEY:
         client = GeminiDigestClient(cfg.GEMINI_API_KEY, max_retries=0)
         try:
-            available = await client.list_available_models()
-            # Сортируем: flash (не lite) -> pro -> flash-lite -> остальные
-            def _sort_key(item: Dict[str, str]) -> tuple[int, str]:
-                mid = item["id"].lower()
-                if "flash" in mid and "lite" not in mid:
-                    return (0, mid)
-                if "pro" in mid:
-                    return (1, mid)
-                if "lite" in mid:
-                    return (2, mid)
-                return (3, mid)
-
-            available.sort(key=_sort_key)
+            available = _sort_gemini_models(await client.list_available_models())
             await state.update_data(digest_available_models=[m["id"] for m in available[:10]])
         except Exception as exc:
             fetch_err = str(exc)

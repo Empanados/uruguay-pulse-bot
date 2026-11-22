@@ -3283,6 +3283,28 @@ class DigestChannelTests(unittest.TestCase):
             self.assertIn("digest:model_reset", models_cbs)
             self.assertIn("digest:model_custom", models_cbs)
 
+            sorted_models = bot._sort_gemini_models(
+                [
+                    {"id": "gemini-2.5-flash"},
+                    {"id": "gemini-3.5-flash"},
+                    {"id": "gemini-3.8-flash"},
+                    {"id": "gemini-flash-latest"},
+                    {"id": "gemini-3.7-flash"},
+                    {"id": "gemini-3.5-flash-lite"},
+                ]
+            )
+            self.assertEqual(
+                [m["id"] for m in sorted_models],
+                [
+                    "gemini-flash-latest",
+                    "gemini-3.8-flash",
+                    "gemini-3.7-flash",
+                    "gemini-3.5-flash",
+                    "gemini-2.5-flash",
+                    "gemini-3.5-flash-lite",
+                ],
+            )
+
             ref1, err1 = bot._parse_digest_channel_input(SimpleNamespace(text="@uy_pulse", forward_origin=None, forward_from_chat=None))
             self.assertEqual((ref1, err1), ("@uy_pulse", ""))
             ref2, err2 = bot._parse_digest_channel_input(
