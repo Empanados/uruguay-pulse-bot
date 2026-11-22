@@ -39,8 +39,10 @@ from src.notebook_export import export_notebooklm_markdown, render_entities_mark
 from src.scheduler import (
     ScheduleStore,
     compute_next_run,
+    format_every_hours_phrase,
+    format_schedule_line,
     get_due_slot,
-    parse_time_hhmm,
+    parse_interval_hours,
     run_scheduler_tick,
     validate_timezone_name,
 )
@@ -981,54 +983,76 @@ class TestGoogleDriveAndScheduler(unittest.TestCase):
             self.assertEqual(mgr.get_cached_status().root_folder_id, status.root_folder_id)
 
     def test_schedule_store_timezone_and_slot_guards(self):
-        self.assertEqual(parse_time_hhmm("9:05"), (9, 5))
-        self.assertEqual(parse_time_hhmm("21.30"), (21, 30))
+        self.assertEqual(parse_interval_hours("6"), 6)
+        self.assertEqual(parse_interval_hours("12 ч"), 12)
+        self.assertEqual(parse_interval_hours("24h"), 24)
+        self.assertEqual(format_every_hours_phrase(1), "Каждый час")
+        self.assertEqual(format_every_hours_phrase(3), "Раз в 3 часа")
+        self.assertEqual(format_every_hours_phrase(6), "Раз в 6 часов")
         with self.assertRaises(ValueError):
-            parse_time_hhmm("25:00")
+            parse_interval_hours("0")
+        with self.assertRaises(ValueError):
+            parse_interval_hours("999")
         self.assertEqual(validate_timezone_name("America/Montevideo"), "America/Montevideo")
         with self.assertRaises(ValueError):
             validate_timezone_name("Mars/Olympus")
 
         with tempfile.TemporaryDirectory() as tmp:
             store = ScheduleStore(Path(tmp) / "schedule.json", default_timezone="America/Montevideo")
-            # Понедельник (weekday=0) в 09:00 по Монтевидео (UTC-3 = 12:00 UTC)
-            # Допустим сейчас Пн 2026-11-09 08:30 UYT = 11:30 UTC
-            mon_0830_utc = datetime(2026, 11, 9, 11, 30, tzinfo=timezone.utc)
-            updated = store.update(enabled=True, weekday=0, hour=9, minute=0, now_utc=mon_0830_utc)
-            nxt = compute_next_run(updated, now_utc=mon_0830_utc)
-            self.assertEqual((nxt.year, nxt.month, nxt.day, nxt.hour, nxt.minute), (2026, 11, 9, 9, 0))
-            self.assertIsNone(get_due_slot(updated, now_utc=mon_0830_utc))
+            # Включили интервал раз в 6 часов в 09:00 UYT (12:00 UTC) -> первый запуск в 15:00 UYT (18:00 UTC)
+            t_0900_utc = datetime(2026, 11, 9, 12, 0, tzinfo=timezone.utc)
+            updated = store.update(enabled=True, interval_hours=6, now_utc=t_0900_utc)
+            nxt = compute_next_run(updated, now_utc=t_0900_utc)
+            self.assertEqual((nxt.year, nxt.month, nxt.day, nxt.hour, nxt.minute), (2026, 11, 9, 15, 0))
+            self.assertIsNone(get_due_slot(updated, now_utc=t_0900_utc))
+            self.assertIsNone(get_due_slot(updated, now_utc=datetime(2026, 11, 9, 17, 59, tzinfo=timezone.utc)))
 
-            # В 09:05 UYT (12:05 UTC) слот наступает и тик выполняется ровно 1 раз
-            mon_0905_utc = datetime(2026, 11, 9, 12, 5, tzinfo=timezone.utc)
+            # В 15:05 UYT (18:05 UTC) слот наступает и тик выполняется ровно 1 раз
+            t_1505_utc = datetime(2026, 11, 9, 18, 5, tzinfo=timezone.utc)
             runs = []
 
             async def on_run(slot_key: str):
                 runs.append(slot_key)
                 return "ok", "1/1"
 
-            ran_first = asyncio.run(run_scheduler_tick(store, on_run, now_utc=mon_0905_utc))
-            ran_second = asyncio.run(run_scheduler_tick(store, on_run, now_utc=mon_0905_utc))
+            ran_first = asyncio.run(run_scheduler_tick(store, on_run, now_utc=t_1505_utc))
+            ran_second = asyncio.run(run_scheduler_tick(store, on_run, now_utc=t_1505_utc))
             self.assertTrue(ran_first)
             self.assertFalse(ran_second)
             self.assertEqual(len(runs), 1)
-            nxt_after = compute_next_run(store.load(), now_utc=mon_0905_utc)
-            self.assertEqual((nxt_after.day, nxt_after.hour, nxt_after.minute), (16, 9, 0))
 
-            # Граница полуночи Вс -> Пн: если расписание Вс 23:50 UYT, а сейчас Пн 00:05 UYT (через 15 мин), слот подхватывается
-            store2 = ScheduleStore(Path(tmp) / "schedule2.json", default_timezone="America/Montevideo")
-            sun_2000_utc = datetime(2026, 11, 8, 23, 0, tzinfo=timezone.utc)  # Вс 20:00 UYT
-            store2.update(enabled=True, weekday=6, hour=23, minute=50, now_utc=sun_2000_utc)
-            mon_0005_utc = datetime(2026, 11, 9, 3, 5, tzinfo=timezone.utc)  # Пн 00:05 UYT
-            due_mid = get_due_slot(store2.load(), now_utc=mon_0005_utc)
-            self.assertIsNotNone(due_mid)
-            assert due_mid is not None
-            self.assertIn("2026-11-08_23:50", due_mid[0])
+            # Следующий запуск через 6 часов от фактического запуска (15:05 + 6ч = 21:05 UYT)
+            nxt_after = compute_next_run(store.load(), now_utc=t_1505_utc)
+            self.assertEqual((nxt_after.day, nxt_after.hour, nxt_after.minute), (9, 21, 5))
 
-            # Защита от случайного ретро-запуска при настройке времени на "10 минут назад"
-            store3 = ScheduleStore(Path(tmp) / "schedule3.json", default_timezone="America/Montevideo")
-            store3.update(enabled=True, weekday=0, hour=9, minute=0, now_utc=datetime(2026, 11, 9, 12, 10, tzinfo=timezone.utc))
-            self.assertIsNone(get_due_slot(store3.load(), now_utc=datetime(2026, 11, 9, 12, 11, tzinfo=timezone.utc)))
+            # Через 5ч 59м ещё не пора, через 6ч 01м запускается второй раз
+            self.assertIsNone(get_due_slot(store.load(), now_utc=datetime(2026, 11, 10, 0, 4, tzinfo=timezone.utc)))
+            t_2106_utc = datetime(2026, 11, 10, 0, 6, tzinfo=timezone.utc)
+            ran_third = asyncio.run(run_scheduler_tick(store, on_run, now_utc=t_2106_utc))
+            self.assertTrue(ran_third)
+            self.assertEqual(len(runs), 2)
+
+            # Миграция старого файла расписания (weekday/hour/minute) без interval_hours
+            legacy_path = Path(tmp) / "legacy_schedule.json"
+            legacy_path.write_text(
+                json.dumps({"enabled": True, "weekday": 0, "hour": 9, "minute": 0, "timezone": "UTC"}),
+                encoding="utf-8",
+            )
+            legacy_store = ScheduleStore(legacy_path, default_timezone="UTC")
+            legacy_cfg = legacy_store.load()
+            self.assertTrue(legacy_cfg.enabled)
+            self.assertEqual(legacy_cfg.interval_hours, 24)
+            self.assertIn("Раз в 24 часа", format_schedule_line(legacy_cfg, now_utc=t_0900_utc))
+
+            # Проверка UI-панели расписания и переключения пресета часов
+            panel_text, panel_kb = bot.build_schedule_panel_view(updated)
+            self.assertIn("Раз в 6 часов", panel_text)
+            flat_cbs = [btn.callback_data for row in panel_kb.inline_keyboard for btn in row]
+            self.assertIn("sched:hours:1", flat_cbs)
+            self.assertIn("sched:hours:6", flat_cbs)
+            self.assertIn("sched:hours:24", flat_cbs)
+            self.assertIn("sched:hours_custom", flat_cbs)
+            self.assertNotIn("sched:time_custom", flat_cbs)
 
     def test_download_and_batch_upload_only_to_gdrive_without_telegram_files(self):
         class FakeBot:
@@ -2257,7 +2281,7 @@ class ResourceOptimizationTests(unittest.TestCase):
             st_off = sched.load()
             self.assertEqual(_compute_idle_sleep_seconds(st_off, min_interval=20.0, max_interval=300.0), 300.0)
             self.assertFalse(wake.is_set())
-            sched.update(enabled=True, weekday=0, hour=9, minute=0)
+            sched.update(enabled=True, interval_hours=6)
             self.assertTrue(wake.is_set())
             self.assertTrue(sched.load().enabled)
 

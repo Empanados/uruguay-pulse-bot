@@ -56,14 +56,16 @@ from src.memory_utils import release_unused_memory
 from src.notebook_export import export_notebooklm_markdown, render_live_doc_entries
 from src.public_web import register_public_routes, start_public_web_server
 from src.scheduler import (
-    TIME_PRESETS,
-    WEEKDAY_SHORT_RU,
+    INTERVAL_PRESETS_HOURS,
+    MAX_INTERVAL_HOURS,
+    MIN_INTERVAL_HOURS,
     ScheduleSettings,
     ScheduleStore,
     compute_next_run,
-    format_every_week_phrase,
+    format_every_hours_phrase,
+    format_hours_unit,
     format_schedule_line,
-    parse_time_hhmm,
+    parse_interval_hours,
     scheduler_loop,
     validate_timezone_name,
 )
@@ -117,7 +119,7 @@ class BotStates(StatesGroup):
     waiting_auth_code = State()
     waiting_auth_2fa = State()
     waiting_gdrive_oauth_code = State()
-    waiting_schedule_time = State()
+    waiting_schedule_hours = State()
     waiting_schedule_tz = State()
 
 
@@ -744,13 +746,13 @@ def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKe
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(ZoneInfo(norm.timezone))
     next_local = compute_next_run(norm, now_utc=now_utc)
-    phrase = format_every_week_phrase(norm.weekday, norm.hour, norm.minute)
+    phrase = format_every_hours_phrase(norm.interval_hours)
 
     lines = [
         "⏰ <b>Настройка расписания автовыгрузки</b>",
         "",
         f"• Статус: {'🟢 <b>Включено</b>' if norm.enabled else '⏸ <b>Выключено</b>'}",
-        f"• График (на все чаты): <b>{html.escape(phrase)}</b>",
+        f"• Периодичность (на все чаты): <b>{html.escape(phrase)}</b>",
         f"• Часовой пояс: <code>{html.escape(norm.timezone)}</code> (сейчас {now_local.strftime('%d.%m %H:%M')})",
     ]
     if norm.enabled:
@@ -767,39 +769,30 @@ def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKe
         if norm.last_run_summary:
             lines.append(f"  <i>{html.escape(norm.last_run_summary)}</i>")
 
-    day_row_1 = [
-        InlineKeyboardButton(
-            text=f"{'✅ ' if norm.weekday == wd else ''}{WEEKDAY_SHORT_RU[wd]}",
-            callback_data=f"sched:wd:{wd}",
-        )
-        for wd in range(4)
-    ]
-    day_row_2 = [
-        InlineKeyboardButton(
-            text=f"{'✅ ' if norm.weekday == wd else ''}{WEEKDAY_SHORT_RU[wd]}",
-            callback_data=f"sched:wd:{wd}",
-        )
-        for wd in range(4, 7)
-    ]
+    def _preset_btn(hours: int) -> InlineKeyboardButton:
+        mark = "✅ " if norm.interval_hours == hours else ""
+        if hours == 168:
+            label = f"{mark}168 ч (7 д)"
+        elif hours == 48:
+            label = f"{mark}48 ч (2 д)"
+        elif hours == 24:
+            label = f"{mark}24 ч (1 д)"
+        else:
+            label = f"{mark}{hours} ч"
+        return InlineKeyboardButton(text=label, callback_data=f"sched:hours:{hours}")
 
-    time_btns = [
-        InlineKeyboardButton(
-            text=f"{'✅ ' if (norm.hour == h and norm.minute == m) else ''}{h:02d}:{m:02d}",
-            callback_data=f"sched:time:{h:02d}:{m:02d}",
-        )
-        for h, m in TIME_PRESETS
-    ]
+    preset_btns = [_preset_btn(h) for h in INTERVAL_PRESETS_HOURS]
+    preset_row_1 = preset_btns[:4]
+    preset_row_2 = preset_btns[4:]
 
     toggle_label = "⏸ Выключить расписание" if norm.enabled else "▶️ Включить расписание"
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=toggle_label, callback_data="sched:toggle")],
-            day_row_1,
-            day_row_2,
-            time_btns[:3],
-            time_btns[3:],
+            preset_row_1,
+            preset_row_2,
             [
-                InlineKeyboardButton(text="✏️ Своё время (ЧЧ:ММ)", callback_data="sched:time_custom"),
+                InlineKeyboardButton(text="✏️ Свой интервал (ч)", callback_data="sched:hours_custom"),
                 InlineKeyboardButton(text="🌍 Часовой пояс", callback_data="sched:tz_menu"),
             ],
             [InlineKeyboardButton(text="🚀 Запустить все чаты сейчас", callback_data="sched:run_now")],
@@ -3270,56 +3263,39 @@ async def cb_sched_toggle(callback: CallbackQuery) -> None:
     await callback.answer("Расписание включено" if updated.enabled else "Расписание выключено")
 
 
-@router.callback_query(F.data.startswith("sched:wd:"))
-async def cb_sched_weekday(callback: CallbackQuery) -> None:
+@router.callback_query(F.data == "sched:hours_custom")
+async def cb_sched_hours_custom(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
-    raw_wd = (callback.data or "").split(":", 2)[2]
-    try:
-        wd = int(raw_wd)
-        updated = schedule_store.update(weekday=wd)
-    except ValueError as e:
-        await callback.answer(str(e), show_alert=True)
-        return
-    if callback.message:
-        text, kb = build_schedule_panel_view(updated)
-        await _safe_edit_text(callback.message, text, reply_markup=kb)
-    await callback.answer(f"Выбран день: {WEEKDAY_SHORT_RU[updated.weekday]}")
-
-
-@router.callback_query(F.data == "sched:time_custom")
-async def cb_sched_time_custom(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await state.set_state(BotStates.waiting_schedule_time)
+    await state.set_state(BotStates.waiting_schedule_hours)
     if callback.message:
         await send_safe_message(
             callback.message.bot,
             callback.message.chat.id,
-            "🕒 Введите время запуска в формате <b>ЧЧ:ММ</b> (например <code>09:30</code> или <code>21:00</code>).\n"
+            f"⏱ Введите интервал автозапуска в часах — целое число от <b>{MIN_INTERVAL_HOURS}</b> до <b>{MAX_INTERVAL_HOURS}</b> "
+            "(например <code>3</code>, <code>6</code> или <code>24</code>).\n"
             "Для отмены отправьте /cancel.",
         )
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("sched:time:"))
-async def cb_sched_time_preset(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.startswith("sched:hours:"))
+async def cb_sched_hours_preset(callback: CallbackQuery) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
-    raw_hhmm = (callback.data or "").split(":", 2)[2]
+    raw_hours = (callback.data or "").split(":", 2)[2]
     try:
-        hour, minute = parse_time_hhmm(raw_hhmm)
-        updated = schedule_store.update(hour=hour, minute=minute)
+        hours = parse_interval_hours(raw_hours)
+        updated = schedule_store.update(interval_hours=hours)
     except ValueError as e:
         await callback.answer(str(e), show_alert=True)
         return
     if callback.message:
         text, kb = build_schedule_panel_view(updated)
         await _safe_edit_text(callback.message, text, reply_markup=kb)
-    await callback.answer(f"Время: {updated.hour:02d}:{updated.minute:02d}")
+    await callback.answer(format_every_hours_phrase(updated.interval_hours))
 
 
 @router.callback_query(F.data == "sched:tz_menu")
@@ -3909,27 +3885,28 @@ async def fsm_gdrive_oauth_code(message: Message, state: FSMContext) -> None:
         await send_safe_message(message.bot, message.chat.id, full_text, reply_markup=panel_kb)
 
 
-@router.message(BotStates.waiting_schedule_time)
-async def fsm_schedule_time(message: Message, state: FSMContext) -> None:
+@router.message(BotStates.waiting_schedule_hours)
+async def fsm_schedule_hours(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
     try:
-        hour, minute = parse_time_hhmm(message.text or "")
-        updated = schedule_store.update(hour=hour, minute=minute)
+        hours = parse_interval_hours(message.text or "")
+        updated = schedule_store.update(interval_hours=hours)
     except ValueError as e:
         await send_safe_message(
             message.bot,
             message.chat.id,
-            f"⚠️ {html.escape(str(e))}\nПопробуйте снова (например <code>09:30</code>) или отправьте /cancel.",
+            f"⚠️ {html.escape(str(e))}\nПопробуйте снова (например <code>6</code>) или отправьте /cancel.",
         )
         return
 
     await state.clear()
     panel_text, panel_kb = build_schedule_panel_view(updated)
+    phrase = format_every_hours_phrase(updated.interval_hours)
     await send_safe_message(
         message.bot,
         message.chat.id,
-        f"✅ Время запуска обновлено на <b>{updated.hour:02d}:{updated.minute:02d}</b>.\n\n{panel_text}",
+        f"✅ Периодичность обновлена: <b>{html.escape(phrase)}</b> ({updated.interval_hours} {format_hours_unit(updated.interval_hours)}).\n\n{panel_text}",
         reply_markup=panel_kb,
     )
 

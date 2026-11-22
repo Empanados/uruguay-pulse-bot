@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
@@ -12,47 +12,40 @@ from src.config import DEFAULT_BOT_TIMEZONE, normalize_timezone_name
 
 logger = logging.getLogger(__name__)
 
-WEEKDAY_SHORT_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
-WEEKDAY_FULL_RU = (
-    "Понедельник",
-    "Вторник",
-    "Среда",
-    "Четверг",
-    "Пятница",
-    "Суббота",
-    "Воскресенье",
-)
-WEEKDAY_ACCUSATIVE_RU = (
-    "понедельник",
-    "вторник",
-    "среду",
-    "четверг",
-    "пятницу",
-    "субботу",
-    "воскресенье",
-)
-TIME_PRESETS: Tuple[Tuple[int, int], ...] = (
-    (8, 0),
-    (9, 0),
-    (12, 0),
-    (18, 0),
-    (21, 0),
-    (23, 0),
-)
-DEFAULT_GRACE_MINUTES = 30
-_TIME_RE = re.compile(r"^\s*(\d{1,2})\s*[:.\s]\s*(\d{2})\s*$")
+MIN_INTERVAL_HOURS = 1
+MAX_INTERVAL_HOURS = 720  # 30 дней
+INTERVAL_PRESETS_HOURS: Tuple[int, ...] = (1, 2, 4, 6, 12, 24, 48, 168)
+DEFAULT_INTERVAL_HOURS = 24
+_INT_HOURS_RE = re.compile(r"^\s*(\d{1,4})\s*(?:ч(?:ас(?:а|ов)?)?|h(?:ours?)?)?\s*$", re.IGNORECASE)
 
 
-def parse_time_hhmm(raw: str) -> Tuple[int, int]:
-    """Разбирает строку времени формата ЧЧ:ММ (например '09:00' или '21:30')."""
-    match = _TIME_RE.match(raw or "")
+def parse_interval_hours(raw: str) -> int:
+    """Разбирает строку с интервалом в часах (например '6', '12 ч', '24h')."""
+    match = _INT_HOURS_RE.match(raw or "")
     if not match:
-        raise ValueError("Неверный формат времени. Укажите ЧЧ:ММ, например 09:00 или 21:30.")
-    hour = int(match.group(1))
-    minute = int(match.group(2))
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ValueError("Часы должны быть от 0 до 23, а минуты от 00 до 59.")
-    return hour, minute
+        raise ValueError(
+            f"Неверный формат. Укажите целое число часов от {MIN_INTERVAL_HOURS} до {MAX_INTERVAL_HOURS} (например 6 или 24)."
+        )
+    hours = int(match.group(1))
+    if not (MIN_INTERVAL_HOURS <= hours <= MAX_INTERVAL_HOURS):
+        raise ValueError(
+            f"Интервал должен быть от {MIN_INTERVAL_HOURS} до {MAX_INTERVAL_HOURS} часов."
+        )
+    return hours
+
+
+def format_hours_unit(hours: int) -> str:
+    """Возвращает корректную форму слова 'час' для числа hours."""
+    n = abs(int(hours))
+    mod100 = n % 100
+    mod10 = n % 10
+    if 11 <= mod100 <= 14:
+        return "часов"
+    if mod10 == 1:
+        return "час"
+    if 2 <= mod10 <= 4:
+        return "часа"
+    return "часов"
 
 
 def validate_timezone_name(raw: str) -> str:
@@ -71,12 +64,10 @@ def validate_timezone_name(raw: str) -> str:
 
 @dataclass
 class ScheduleSettings:
-    """Единое расписание автоматической выгрузки всех отслеживаемых чатов."""
+    """Единое интервальное расписание автоматической выгрузки всех отслеживаемых чатов."""
 
     enabled: bool = False
-    weekday: int = 0  # 0=Пн .. 6=Вс
-    hour: int = 9
-    minute: int = 0
+    interval_hours: int = DEFAULT_INTERVAL_HOURS
     timezone: str = DEFAULT_BOT_TIMEZONE
     updated_at: Optional[str] = None
     last_slot_key: Optional[str] = None
@@ -85,17 +76,15 @@ class ScheduleSettings:
     last_run_summary: Optional[str] = None
 
     def normalized(self, fallback_tz: str = DEFAULT_BOT_TIMEZONE) -> "ScheduleSettings":
-        wd = int(self.weekday)
-        if not 0 <= wd <= 6:
-            wd = 0
-        hr = max(0, min(23, int(self.hour)))
-        mn = max(0, min(59, int(self.minute)))
+        try:
+            hours = int(self.interval_hours)
+        except (TypeError, ValueError):
+            hours = DEFAULT_INTERVAL_HOURS
+        hours = max(MIN_INTERVAL_HOURS, min(MAX_INTERVAL_HOURS, hours))
         tz = normalize_timezone_name(self.timezone, default=fallback_tz)
         return ScheduleSettings(
             enabled=bool(self.enabled),
-            weekday=wd,
-            hour=hr,
-            minute=mn,
+            interval_hours=hours,
             timezone=tz,
             updated_at=self.updated_at,
             last_slot_key=self.last_slot_key,
@@ -105,8 +94,9 @@ class ScheduleSettings:
         )
 
 
-def build_slot_key(target_date: date, hour: int, minute: int, tz_name: str) -> str:
-    return f"{target_date.isoformat()}_{hour:02d}:{minute:02d}_{tz_name}"
+def build_slot_key(target_utc: datetime, interval_hours: int) -> str:
+    utc_dt = target_utc.astimezone(timezone.utc)
+    return f"every_{int(interval_hours)}h_{utc_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}"
 
 
 def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
@@ -121,93 +111,86 @@ def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def _resolve_anchor_utc(cfg: ScheduleSettings, ref_utc: datetime) -> datetime:
+    """
+    Определяет опорную точку времени (UTC), от которой отсчитывается следующий интервал.
+    Берётся более позднее из last_run_at и updated_at (при перенастройке отсчёт начинается заново).
+    """
+    last_run_utc = _parse_iso_utc(cfg.last_run_at)
+    updated_utc = _parse_iso_utc(cfg.updated_at)
+    if last_run_utc is not None and updated_utc is not None:
+        return max(last_run_utc, updated_utc)
+    if last_run_utc is not None:
+        return last_run_utc
+    if updated_utc is not None:
+        return updated_utc
+    return ref_utc
+
+
 def get_due_slot(
     settings: ScheduleSettings,
     now_utc: Optional[datetime] = None,
-    grace_minutes: int = DEFAULT_GRACE_MINUTES,
+    **_unused: Any,
 ) -> Optional[Tuple[str, datetime]]:
     """
-    Возвращает (slot_key, slot_dt_local), если пора запускать плановую выгрузку.
-    Учитывает границу полуночи недели и защиту от повторного запуска.
+    Возвращает (slot_key, slot_dt_local), если с момента последнего запуска/настройки прошло >= interval_hours.
     """
     cfg = settings.normalized()
     if not cfg.enabled:
         return None
 
     ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    tz = ZoneInfo(cfg.timezone)
-    now_local = ref_utc.astimezone(tz)
-    updated_utc = _parse_iso_utc(cfg.updated_at)
+    anchor_utc = _resolve_anchor_utc(cfg, ref_utc)
+    due_utc = anchor_utc + timedelta(hours=cfg.interval_hours)
+    if ref_utc < due_utc:
+        return None
 
-    days_diff = cfg.weekday - now_local.weekday()
-    base_date = now_local.date() + timedelta(days=days_diff)
-    grace_delta = timedelta(minutes=max(1, grace_minutes))
+    slot_key = build_slot_key(due_utc, cfg.interval_hours)
+    if cfg.last_slot_key == slot_key:
+        return None
 
-    for candidate_date in (base_date - timedelta(days=7), base_date):
-        slot_local = datetime(
-            candidate_date.year,
-            candidate_date.month,
-            candidate_date.day,
-            cfg.hour,
-            cfg.minute,
-            tzinfo=tz,
-        )
-        elapsed = now_local - slot_local
-        if timedelta(0) <= elapsed <= grace_delta:
-            slot_key = build_slot_key(candidate_date, cfg.hour, cfg.minute, cfg.timezone)
-            if cfg.last_slot_key == slot_key:
-                continue
-            if updated_utc is not None and (updated_utc - slot_local.astimezone(timezone.utc)) >= timedelta(minutes=1):
-                continue
-            return slot_key, slot_local
-    return None
+    return slot_key, due_utc.astimezone(ZoneInfo(cfg.timezone))
 
 
 def compute_next_run(
     settings: ScheduleSettings,
     now_utc: Optional[datetime] = None,
-    grace_minutes: int = DEFAULT_GRACE_MINUTES,
+    **_unused: Any,
 ) -> datetime:
     """Возвращает локальное время ближайшего запуска по расписанию."""
     cfg = settings.normalized()
     ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     tz = ZoneInfo(cfg.timezone)
-    now_local = ref_utc.astimezone(tz)
 
-    due = get_due_slot(cfg, now_utc=ref_utc, grace_minutes=grace_minutes)
+    due = get_due_slot(cfg, now_utc=ref_utc)
     if due is not None:
         return due[1]
 
-    days_diff = cfg.weekday - now_local.weekday()
-    base_date = now_local.date() + timedelta(days=days_diff)
-    for delta_days in (0, 7, 14):
-        d = base_date + timedelta(days=delta_days)
-        candidate = datetime(d.year, d.month, d.day, cfg.hour, cfg.minute, tzinfo=tz)
-        slot_key = build_slot_key(d, cfg.hour, cfg.minute, cfg.timezone)
-        if candidate > now_local and cfg.last_slot_key != slot_key:
-            return candidate
-    fallback_d = base_date + timedelta(days=7)
-    return datetime(fallback_d.year, fallback_d.month, fallback_d.day, cfg.hour, cfg.minute, tzinfo=tz)
+    anchor_utc = _resolve_anchor_utc(cfg, ref_utc)
+    next_utc = anchor_utc + timedelta(hours=cfg.interval_hours)
+    if next_utc <= ref_utc:
+        next_utc = ref_utc + timedelta(hours=cfg.interval_hours)
+    return next_utc.astimezone(tz)
 
 
-def format_every_week_phrase(weekday: int, hour: int, minute: int) -> str:
-    acc = WEEKDAY_ACCUSATIVE_RU[weekday] if 0 <= weekday <= 6 else WEEKDAY_ACCUSATIVE_RU[0]
-    prefix = "Каждую" if weekday in (2, 4, 5) else "Каждое" if weekday == 6 else "Каждый"
-    return f"{prefix} {acc} в {hour:02d}:{minute:02d}"
+def format_every_hours_phrase(interval_hours: int) -> str:
+    hours = max(MIN_INTERVAL_HOURS, int(interval_hours))
+    if hours == 1:
+        return "Каждый час"
+    return f"Раз в {hours} {format_hours_unit(hours)}"
 
 
 def format_schedule_line(settings: ScheduleSettings, now_utc: Optional[datetime] = None) -> str:
     cfg = settings.normalized()
-    short_day = WEEKDAY_SHORT_RU[cfg.weekday]
-    hhmm = f"{cfg.hour:02d}:{cfg.minute:02d}"
+    phrase = format_every_hours_phrase(cfg.interval_hours)
     if not cfg.enabled:
-        return f"⏸ выключено ({short_day} {hhmm}, {cfg.timezone})"
+        return f"⏸ выключено ({phrase.lower()})"
     nxt = compute_next_run(cfg, now_utc=now_utc)
-    return f"🟢 {short_day} в {hhmm} ({cfg.timezone}) · след.: {nxt.strftime('%d.%m %H:%M')}"
+    return f"🟢 {phrase} · след.: {nxt.strftime('%d.%m %H:%M')}"
 
 
 class ScheduleStore:
-    """Персистентное хранилище настроек еженедельной автовыгрузки с in-memory кэшем."""
+    """Персистентное хранилище настроек интервальной автовыгрузки с in-memory кэшем."""
 
     def __init__(self, path, default_timezone: str = DEFAULT_BOT_TIMEZONE) -> None:
         self.path = path
@@ -241,11 +224,13 @@ class ScheduleStore:
             return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
         if not isinstance(raw, dict):
             return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
+        try:
+            raw_hours = int(raw.get("interval_hours", DEFAULT_INTERVAL_HOURS))
+        except (TypeError, ValueError):
+            raw_hours = DEFAULT_INTERVAL_HOURS
         loaded = ScheduleSettings(
             enabled=bool(raw.get("enabled", False)),
-            weekday=int(raw.get("weekday", 0)),
-            hour=int(raw.get("hour", 9)),
-            minute=int(raw.get("minute", 0)),
+            interval_hours=raw_hours,
             timezone=str(raw.get("timezone") or self.default_timezone),
             updated_at=raw.get("updated_at"),
             last_slot_key=raw.get("last_slot_key"),
@@ -272,54 +257,35 @@ class ScheduleStore:
         self,
         *,
         enabled: Optional[bool] = None,
-        weekday: Optional[int] = None,
-        hour: Optional[int] = None,
-        minute: Optional[int] = None,
+        interval_hours: Optional[int] = None,
         timezone_name: Optional[str] = None,
         now_utc: Optional[datetime] = None,
     ) -> ScheduleSettings:
         current = self.load()
+        was_enabled = current.enabled
+        prev_hours = current.interval_hours
+
         if enabled is not None:
             current.enabled = bool(enabled)
-        if weekday is not None:
-            if not (0 <= int(weekday) <= 6):
-                raise ValueError("День недели должен быть от 0 (Пн) до 6 (Вс).")
-            current.weekday = int(weekday)
-        if hour is not None:
-            if not (0 <= int(hour) <= 23):
-                raise ValueError("Час должен быть от 0 до 23.")
-            current.hour = int(hour)
-        if minute is not None:
-            if not (0 <= int(minute) <= 59):
-                raise ValueError("Минуты должны быть от 0 до 59.")
-            current.minute = int(minute)
+        if interval_hours is not None:
+            hours = int(interval_hours)
+            if not (MIN_INTERVAL_HOURS <= hours <= MAX_INTERVAL_HOURS):
+                raise ValueError(
+                    f"Интервал должен быть от {MIN_INTERVAL_HOURS} до {MAX_INTERVAL_HOURS} часов."
+                )
+            current.interval_hours = hours
         if timezone_name is not None:
             current.timezone = validate_timezone_name(timezone_name)
 
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        current.updated_at = ref_utc.isoformat(timespec="seconds")
-
-        # Если владелец сохранил время, которое сегодня уже прошло >= 1 мин назад,
-        # не запускаем слот задним числом — переносим на следующую неделю.
-        tz = ZoneInfo(current.timezone)
-        now_local = ref_utc.astimezone(tz)
-        days_diff = current.weekday - now_local.weekday()
-        base_date = now_local.date() + timedelta(days=days_diff)
-        slot_local = datetime(
-            base_date.year,
-            base_date.month,
-            base_date.day,
-            current.hour,
-            current.minute,
-            tzinfo=tz,
-        )
-        if timedelta(minutes=1) <= (now_local - slot_local) <= timedelta(minutes=DEFAULT_GRACE_MINUTES):
-            current.last_slot_key = build_slot_key(base_date, current.hour, current.minute, current.timezone)
-        elif current.last_slot_key:
-            # При перенастройке на будущее время сбрасываем блокировку другого времени
-            current_slot_key = build_slot_key(base_date, current.hour, current.minute, current.timezone)
-            if current.last_slot_key != current_slot_key and slot_local > now_local:
-                current.last_slot_key = None
+        if (
+            (interval_hours is not None and current.interval_hours != prev_hours)
+            or (enabled is True and not was_enabled)
+        ):
+            current.updated_at = ref_utc.isoformat(timespec="seconds")
+            current.last_slot_key = None
+        elif current.updated_at is None:
+            current.updated_at = ref_utc.isoformat(timespec="seconds")
 
         return self.save(current)
 
@@ -352,11 +318,11 @@ async def run_scheduler_tick(
     run_callback: Callable[[str], Awaitable[Tuple[str, str]]],
     *,
     now_utc: Optional[datetime] = None,
-    grace_minutes: int = DEFAULT_GRACE_MINUTES,
+    **_unused: Any,
 ) -> bool:
     """Проверяет один тик расписания; возвращает True, если был выполнен запуск."""
     settings = schedule_store.load()
-    due = get_due_slot(settings, now_utc=now_utc, grace_minutes=grace_minutes)
+    due = get_due_slot(settings, now_utc=now_utc)
     if due is None:
         return False
 
@@ -400,9 +366,9 @@ async def scheduler_loop(
     *,
     poll_interval_seconds: float = 20.0,
     max_idle_interval_seconds: float = 300.0,
-    grace_minutes: int = DEFAULT_GRACE_MINUTES,
+    **_unused: Any,
 ) -> None:
-    """Фоновый цикл проверки еженедельного расписания с адаптивным сном и мгновенным пробуждением."""
+    """Фоновый цикл проверки интервального расписания с адаптивным сном и мгновенным пробуждением."""
     wake_event = asyncio.Event()
     schedule_store.attach_wake_event(wake_event)
     logger.info(
@@ -416,7 +382,6 @@ async def scheduler_loop(
             await run_scheduler_tick(
                 schedule_store,
                 run_callback,
-                grace_minutes=grace_minutes,
             )
             sleep_for = _compute_idle_sleep_seconds(
                 schedule_store.load(),
