@@ -1923,7 +1923,7 @@ async def perform_digest_generation(
         gen = await client.generate_digest(
             prepared.sources,
             custom_instructions=dcfg.custom_instructions,
-            inter_batch_delay_seconds=1.5 if owns_client else 0.0,
+            inter_batch_delay_seconds=13.0 if owns_client else 0.0,
         )
     except Exception as exc:
         err_msg = format_telethon_error(exc)

@@ -12,7 +12,7 @@ from src.digest_prep import PreparedSource, estimate_tokens, pack_sources_into_b
 logger = logging.getLogger(__name__)
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+RETRYABLE_STATUS_CODES = {500, 502, 503, 504}
 FALLBACK_TRIGGER_STATUS_CODES = {404, 429, 500, 502, 503, 504}
 MAP_REDUCE_TOKEN_THRESHOLD = 85_000
 MAP_CHUNK_TARGET_TOKENS = 40_000

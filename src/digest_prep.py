@@ -409,9 +409,9 @@ def prepare_public_digest_input(
 def pack_sources_into_batches(
     sources: Sequence[PreparedSource],
     *,
-    max_batch_tokens: int = 28_000,
-    large_source_threshold: int = 22_000,
-    max_sources_per_batch: int = 8,
+    max_batch_tokens: int = 45_000,
+    large_source_threshold: int = 35_000,
+    max_sources_per_batch: int = 15,
 ) -> List[List[PreparedSource]]:
     """
     Адаптивно упаковывает источники в батчи для Gemini API:
