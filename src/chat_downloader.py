@@ -6,6 +6,8 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -23,6 +25,7 @@ _PRIVATE_TME_C_URL_RE = re.compile(
 )
 _PRIVATE_CHAT_KEY_RE = re.compile(r"^priv_([cgu])_(\d+)$", re.IGNORECASE)
 _VALID_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,}$")
+_MESSAGES_ARRAY_KEY_RE = re.compile(r',\s*"messages"\s*:\s*\[')
 
 
 def is_private_chat_key(value: str) -> bool:
@@ -156,6 +159,7 @@ def extract_text_entities(message: Any) -> Tuple[str, List[Dict[str, str]]]:
             "MessageEntityStrike": "strikethrough",
             "MessageEntityUnderline": "underline",
             "MessageEntitySpoiler": "spoiler",
+            "MessageEntityBlockquote": "blockquote",
         }
         return mapping.get(cls_name, "plain"), None
 
@@ -251,7 +255,6 @@ def extract_topic_action(message: Any) -> Optional[Tuple[int, str]]:
     top_id = (
         getattr(reply_obj, "reply_to_top_id", None)
         or getattr(reply_obj, "reply_to_msg_id", None)
-        or getattr(message, "id", None)
     )
     if top_id is None:
         return None
@@ -307,7 +310,7 @@ def serialize_message(
         and not (
             len(text_entities) == 1
             and text_entities[0].get("type") == "plain"
-            and text_entities[0].get("text") == text
+            and str(text_entities[0].get("text") or "").strip() == text
         )
     )
     priv_parsed = parse_private_chat_key(username)
@@ -350,13 +353,11 @@ def read_chat_archive_header(archive_path: Path) -> Dict[str, Any]:
         with open(archive_path, "rb") as f:
             raw_prefix = f.read(512 * 1024)
         text_prefix = raw_prefix.decode("utf-8", errors="ignore")
-        marker_idx = text_prefix.find('"messages"')
-        if marker_idx > 0:
-            head_part = text_prefix[:marker_idx].rstrip()
-            if head_part.endswith(","):
-                head_part = head_part[:-1]
+        match = _MESSAGES_ARRAY_KEY_RE.search(text_prefix)
+        if match and match.start() > 0:
+            head_part = text_prefix[: match.start()].rstrip()
             meta = json.loads(head_part + "}")
-            if isinstance(meta, dict):
+            if isinstance(meta, dict) and ("last_message_id" in meta or "total_messages" in meta or "name" in meta):
                 return meta
     except Exception:
         pass
@@ -371,6 +372,20 @@ def read_chat_archive_header(archive_path: Path) -> Dict[str, Any]:
     return header
 
 
+def _backup_corrupt_file(path: Path) -> None:
+    try:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = path.with_name(f"{path.name}.corrupt.{ts}")
+        if not backup.exists():
+            shutil.copy2(path, backup)
+            try:
+                os.chmod(backup, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def load_chat_archive(archive_path: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Set[int], int]:
     """
     Loads existing chat archive JSON for incremental syncing.
@@ -382,6 +397,10 @@ def load_chat_archive(archive_path: Path) -> Tuple[Dict[str, Any], List[Dict[str
     try:
         with open(archive_path, "r", encoding="utf-8") as f:
             data = json.load(f)
+    except json.JSONDecodeError as e:
+        logger.warning("Не удалось прочитать архив %s (%s) — сохраняю резервную копию и начинаю с пустого состояния.", archive_path, e)
+        _backup_corrupt_file(archive_path)
+        return {}, [], set(), 0
     except Exception as e:
         logger.warning("Не удалось прочитать архив %s (%s) — начинаю с пустого состояния.", archive_path, e)
         return {}, [], set(), 0
@@ -455,10 +474,25 @@ def save_chat_archive_atomic(
     if topics:
         payload["topics"] = dict(topics)
     payload["messages"] = messages_sorted
-    tmp_path = archive_path.with_suffix(".json.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-    os.replace(tmp_path, archive_path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(archive_path.parent),
+        prefix=f".{archive_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, archive_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def prune_chat_archive(
@@ -547,19 +581,34 @@ def export_markdown_copy(
     """Optionally writes a readable Markdown copy alongside the primary JSON archive."""
     md_path.parent.mkdir(parents=True, exist_ok=True)
     messages_sorted = sorted(messages, key=lambda m: int(m["id"]))
-    tmp_path = md_path.with_suffix(".md.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(f"# {chat_title} (@{username})\n\n")
-        f.write(f"Всего текстовых сообщений: {len(messages_sorted)}\n\n---\n\n")
-        for m in messages_sorted:
-            date_str = str(m.get("date", ""))[:19].replace("T", " ")
-            author = m.get("from") or username
-            link = m.get("link") or ""
-            reply_id = m.get("reply_to_message_id")
-            reply_part = f" | ответ на #{reply_id}" if reply_id else ""
-            f.write(f"### [{m['id']}]({link}) · {date_str} · {author}{reply_part}\n\n")
-            f.write(f"{m.get('text', '')}\n\n---\n\n")
-    os.replace(tmp_path, md_path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(md_path.parent),
+        prefix=f".{md_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"# {chat_title} (@{username})\n\n")
+            f.write(f"Всего текстовых сообщений: {len(messages_sorted)}\n\n---\n\n")
+            for m in messages_sorted:
+                date_str = str(m.get("date", ""))[:19].replace("T", " ")
+                author = m.get("from") or username
+                link = m.get("link") or ""
+                reply_id = m.get("reply_to_message_id")
+                reply_part = f" | ответ на #{reply_id}" if reply_id else ""
+                f.write(f"### [{m['id']}]({link}) · {date_str} · {author}{reply_part}\n\n")
+                f.write(f"{m.get('text', '')}\n\n---\n\n")
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, md_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def resolve_telegram_credentials(env_file: Optional[Path] = None) -> Tuple[int, str]:
@@ -687,8 +736,13 @@ async def sync_single_chat(
     from telethon.errors import FloodWaitError
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    file_slug = username.lower()
-    archive_path = out_dir / f"{file_slug}.json"
+    normalized_target = normalize_username(username)
+    if not normalized_target:
+        raise ValueError(f"Некорректный идентификатор чата: {username!r}")
+    file_slug = normalized_target.lower()
+    archive_path = (out_dir / f"{file_slug}.json").resolve()
+    if not archive_path.is_relative_to(out_dir.resolve()):
+        raise ValueError(f"Недопустимый путь архива для чата: {username!r}")
     archive_existed = archive_path.exists()
     archive_meta, existing_messages, seen_ids, min_id = await asyncio.to_thread(
         load_chat_archive, archive_path
@@ -703,9 +757,9 @@ async def sync_single_chat(
     )
     topics_dirty = False
 
-    is_private = is_private_chat_key(username)
-    entity = await resolve_chat_entity(client, username, access_hash=access_hash)
-    canonical_username = username.lower() if is_private else (getattr(entity, "username", None) or username)
+    is_private = is_private_chat_key(normalized_target)
+    entity = await resolve_chat_entity(client, normalized_target, access_hash=access_hash)
+    canonical_username = normalized_target.lower() if is_private else (getattr(entity, "username", None) or normalized_target)
     chat_title = getattr(entity, "title", None) or (
         " ".join(p for p in (getattr(entity, "first_name", None), getattr(entity, "last_name", None)) if p).strip()
         or canonical_username
@@ -775,7 +829,7 @@ async def sync_single_chat(
                     should_flush_disk = (
                         checkpoint_every < 500
                         or len(existing_messages) < 5000
-                        or (now_mono - last_flush_ts) >= 15.0
+                        or (now_mono - last_flush_ts) >= 30.0
                     )
                     if should_flush_disk:
                         await _flush_archive()
@@ -798,6 +852,11 @@ async def sync_single_chat(
                 last_flushed_id = highest_seen_id
                 last_flush_ts = time.monotonic()
             iter_kwargs["min_id"] = highest_seen_id
+            if limit is not None and limit > 0:
+                remaining_limit = limit - scanned_count
+                if remaining_limit <= 0:
+                    break
+                iter_kwargs["limit"] = remaining_limit
             await asyncio.sleep(wait_sec)
 
     metadata_changed = (
@@ -854,12 +913,28 @@ async def sync_all_chats(
         raise ValueError(f"Список чатов в {config_path} пуст! Добавьте хотя бы один @username.")
 
     session_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(session_path.parent, 0o700)
+    except OSError:
+        pass
     out_dir.mkdir(parents=True, exist_ok=True)
 
     results: List[Dict[str, Any]] = []
-    client = TelegramClient(str(session_path), api_id, api_hash)
+    client = TelegramClient(
+        str(session_path),
+        api_id,
+        api_hash,
+        receive_updates=False,
+        entity_cache_limit=500,
+    )
     await client.start()
     try:
+        for candidate in (session_path, Path(f"{session_path}.session")):
+            if candidate.exists():
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass
         for uname in usernames:
             try:
                 res = await sync_single_chat(

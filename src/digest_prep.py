@@ -5,13 +5,22 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from src.chat_downloader import is_private_chat_key, load_chat_archive
-from src.chat_store import ChatListStore, is_private_chat_entry
+from src.chat_store import ChatListStore, clean_chat_reference, is_private_chat_entry
 from src.digest_store import DigestSettings
+from src.memory_utils import release_unused_memory
 from src.notebook_export import render_entities_markdown
 
 MAX_MESSAGE_CHARS = 2200
 MAX_CONTEXT_SNIPPET_CHARS = 180
 MAX_MESSAGES_PER_SOURCE = 450
+_DELIMITER_ESCAPE_RE = re.compile(r"(===\s*ИСТОЧНИК|</?source_data[^>]*>)", re.IGNORECASE)
+
+
+def _sanitize_untrusted_text(text: str) -> str:
+    """Нейтрализует псевдо-разделители промпта внутри пользовательского контента."""
+    if not text:
+        return ""
+    return _DELIMITER_ESCAPE_RE.sub(lambda m: m.group(0).replace("=", "≡").replace("<", "‹").replace(">", "›"), text)
 
 _TRIVIAL_CHAT_TEXT_RE = re.compile(
     r"^(?:"
@@ -108,8 +117,11 @@ def _extract_msg_unixtime(msg: Dict[str, Any]) -> int:
 
 def _format_short_dt(msg: Dict[str, Any], unix_ts: int) -> str:
     if unix_ts > 0:
-        dt = datetime.fromtimestamp(unix_ts, tz=timezone.utc)
-        return dt.strftime("%Y-%m-%d %H:%M")
+        try:
+            dt = datetime.fromtimestamp(unix_ts, tz=timezone.utc)
+            return dt.strftime("%Y-%m-%d %H:%M")
+        except (OverflowError, OSError, ValueError):
+            pass
     raw_date = str(msg.get("date") or "").strip()
     if len(raw_date) >= 16:
         return raw_date[:16].replace("T", " ")
@@ -152,25 +164,26 @@ def _build_source_prompt_block(
     is_channel: bool,
     indexed_messages: Sequence[IndexedMessage],
     id_to_tag: Dict[int, str],
-    all_by_id: Dict[int, Dict[str, Any]],
+    parent_lookup: Dict[int, Dict[str, Any]],
     recent_items: Sequence[str],
 ) -> str:
     source_kind = "КАНАЛ" if is_channel else "ЧАТ"
+    safe_title = _sanitize_untrusted_text(title)
     lines: List[str] = [
-        f"=== ИСТОЧНИК: source_key={username} | тип={source_kind} | название={title} ===",
+        f"=== ИСТОЧНИК: source_key={username} | тип={source_kind} | название={safe_title} ===",
     ]
     if recent_items:
         lines.append("Уже было в прошлом выпуске (не повторяй без новых фактов):")
         for prev in recent_items[-5:]:
-            lines.append(f"  - {prev}")
+            lines.append(f"  - {_sanitize_untrusted_text(prev)}")
 
     lines.append("Сообщения за период:")
     for item in indexed_messages:
         meta_parts = [f"[{item.tag}]", item.date_str]
         if not is_channel and item.author:
-            meta_parts.append(item.author)
+            meta_parts.append(_sanitize_untrusted_text(item.author))
         if item.topic_title:
-            meta_parts.append(f"ветка: {item.topic_title}")
+            meta_parts.append(f"ветка: {_sanitize_untrusted_text(item.topic_title)}")
 
         context_note = ""
         if item.reply_to_id is not None:
@@ -178,18 +191,22 @@ def _build_source_prompt_block(
             if parent_tag:
                 meta_parts.append(f"ответ на [{parent_tag}]")
             else:
-                parent_msg = all_by_id.get(item.reply_to_id)
+                parent_msg = parent_lookup.get(item.reply_to_id)
                 if parent_msg is not None:
                     parent_text = render_entities_markdown(parent_msg)
                     if parent_text:
-                        parent_author = str(parent_msg.get("from") or "").replace("\n", " ").strip()
-                        snippet = _truncate_text(parent_text.replace("\n", " "), MAX_CONTEXT_SNIPPET_CHARS)
+                        parent_author = _sanitize_untrusted_text(
+                            str(parent_msg.get("from") or "").replace("\n", " ").strip()
+                        )
+                        snippet = _sanitize_untrusted_text(
+                            _truncate_text(parent_text.replace("\n", " "), MAX_CONTEXT_SNIPPET_CHARS)
+                        )
                         who = f" ({parent_author})" if parent_author else ""
                         context_note = f' [контекст родителя{who}: "{snippet}"]'
 
         header = " · ".join(meta_parts) + context_note
         lines.append(header)
-        lines.append(item.text)
+        lines.append(_sanitize_untrusted_text(item.text))
         lines.append("")
 
     return "\n".join(lines).strip()
@@ -212,16 +229,22 @@ def prepare_public_digest_input(
     now_ts = int(ref_utc.timestamp())
     cutoff_ts = now_ts - max(1, int(lookback_hours)) * 3600
 
+    resolved_archive_dir = Path(archive_dir).resolve()
     all_entries = chat_store.list_chats()
     sources: List[PreparedSource] = []
     skipped_empty: List[str] = []
     cursors_for_empty: Dict[str, int] = {}
     skipped_private = 0
     total_public = 0
+    used_cursor_mode_any = False
 
     for entry in all_entries:
-        uname = str(entry.get("username") or "").strip().lower()
-        if not uname:
+        raw_uname = str(entry.get("username") or "").strip()
+        if not raw_uname:
+            continue
+        try:
+            uname = clean_chat_reference(raw_uname)
+        except ValueError:
             continue
         if is_private_chat_entry(entry) or is_private_chat_key(uname):
             skipped_private += 1
@@ -230,12 +253,13 @@ def prepare_public_digest_input(
             continue
 
         total_public += 1
-        archive_path = Path(archive_dir) / f"{uname}.json"
-        if not archive_path.exists():
+        archive_path = (Path(archive_dir) / f"{uname}.json").resolve()
+        if not archive_path.is_relative_to(resolved_archive_dir) or not archive_path.exists():
             skipped_empty.append(uname)
             continue
 
         meta, raw_messages, _, archive_last_id = load_chat_archive(archive_path)
+        raw_count = len(raw_messages)
         title = str(meta.get("name") or entry.get("title") or f"@{uname}").strip()
         chat_type = str(meta.get("type") or entry.get("chat_type") or "public_chat")
         is_channel = _is_channel_type(chat_type)
@@ -248,9 +272,11 @@ def prepare_public_digest_input(
 
         cursor_id = int(digest_settings.cursors.get(uname, 0))
         use_time_window = dry_run or cursor_id <= 0
+        if not use_time_window:
+            used_cursor_mode_any = True
 
-        all_by_id: Dict[int, Dict[str, Any]] = {}
         window_raw: List[Tuple[int, int, Dict[str, Any]]] = []
+        window_ids: Set[int] = set()
         max_seen_id = max(int(archive_last_id or 0), int(entry.get("last_message_id") or 0))
 
         for msg in raw_messages:
@@ -262,21 +288,25 @@ def prepare_public_digest_input(
                 continue
             if mid <= 0:
                 continue
-            all_by_id[mid] = msg
             if mid > max_seen_id:
                 max_seen_id = mid
             msg_ts = _extract_msg_unixtime(msg)
             if use_time_window:
                 if msg_ts >= cutoff_ts:
                     window_raw.append((mid, msg_ts, msg))
+                    window_ids.add(mid)
             else:
                 if mid > cursor_id:
                     window_raw.append((mid, msg_ts, msg))
+                    window_ids.add(mid)
 
         if not window_raw:
             skipped_empty.append(uname)
             if not dry_run and max_seen_id > cursor_id:
                 cursors_for_empty[uname] = max_seen_id
+            del meta, raw_messages, window_raw, window_ids
+            if raw_count >= 3000:
+                release_unused_memory()
             continue
 
         window_raw.sort(key=lambda item: (item[0], item[1]))
@@ -284,14 +314,36 @@ def prepare_public_digest_input(
         max_window_id = max(item[0] for item in window_raw)
 
         # Определяем, на какие сообщения внутри окна есть ответы (чтобы не выбросить родительскую короткую реплику)
+        # и какие родительские сообщения ВНЕ окна нужно подтянуть для контекста (экономим RAM вместо full all_by_id).
         replied_in_window: Set[int] = set()
+        needed_external_parents: Set[int] = set()
         for _, _, msg in window_raw:
             rid = msg.get("reply_to_message_id")
             if rid is not None:
                 try:
-                    replied_in_window.add(int(rid))
+                    rid_int = int(rid)
+                    replied_in_window.add(rid_int)
+                    if rid_int not in window_ids:
+                        needed_external_parents.add(rid_int)
                 except (TypeError, ValueError):
                     pass
+
+        parent_lookup: Dict[int, Dict[str, Any]] = {}
+        if needed_external_parents:
+            for msg in raw_messages:
+                if not isinstance(msg, dict):
+                    continue
+                try:
+                    mid = int(msg.get("id", 0))
+                except (TypeError, ValueError):
+                    continue
+                if mid in needed_external_parents:
+                    parent_lookup[mid] = msg
+                    if len(parent_lookup) >= len(needed_external_parents):
+                        break
+
+        # Освобождаем весь исторический архив сразу после отбора окна и нужных родителей
+        del meta, raw_messages, window_ids
 
         filtered_candidates: List[Tuple[int, int, Dict[str, Any], str]] = []
         skipped_ads = 0
@@ -309,10 +361,14 @@ def prepare_public_digest_input(
                 continue
             filtered_candidates.append((mid, msg_ts, msg, _truncate_text(body, MAX_MESSAGE_CHARS)))
 
+        del window_raw
         if not filtered_candidates:
             skipped_empty.append(uname)
             if not dry_run and max_window_id > cursor_id:
                 cursors_for_empty[uname] = max_window_id
+            del parent_lookup, filtered_candidates
+            if raw_count >= 3000:
+                release_unused_memory()
             continue
 
         # Если за окно накопилось слишком много сообщений, берём самые свежие MAX_MESSAGES_PER_SOURCE
@@ -371,9 +427,10 @@ def prepare_public_digest_input(
             is_channel=is_channel,
             indexed_messages=indexed_messages,
             id_to_tag=id_to_tag,
-            all_by_id=all_by_id,
+            parent_lookup=parent_lookup,
             recent_items=recent,
         )
+        del parent_lookup, filtered_candidates
         sources.append(
             PreparedSource(
                 username=uname,
@@ -394,13 +451,20 @@ def prepare_public_digest_input(
                 skipped_noise=skipped_noise,
             )
         )
+        if raw_count >= 3000:
+            release_unused_memory()
+
+    effective_start_ts = cutoff_ts
+    if used_cursor_mode_any and sources:
+        actual_min = min((s.min_unixtime for s in sources if s.min_unixtime > 0), default=cutoff_ts)
+        effective_start_ts = min(cutoff_ts, actual_min)
 
     return PreparedDigestInput(
         sources=sources,
         total_public_sources=total_public,
         skipped_empty_sources=skipped_empty,
         skipped_private_count=skipped_private,
-        window_start_ts=cutoff_ts,
+        window_start_ts=effective_start_ts,
         window_end_ts=now_ts,
         cursors_for_empty=cursors_for_empty,
     )
@@ -415,8 +479,9 @@ def pack_sources_into_batches(
 ) -> List[List[PreparedSource]]:
     """
     Адаптивно упаковывает источники в батчи для Gemini API:
-    - Крупные активные чаты (>= large_source_threshold токенов) идут отдельным запросом.
-    - Небольшие каналы/чаты объединяются в компактные батчи до max_batch_tokens (экономия RPD/RPM).
+    - Крупные активные чаты (>= large_source_threshold токенов) идут отдельным запросом,
+      не разрывая текущий компактный батч небольших источников (экономия RPD/RPM).
+    - Небольшие каналы/чаты объединяются в компактные батчи до max_batch_tokens.
     """
     batches: List[List[PreparedSource]] = []
     current_batch: List[PreparedSource] = []
@@ -424,10 +489,6 @@ def pack_sources_into_batches(
 
     for src in sources:
         if src.estimated_tokens >= large_source_threshold:
-            if current_batch:
-                batches.append(current_batch)
-                current_batch = []
-                current_tokens = 0
             batches.append([src])
             continue
 

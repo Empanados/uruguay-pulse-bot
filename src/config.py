@@ -1,4 +1,5 @@
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Set
@@ -12,6 +13,22 @@ DEFAULT_GDRIVE_SCOPES = "https://www.googleapis.com/auth/drive.file"
 DEFAULT_DIGEST_MODEL = "gemini-flash-latest"
 DEFAULT_DIGEST_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_DIGEST_FALLBACK_MODELS = ("gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+VALID_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def is_valid_gemini_model_id(raw: str) -> bool:
+    return bool(VALID_GEMINI_MODEL_RE.fullmatch(str(raw or "").strip()))
+
+
+def _parse_bool(raw: str, default: bool = True) -> bool:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in ("1", "true", "yes", "on"):
+        return True
+    if cleaned in ("0", "false", "no", "off"):
+        return False
+    return default
 
 
 def _parse_str_list(raw: str) -> List[str]:
@@ -19,7 +36,7 @@ def _parse_str_list(raw: str) -> List[str]:
     result: List[str] = []
     for item in (raw or "").split(","):
         cleaned = item.strip()
-        if cleaned and cleaned not in seen:
+        if cleaned and is_valid_gemini_model_id(cleaned) and cleaned not in seen:
             seen.add(cleaned)
             result.append(cleaned)
     return result
@@ -81,14 +98,14 @@ class BotConfig:
     """Настройки Telegram-бота для инкрементальной выгрузки чатов в .md."""
 
     base_dir: Path = BASE_DIR
-    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_BOT_TOKEN: str = field(default="", repr=False)
     ALLOWED_USER_IDS: List[int] = field(default_factory=list)
     ADMIN_USER_ID: Optional[int] = None
     NOTIFY_ON_STARTUP: bool = True
 
     TG_API_ID: Optional[int] = None
-    TG_API_HASH: str = ""
-    TG_SESSION_STRING: str = ""
+    TG_API_HASH: str = field(default="", repr=False)
+    TG_SESSION_STRING: str = field(default="", repr=False)
 
     STORAGE_DIR: Path = field(default_factory=lambda: BASE_DIR / "storage")
     CHATS_SEED_PATH: Path = field(default_factory=lambda: BASE_DIR / "chats.txt")
@@ -111,7 +128,7 @@ class BotConfig:
         default_factory=lambda: BASE_DIR / "storage" / "digest_settings.json"
     )
 
-    GEMINI_API_KEY: str = ""
+    GEMINI_API_KEY: str = field(default="", repr=False)
     DIGEST_MODEL: str = DEFAULT_DIGEST_MODEL
     DIGEST_FALLBACK_MODEL: str = DEFAULT_DIGEST_FALLBACK_MODEL
     DIGEST_FALLBACK_MODELS: List[str] = field(
@@ -121,7 +138,7 @@ class BotConfig:
     DIGEST_RETENTION_HOURS: int = 48
 
     GOOGLE_CLIENT_ID: str = ""
-    GOOGLE_CLIENT_SECRET: str = ""
+    GOOGLE_CLIENT_SECRET: str = field(default="", repr=False)
     GOOGLE_DRIVE_SCOPES: str = DEFAULT_GDRIVE_SCOPES
     GOOGLE_DRIVE_FOLDER_NAME: str = "tg-sum-bot"
     GOOGLE_SITE_VERIFICATION: str = ""
@@ -136,7 +153,7 @@ class BotConfig:
     BOT_MODE: str = ""
     WEBHOOK_URL: str = ""
     WEBHOOK_PATH: str = "/webhook"
-    WEBHOOK_SECRET: str = ""
+    WEBHOOK_SECRET: str = field(default="", repr=False)
     PORT: int = 8080
     POLLING_TIMEOUT: int = 30
 
@@ -144,8 +161,6 @@ class BotConfig:
     def from_env(cls, env_file: Optional[Path] = BASE_DIR / ".env") -> "BotConfig":
         if env_file is not None and env_file.exists():
             load_dotenv(env_file, override=False)
-        else:
-            load_dotenv(override=False)
 
         storage_dir = _resolve_path(os.getenv("STORAGE_DIR", "storage"))
         chats_seed = _resolve_path(os.getenv("TG_CHATS_CONFIG", "chats.txt"))
@@ -156,12 +171,36 @@ class BotConfig:
         if not webhook_path.startswith("/"):
             webhook_path = f"/{webhook_path}"
 
+        raw_digest_model = (
+            os.getenv("DIGEST_MODEL", "").strip()
+            or os.getenv("GEMINI_MODEL", "").strip()
+            or DEFAULT_DIGEST_MODEL
+        )
+        if not is_valid_gemini_model_id(raw_digest_model):
+            raw_digest_model = DEFAULT_DIGEST_MODEL
+
+        raw_fallback_single = os.getenv("DIGEST_FALLBACK_MODEL", "").strip()
+        if raw_fallback_single and not is_valid_gemini_model_id(raw_fallback_single):
+            raw_fallback_single = ""
+        fallback_single = raw_fallback_single or DEFAULT_DIGEST_FALLBACK_MODEL
+
+        parsed_fallbacks = _parse_str_list(os.getenv("DIGEST_FALLBACK_MODELS", ""))
+        if parsed_fallbacks:
+            fallback_models = parsed_fallbacks
+        elif raw_fallback_single:
+            fallback_models = [raw_fallback_single]
+        else:
+            fallback_models = list(DEFAULT_DIGEST_FALLBACK_MODELS)
+
+        raw_port = _parse_int(os.getenv("PORT", ""), 8080)
+        port = raw_port if 1 <= raw_port <= 65535 else 8080
+
         return cls(
             base_dir=BASE_DIR,
             TELEGRAM_BOT_TOKEN=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             ALLOWED_USER_IDS=_parse_int_list(os.getenv("ALLOWED_USER_IDS", "")),
             ADMIN_USER_ID=_parse_optional_int(os.getenv("ADMIN_USER_ID", "")),
-            NOTIFY_ON_STARTUP=os.getenv("NOTIFY_ON_STARTUP", "true").strip().lower() == "true",
+            NOTIFY_ON_STARTUP=_parse_bool(os.getenv("NOTIFY_ON_STARTUP", "true"), default=True),
             TG_API_ID=_parse_optional_int(os.getenv("TG_API_ID", "")),
             TG_API_HASH=os.getenv("TG_API_HASH", "").strip(),
             TG_SESSION_STRING=os.getenv("TG_SESSION_STRING", "").strip(),
@@ -179,18 +218,9 @@ class BotConfig:
                 os.getenv("GEMINI_API_KEY", "").strip()
                 or os.getenv("GOOGLE_API_KEY", "").strip()
             ),
-            DIGEST_MODEL=(
-                os.getenv("DIGEST_MODEL", DEFAULT_DIGEST_MODEL).strip()
-                or DEFAULT_DIGEST_MODEL
-            ),
-            DIGEST_FALLBACK_MODEL=(
-                os.getenv("DIGEST_FALLBACK_MODEL", DEFAULT_DIGEST_FALLBACK_MODEL).strip()
-                or DEFAULT_DIGEST_FALLBACK_MODEL
-            ),
-            DIGEST_FALLBACK_MODELS=(
-                _parse_str_list(os.getenv("DIGEST_FALLBACK_MODELS", ""))
-                or list(DEFAULT_DIGEST_FALLBACK_MODELS)
-            ),
+            DIGEST_MODEL=raw_digest_model,
+            DIGEST_FALLBACK_MODEL=fallback_single,
+            DIGEST_FALLBACK_MODELS=fallback_models,
             DIGEST_DEFAULT_HOURS=max(1, _parse_int(os.getenv("DIGEST_DEFAULT_HOURS", ""), 8)),
             DIGEST_RETENTION_HOURS=max(8, _parse_int(os.getenv("DIGEST_RETENTION_HOURS", ""), 48)),
             GOOGLE_CLIENT_ID=os.getenv("GOOGLE_CLIENT_ID", "").strip(),
@@ -216,7 +246,7 @@ class BotConfig:
             WEBHOOK_URL=os.getenv("WEBHOOK_URL", "").strip(),
             WEBHOOK_PATH=webhook_path,
             WEBHOOK_SECRET=os.getenv("WEBHOOK_SECRET", "").strip(),
-            PORT=_parse_int(os.getenv("PORT", ""), 8080),
+            PORT=port,
             POLLING_TIMEOUT=max(5, _parse_int(os.getenv("POLLING_TIMEOUT", ""), 30)),
         )
 
@@ -238,7 +268,7 @@ class BotConfig:
         chain: List[str] = []
         for m in candidates:
             cleaned = str(m or "").strip()
-            if cleaned and cleaned not in seen:
+            if cleaned and is_valid_gemini_model_id(cleaned) and cleaned not in seen:
                 seen.add(cleaned)
                 chain.append(cleaned)
         return chain or [DEFAULT_DIGEST_MODEL, DEFAULT_DIGEST_FALLBACK_MODEL]
@@ -251,6 +281,7 @@ class BotConfig:
             except OSError:
                 pass
         for sensitive_file in (
+            self.CHATS_LIST_PATH,
             self.TELETHON_SESSION_FILE,
             self.GDRIVE_TOKEN_PATH,
             self.GDRIVE_CONFIG_PATH,

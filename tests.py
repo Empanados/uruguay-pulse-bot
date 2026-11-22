@@ -3420,6 +3420,495 @@ class DigestChannelTests(unittest.TestCase):
             page1_cbs = [btn.callback_data for row in page1_kb.inline_keyboard for btn in row]
             self.assertIn("menu:list:public:0", page1_cbs)
 
+    def test_config_security_and_model_validation(self) -> None:
+        from src.config import BotConfig, is_valid_gemini_model_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text("TELEGRAM_BOT_TOKEN=from-dotenv\n", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {
+                    "TELEGRAM_BOT_TOKEN": "secret-bot-token-123",
+                    "TG_API_HASH": "secret-api-hash-456",
+                    "GEMINI_API_KEY": "AIzaSecretKey789",
+                    "GOOGLE_CLIENT_SECRET": "GOCSPX-secret",
+                    "WEBHOOK_SECRET": "super-webhook-secret",
+                    "GEMINI_MODEL": "gemini-3.7-flash",
+                    "DIGEST_FALLBACK_MODEL": "gemini-3.5-flash-lite",
+                    "STORAGE_DIR": tmp,
+                },
+                clear=True,
+            ):
+                cfg_obj = BotConfig.from_env(env_file=None)
+                rendered = repr(cfg_obj)
+                for secret in (
+                    "secret-bot-token-123",
+                    "secret-api-hash-456",
+                    "AIzaSecretKey789",
+                    "GOCSPX-secret",
+                    "super-webhook-secret",
+                ):
+                    self.assertNotIn(secret, rendered)
+                self.assertEqual(cfg_obj.DIGEST_MODEL, "gemini-3.7-flash")
+                self.assertEqual(
+                    cfg_obj.get_digest_model_chain()[:2],
+                    ["gemini-3.7-flash", "gemini-3.5-flash-lite"],
+                )
+
+            # env_file=None не подхватывает локальный .env файл
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                with patch.dict(os.environ, {}, clear=True):
+                    isolated = BotConfig.from_env(env_file=None)
+                    self.assertEqual(isolated.TELEGRAM_BOT_TOKEN, "")
+            finally:
+                os.chdir(old_cwd)
+
+        self.assertTrue(is_valid_gemini_model_id("gemini-3.7-flash"))
+        self.assertTrue(is_valid_gemini_model_id("gemini-flash-latest"))
+        self.assertFalse(is_valid_gemini_model_id("../etc/passwd"))
+        self.assertFalse(is_valid_gemini_model_id("gemini-3.7-flash?key=1"))
+        self.assertFalse(is_valid_gemini_model_id(""))
+
+    def test_gdrive_live_doc_defaults_metrics_and_oauth_state(self) -> None:
+        from src.gdrive_client import (
+            GOOGLE_DOC_HARD_CHAR_CAP,
+            GDriveApiError,
+            GoogleDriveManager,
+            _extract_google_doc_metrics,
+            parse_oauth_callback_input,
+        )
+        from src.notebook_export import LiveDocEntry
+
+        # 1. OAuth callback URL без state при заданном expected_state должен отклоняться
+        with self.assertRaises(GDriveApiError):
+            parse_oauth_callback_input("http://localhost/?code=4/abc123", expected_state="expected-xyz")
+        self.assertEqual(
+            parse_oauth_callback_input(
+                "http://localhost/?code=4/abc123&state=expected-xyz",
+                expected_state="expected-xyz",
+            ),
+            "4/abc123",
+        )
+
+        # 2. Потоковый подсчёт UTF-16 и слов через границы textRun
+        doc_json = {
+            "body": {
+                "content": [
+                    {
+                        "endIndex": 15,
+                        "paragraph": {
+                            "elements": [
+                                {"textRun": {"content": "Hel"}},
+                                {"textRun": {"content": "lo 😀 world\n"}},
+                            ]
+                        },
+                    }
+                ]
+            }
+        }
+        char_count, word_count = _extract_google_doc_metrics(doc_json)
+        # 'Hello ' (6) + '😀' (2 UTF-16 code units) + ' world\n' (7) = 15
+        self.assertEqual(char_count, 15)
+        self.assertEqual(word_count, 3)
+
+        # 3. create_initial_live_doc / append_entries_to_live_docs с max_chars=None, max_words=None (self.config fix)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_local = BotConfig(
+                STORAGE_DIR=Path(tmp),
+                GOOGLE_CLIENT_ID="test-client-id",
+                GOOGLE_CLIENT_SECRET="test-client-secret",
+                GOOGLE_DRIVE_FOLDER_NAME="TestExports",
+            )
+            cfg_local.ensure_dirs()
+            transport = FakeGoogleTransport()
+            mgr = GoogleDriveManager(cfg_local, transport=transport)
+            mgr._save_token_data(
+                {
+                    "access_token": "tok_live",
+                    "refresh_token": "ref_live",
+                    "expires_at": int(datetime.now(timezone.utc).timestamp()) + 3600,
+                }
+            )
+            init_res = asyncio.run(
+                mgr.create_initial_live_doc(
+                    username="testlive",
+                    title="Test Live",
+                    baseline_msg_id=10,
+                )
+            )
+            self.assertTrue(init_res.active_doc_id)
+
+            entries = [
+                LiveDocEntry(
+                    msg_id=11,
+                    date_str="2026-11-22",
+                    text="\n[12:00] Alice: Привет!\n",
+                    word_count=3,
+                    char_count=len("\n[12:00] Alice: Привет!\n".encode("utf-16-le")) // 2,
+                )
+            ]
+            app_res = asyncio.run(
+                mgr.append_entries_to_live_docs(
+                    username="testlive",
+                    title="Test Live",
+                    entries=entries,
+                    current_doc_id=init_res.active_doc_id,
+                    current_doc_part=1,
+                    max_chars=None,
+                    max_words=None,
+                )
+            )
+            self.assertEqual(app_res.appended_entries, 1)
+            self.assertEqual(app_res.last_committed_msg_id, 11)
+
+            # 4. Защита от бесконечного цикла при гигантской одиночной записи > GOOGLE_DOC_HARD_CHAR_CAP
+            huge_text = "x" * (GOOGLE_DOC_HARD_CHAR_CAP + 10)
+            huge = LiveDocEntry(
+                msg_id=12,
+                date_str="2026-11-22",
+                text=huge_text,
+                word_count=1,
+                char_count=len(huge_text),
+            )
+            with self.assertRaises(GDriveApiError):
+                asyncio.run(
+                    mgr.append_entries_to_live_docs(
+                        username="testlive",
+                        title="Test Live",
+                        entries=[huge],
+                        current_doc_id=init_res.active_doc_id,
+                        current_doc_part=1,
+                    )
+                )
+
+    def test_digest_llm_hardening_thinking_circuit_breaker_and_safety(self) -> None:
+        from src.digest_llm import (
+            DigestApiError,
+            GeminiDigestClient,
+            _build_model_generation_config,
+        )
+        from src.digest_prep import IndexedMessage, PreparedSource
+
+        # 1. Проверка generationConfig по семействам моделей
+        base_cfg = {"temperature": 0.15, "maxOutputTokens": 8192}
+        cfg_37 = _build_model_generation_config("gemini-3.7-flash", base_cfg, is_map_stage=False)
+        self.assertEqual(cfg_37.get("thinkingConfig"), {"thinkingLevel": "low"})
+        self.assertIn("temperature", cfg_37)
+
+        cfg_25 = _build_model_generation_config("gemini-2.5-flash", base_cfg, is_map_stage=False)
+        self.assertEqual(cfg_25.get("thinkingConfig"), {"thinkingBudget": 1024})
+        cfg_25_map = _build_model_generation_config("gemini-2.5-flash", base_cfg, is_map_stage=True)
+        self.assertEqual(cfg_25_map.get("thinkingConfig"), {"thinkingBudget": 0})
+
+        cfg_4 = _build_model_generation_config("gemini-4.0-flash", base_cfg, is_map_stage=False)
+        self.assertNotIn("temperature", cfg_4)
+
+        # 2. HTTP 400 авто-повтор со снятием thinkingConfig + circuit breaker на 404
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_request(model: str, payload: dict) -> tuple[int, str]:
+            calls.append((model, payload))
+            if model == "gemini-dead-404":
+                return 404, '{"error": {"message": "Model not found"}}'
+            gen_cfg = payload.get("generationConfig") or {}
+            if "thinkingConfig" in gen_cfg:
+                return 400, '{"error": {"message": "Unknown field thinkingConfig"}}'
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "text": '{"sources": [{"source_key": "fake"}]}'},
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "sources": [
+                                                    {
+                                                        "source_key": "chan_a",
+                                                        "items": [{"text": "Новость", "source_ids": ["M1"]}],
+                                                    }
+                                                ]
+                                            },
+                                            ensure_ascii=False,
+                                        )
+                                    },
+                                ]
+                            },
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 20},
+                }
+            )
+
+        def _make_src(name: str, tokens: int = 30000) -> PreparedSource:
+            msg = IndexedMessage(
+                tag="M1",
+                msg_id=1,
+                chat_username=name,
+                url=f"https://t.me/{name}/1",
+                author="User",
+                date_str="22.11 10:00",
+                unixtime=1763805600,
+                text="Новость",
+            )
+            return PreparedSource(
+                username=name,
+                title=f"Chan {name}",
+                chat_type="public_channel",
+                is_channel=True,
+                total_new_messages=1,
+                kept_messages=1,
+                max_msg_id=1,
+                min_unixtime=1763805600,
+                max_unixtime=1763805600,
+                index_map={"M1": msg},
+                messages=[msg],
+                formatted_block=f"=== ИСТОЧНИК: source_key={name} ===\n[M1] (10:00) Новость\n",
+                estimated_tokens=tokens,
+            )
+
+        # Два источника по 30000 токенов -> пакуются в 2 отдельных батча (лимит 45000)
+        client = GeminiDigestClient(
+            "AIzaSuperSecretKey999",
+            primary_model="gemini-dead-404",
+            fallback_models=["gemini-3.7-flash"],
+            max_retries=0,
+            request_fn=fake_request,
+        )
+        res = asyncio.run(client.generate_digest([_make_src("chan_a"), _make_src("chan_b")]))
+        self.assertEqual(res.models_used, ["gemini-3.7-flash", "gemini-3.7-flash"])
+        # gemini-dead-404 должен быть вызван ровно 1 раз (circuit breaker пропустит его на 2-м батче)
+        dead_calls = [m for m, _ in calls if m == "gemini-dead-404"]
+        self.assertEqual(len(dead_calls), 1)
+        self.assertEqual(len(res.raw_sources), 2)
+
+        # 3. SAFETY не тратит резервные модели и не подставляет thought=True
+        safety_models: list[str] = []
+
+        async def fake_safety(model: str, payload: dict) -> tuple[int, str]:
+            safety_models.append(model)
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "SAFETY",
+                            "content": {"parts": [{"thought": True, "text": '{"sources": []}'}]},
+                        }
+                    ]
+                }
+            )
+
+        client_s = GeminiDigestClient(
+            "AIzaSuperSecretKey999",
+            primary_model="gemini-3.7-flash",
+            fallback_models=["gemini-3.5-flash-lite"],
+            max_retries=0,
+            request_fn=fake_safety,
+        )
+        with self.assertRaises(DigestApiError):
+            asyncio.run(client_s.generate_digest([_make_src("chan_a", tokens=100)]))
+        self.assertEqual(safety_models, ["gemini-3.7-flash"])
+
+        # 4. TimeoutError даёт непустое сообщение и маскирует API-ключ
+        async def fake_timeout(model: str, payload: dict) -> tuple[int, str]:
+            raise asyncio.TimeoutError()
+
+        client_t = GeminiDigestClient(
+            "AIzaSuperSecretKey999",
+            primary_model="gemini-3.7-flash",
+            fallback_models=[],
+            max_retries=0,
+            request_fn=fake_timeout,
+        )
+        with self.assertRaises(DigestApiError) as ctx:
+            asyncio.run(client_t.generate_digest([_make_src("chan_a", tokens=100)]))
+        self.assertIn("TimeoutError", str(ctx.exception))
+        self.assertNotIn("AIzaSuperSecretKey999", str(ctx.exception))
+
+    def test_digest_render_overflow_and_no_orphan_header(self) -> None:
+        from src.digest_render import VerifiedItem, VerifiedSourceDigest, render_digest_messages
+
+        huge_text = ("Очень длинная новость про инфраструктуру Уругвая и важные детали " * 60).strip()
+        sections = [
+            VerifiedSourceDigest(
+                username="uruguays",
+                title="Уругвай Чат",
+                is_channel=False,
+                total_new_messages=3,
+                items=[
+                    VerifiedItem(
+                        text=huge_text,
+                        citations=[(101, "https://t.me/uruguays/101")],
+                    ),
+                    VerifiedItem(
+                        text=huge_text,
+                        citations=[(102, "https://t.me/uruguays/102")],
+                    ),
+                    VerifiedItem(
+                        text=huge_text,
+                        citations=[(103, "https://t.me/uruguays/103")],
+                    ),
+                ],
+            )
+        ]
+        posts = render_digest_messages(
+            sections,
+            total_public_sources=1,
+            window_start_ts=int(datetime(2026, 11, 22, 6, 0, tzinfo=timezone.utc).timestamp()),
+            window_end_ts=int(datetime(2026, 11, 22, 12, 0, tzinfo=timezone.utc).timestamp()),
+            timezone_name="America/Montevideo",
+            max_len=1400,
+        )
+        self.assertGreaterEqual(len(posts), 2)
+        for p in posts:
+            self.assertLessEqual(len(p), 1400)
+        # Первый пост обязан содержать контент, а не только заголовок-сироту
+        self.assertIn("Уругвай Чат", posts[0])
+
+    def test_path_traversal_and_header_regex_fixes(self) -> None:
+        from src.chat_downloader import read_chat_archive_header, sync_single_chat
+        from src.chat_store import clean_chat_reference
+        from src.notebook_export import export_notebooklm_markdown
+
+        # 1. Поддельные домены и ведущие нули
+        with self.assertRaises(ValueError):
+            clean_chat_reference("https://evil-t.me/uruguays")
+        self.assertEqual(clean_chat_reference("priv_c_00012345"), "priv_c_12345")
+
+        # 2. Path traversal отклоняется в sync_single_chat и export_notebooklm_markdown
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with self.assertRaises(ValueError):
+                asyncio.run(sync_single_chat(SimpleNamespace(), "../etc/passwd", tmp_path))
+            export_dir = tmp_path / "exports"
+            exp_res = export_notebooklm_markdown(
+                tmp_path / "dummy.json",
+                export_dir,
+                username="../etc/passwd",
+                preloaded_archive=(
+                    {"title": "Bad"},
+                    [{"id": 1, "date": "2026-01-01T00:00:00+00:00", "text": "hi"}],
+                ),
+            )
+            self.assertTrue(exp_res.files)
+            for fp in exp_res.files:
+                self.assertTrue(fp.resolve().is_relative_to(export_dir.resolve()))
+                self.assertNotIn("..", fp.name)
+
+            # 3. Заголовок архива, содержащий подстроку "messages", не ломает потоковое чтение
+            archive = tmp_path / "weird.json"
+            payload = {
+                "username": "weird",
+                "title": 'Чат про "messages": [1, 2, 3] и новости',
+                "last_id": 77,
+                "messages": [{"id": 77, "date": "2026-01-01T00:00:00+00:00", "text": "hello"}],
+            }
+            archive.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            meta = read_chat_archive_header(archive)
+            self.assertEqual(meta.get("last_id"), 77)
+            self.assertIn("messages", meta.get("title", ""))
+
+    def test_scheduler_interrupted_and_no_self_wakeup(self) -> None:
+        from src.scheduler import ScheduleStore, run_scheduler_tick
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sched.json"
+            # 1. Включённый интервальный конфиг без updated_at автоинициализируется
+            path.write_text(
+                json.dumps({"enabled": True, "interval_hours": 6, "timezone": "UTC"}),
+                encoding="utf-8",
+            )
+            store = ScheduleStore(path, default_timezone="UTC")
+            loaded = store.load()
+            self.assertTrue(loaded.updated_at)
+
+            # 2. mark_slot_started / mark_slot_finished не дёргают wake_event (нет холостого пробуждения)
+            ev = asyncio.Event()
+            store.attach_wake_event(ev)
+            store.mark_slot_started("slot_1", now_utc=datetime(2026, 11, 22, 12, 0, tzinfo=timezone.utc))
+            self.assertFalse(ev.is_set())
+            store.mark_slot_finished("slot_1", status="ok", summary="done")
+            self.assertFalse(ev.is_set())
+
+            # 3. CancelledError внутри on_run фиксирует статус interrupted
+            store2 = ScheduleStore(Path(tmp) / "sched_cancel.json", default_timezone="UTC")
+            t0 = datetime(2026, 11, 22, 0, 0, tzinfo=timezone.utc)
+            store2.update(enabled=True, interval_hours=6, fixed_times=[], now_utc=t0)
+
+            async def cancelled_run(_slot: str):
+                raise asyncio.CancelledError()
+
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(
+                    run_scheduler_tick(
+                        store2,
+                        cancelled_run,
+                        now_utc=datetime(2026, 11, 22, 6, 5, tzinfo=timezone.utc),
+                    )
+                )
+            self.assertEqual(store2.load().last_run_status, "interrupted")
+
+    def test_bot_long_message_split_atomic_launch_and_security_headers(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from aiohttp import web
+        from src.public_web import register_public_routes
+
+        # 1. send_safe_message автоматически режет текст > 4096 символов
+        sent: list[str] = []
+
+        class FakeBot:
+            async def send_message(self, chat_id: int, text: str, **kwargs):
+                self.last_kwargs = kwargs
+                sent.append(text)
+                return SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=len(sent))
+
+        long_html = "\n".join(f"• Строка отчёта #{i}: {'текст ' * 12}" for i in range(1, 100))
+        self.assertGreater(len(long_html), 5000)
+        asyncio.run(bot.send_safe_message(FakeBot(), 111, long_html))
+        self.assertGreaterEqual(len(sent), 2)
+        for chunk in sent:
+            self.assertLessEqual(len(chunk), 4096)
+
+        # 2. _try_launch_background_sync атомарно блокирует параллельный запуск
+        async def _test_atomic_launch() -> None:
+            gate = asyncio.Event()
+
+            async def _worker():
+                await gate.wait()
+
+            t1 = bot._try_launch_background_sync(_worker, "task-1")
+            self.assertIsNotNone(t1)
+            t2 = bot._try_launch_background_sync(_worker, "task-2")
+            self.assertIsNone(t2)
+            gate.set()
+            await t1
+
+        asyncio.run(_test_atomic_launch())
+
+        # 3. HTTP security headers на публичных страницах и /health
+        async def _test_headers() -> None:
+            app = web.Application()
+            register_public_routes(app, contact_email="not-an-email<script>")
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.get("/health")
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+                self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+                self.assertIn("default-src 'none'", resp.headers.get("Content-Security-Policy", ""))
+
+                priv = await client.get("/privacy")
+                body = await priv.text()
+                self.assertNotIn("mailto:", body)
+                self.assertNotIn("<script>", body)
+
+        asyncio.run(_test_headers())
+
 
 if __name__ == "__main__":
     unittest.main()

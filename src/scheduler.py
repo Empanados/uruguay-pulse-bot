@@ -3,7 +3,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
+from pathlib import Path
 import re
+import shutil
+import threading
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -181,8 +185,16 @@ def _find_next_fixed_slot_utc(
         d = base_date + timedelta(days=day_offset)
         for t_str in fixed_times:
             hh_str, mm_str = t_str.split(":", 1)
-            local_dt = datetime(d.year, d.month, d.day, int(hh_str), int(mm_str), tzinfo=tz)
+            hh, mm = int(hh_str), int(mm_str)
+            local_dt = datetime(d.year, d.month, d.day, hh, mm, tzinfo=tz)
             slot_utc = local_dt.astimezone(timezone.utc)
+            # Защита от коллизии в день весеннего перевода DST (несуществующее локальное время):
+            # убеждаемся, что после roundtrip оно не сдвинулось на другой уже заданный слот.
+            roundtrip = slot_utc.astimezone(tz)
+            if (roundtrip.hour, roundtrip.minute) != (hh, mm):
+                rt_str = f"{roundtrip.hour:02d}:{roundtrip.minute:02d}"
+                if rt_str in fixed_times:
+                    continue
             if slot_utc > after_utc:
                 candidates.append(slot_utc)
     return min(candidates) if candidates else None
@@ -305,11 +317,19 @@ class ScheduleStore:
     """Персистентное хранилище настроек интервальной автовыгрузки с in-memory кэшем."""
 
     def __init__(self, path, default_timezone: str = DEFAULT_BOT_TIMEZONE) -> None:
-        self.path = path
+        self.path = Path(path)
         self.default_timezone = normalize_timezone_name(default_timezone)
-        self._cached_mtime_ns: Optional[int] = None
+        self._lock = threading.RLock()
+        self._cached_stat_key: Optional[Tuple[int, int, int]] = None
         self._cached_settings: Optional[ScheduleSettings] = None
         self._wake_event: Optional[asyncio.Event] = None
+
+    def _stat_key(self) -> Optional[Tuple[int, int, int]]:
+        try:
+            st = self.path.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
 
     def _notify_changed(self) -> None:
         if self._wake_event is not None:
@@ -319,51 +339,68 @@ class ScheduleStore:
         self._wake_event = event
 
     def load(self) -> ScheduleSettings:
-        if not self.path.exists():
-            self._cached_mtime_ns = None
-            self._cached_settings = None
-            return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
-        try:
-            mtime_ns = self.path.stat().st_mtime_ns
-        except OSError:
-            mtime_ns = None
-        if mtime_ns is not None and mtime_ns == self._cached_mtime_ns and self._cached_settings is not None:
-            return ScheduleSettings(**asdict(self._cached_settings))
-        try:
-            raw: Dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception as e:
-            logger.warning("Не удалось прочитать %s: %s", self.path, e)
-            return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
-        if not isinstance(raw, dict):
-            return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
-        try:
-            raw_hours = int(raw.get("interval_hours", DEFAULT_INTERVAL_HOURS))
-        except (TypeError, ValueError):
-            raw_hours = DEFAULT_INTERVAL_HOURS
-        loaded = ScheduleSettings(
-            enabled=bool(raw.get("enabled", False)),
-            interval_hours=raw_hours,
-            fixed_times=_normalize_fixed_times_list(raw.get("fixed_times")),
-            timezone=str(raw.get("timezone") or self.default_timezone),
-            updated_at=raw.get("updated_at"),
-            last_slot_key=raw.get("last_slot_key"),
-            last_run_at=raw.get("last_run_at"),
-            last_run_status=raw.get("last_run_status"),
-            last_run_summary=raw.get("last_run_summary"),
-        ).normalized(self.default_timezone)
-        self._cached_mtime_ns = mtime_ns
-        self._cached_settings = ScheduleSettings(**asdict(loaded))
-        return loaded
+        with self._lock:
+            if not self.path.exists():
+                self._cached_stat_key = None
+                self._cached_settings = None
+                return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
+            stat_key = self._stat_key()
+            if (
+                stat_key is not None
+                and stat_key == self._cached_stat_key
+                and self._cached_settings is not None
+            ):
+                return ScheduleSettings(**asdict(self._cached_settings))
+            try:
+                raw: Dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as e:
+                logger.warning("Не удалось прочитать %s (%s) — сохраняю бэкап.", self.path, e)
+                try:
+                    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    backup = self.path.with_name(f"{self.path.name}.corrupt.{ts}")
+                    if not backup.exists():
+                        shutil.copy2(self.path, backup)
+                        os.chmod(backup, 0o600)
+                except OSError:
+                    pass
+                return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
+            except Exception as e:
+                logger.warning("Не удалось прочитать %s: %s", self.path, e)
+                return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
+            if not isinstance(raw, dict):
+                return ScheduleSettings(timezone=self.default_timezone).normalized(self.default_timezone)
+            try:
+                raw_hours = int(raw.get("interval_hours", DEFAULT_INTERVAL_HOURS))
+            except (TypeError, ValueError):
+                raw_hours = DEFAULT_INTERVAL_HOURS
+            loaded = ScheduleSettings(
+                enabled=bool(raw.get("enabled", False)),
+                interval_hours=raw_hours,
+                fixed_times=_normalize_fixed_times_list(raw.get("fixed_times")),
+                timezone=str(raw.get("timezone") or self.default_timezone),
+                updated_at=raw.get("updated_at"),
+                last_slot_key=raw.get("last_slot_key"),
+                last_run_at=raw.get("last_run_at"),
+                last_run_status=raw.get("last_run_status"),
+                last_run_summary=raw.get("last_run_summary"),
+            ).normalized(self.default_timezone)
+            # Если расписание включено, но опорная точка отсутствует, фиксируем anchor один раз,
+            # иначе планировщик никогда не сработает (anchor == now на каждом тике).
+            if loaded.enabled and loaded.last_run_at is None and loaded.updated_at is None:
+                loaded.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                return self.save(loaded, notify=False)
+            self._cached_stat_key = stat_key
+            self._cached_settings = ScheduleSettings(**asdict(loaded))
+            return loaded
 
-    def save(self, settings: ScheduleSettings) -> ScheduleSettings:
-        normalized = settings.normalized(self.default_timezone)
-        atomic_write_json(self.path, asdict(normalized), mode=0o600)
-        try:
-            self._cached_mtime_ns = self.path.stat().st_mtime_ns
-        except OSError:
-            self._cached_mtime_ns = None
-        self._cached_settings = ScheduleSettings(**asdict(normalized))
-        self._notify_changed()
+    def save(self, settings: ScheduleSettings, *, notify: bool = True) -> ScheduleSettings:
+        with self._lock:
+            normalized = settings.normalized(self.default_timezone)
+            atomic_write_json(self.path, asdict(normalized), mode=0o600)
+            self._cached_stat_key = self._stat_key()
+            self._cached_settings = ScheduleSettings(**asdict(normalized))
+        if notify:
+            self._notify_changed()
         return normalized
 
     def update(
@@ -375,47 +412,49 @@ class ScheduleStore:
         timezone_name: Optional[str] = None,
         now_utc: Optional[datetime] = None,
     ) -> ScheduleSettings:
-        current = self.load()
-        was_enabled = current.enabled
-        prev_hours = current.interval_hours
-        prev_fixed = list(current.fixed_times)
-        prev_tz = current.timezone
+        with self._lock:
+            current = self.load()
+            was_enabled = current.enabled
+            prev_hours = current.interval_hours
+            prev_fixed = list(current.fixed_times)
+            prev_tz = current.timezone
 
-        if enabled is not None:
-            current.enabled = bool(enabled)
-        if interval_hours is not None:
-            hours = int(interval_hours)
-            if not (MIN_INTERVAL_HOURS <= hours <= MAX_INTERVAL_HOURS):
-                raise ValueError(
-                    f"Интервал должен быть от {MIN_INTERVAL_HOURS} до {MAX_INTERVAL_HOURS} часов."
-                )
-            current.interval_hours = hours
-        if fixed_times is not None:
-            current.fixed_times = _normalize_fixed_times_list(list(fixed_times))
-        if timezone_name is not None:
-            current.timezone = validate_timezone_name(timezone_name)
+            if enabled is not None:
+                current.enabled = bool(enabled)
+            if interval_hours is not None:
+                hours = int(interval_hours)
+                if not (MIN_INTERVAL_HOURS <= hours <= MAX_INTERVAL_HOURS):
+                    raise ValueError(
+                        f"Интервал должен быть от {MIN_INTERVAL_HOURS} до {MAX_INTERVAL_HOURS} часов."
+                    )
+                current.interval_hours = hours
+            if fixed_times is not None:
+                current.fixed_times = _normalize_fixed_times_list(list(fixed_times))
+            if timezone_name is not None:
+                current.timezone = validate_timezone_name(timezone_name)
 
-        ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        if (
-            (interval_hours is not None and current.interval_hours != prev_hours)
-            or (fixed_times is not None and current.fixed_times != prev_fixed)
-            or (timezone_name is not None and current.timezone != prev_tz)
-            or (enabled is True and not was_enabled)
-        ):
-            current.updated_at = ref_utc.isoformat(timespec="seconds")
-            current.last_slot_key = None
-        elif current.updated_at is None:
-            current.updated_at = ref_utc.isoformat(timespec="seconds")
+            ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            if (
+                (interval_hours is not None and current.interval_hours != prev_hours)
+                or (fixed_times is not None and current.fixed_times != prev_fixed)
+                or (timezone_name is not None and current.timezone != prev_tz)
+                or (enabled is True and not was_enabled)
+            ):
+                current.updated_at = ref_utc.isoformat(timespec="seconds")
+                current.last_slot_key = None
+            elif current.updated_at is None:
+                current.updated_at = ref_utc.isoformat(timespec="seconds")
 
-        return self.save(current)
+            return self.save(current, notify=True)
 
     def mark_slot_started(self, slot_key: str, now_utc: Optional[datetime] = None) -> ScheduleSettings:
-        current = self.load()
-        ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        current.last_slot_key = slot_key
-        current.last_run_at = ref_utc.isoformat(timespec="seconds")
-        current.last_run_status = "running"
-        return self.save(current)
+        with self._lock:
+            current = self.load()
+            ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            current.last_slot_key = slot_key
+            current.last_run_at = ref_utc.isoformat(timespec="seconds")
+            current.last_run_status = "running"
+            return self.save(current, notify=False)
 
     def mark_slot_finished(
         self,
@@ -424,13 +463,14 @@ class ScheduleStore:
         summary: str,
         now_utc: Optional[datetime] = None,
     ) -> ScheduleSettings:
-        current = self.load()
-        ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        current.last_slot_key = slot_key
-        current.last_run_at = ref_utc.isoformat(timespec="seconds")
-        current.last_run_status = status
-        current.last_run_summary = summary
-        return self.save(current)
+        with self._lock:
+            current = self.load()
+            ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            current.last_slot_key = slot_key
+            current.last_run_at = ref_utc.isoformat(timespec="seconds")
+            current.last_run_status = status
+            current.last_run_summary = summary
+            return self.save(current, notify=False)
 
 
 async def run_scheduler_tick(
@@ -452,6 +492,15 @@ async def run_scheduler_tick(
     try:
         status, summary = await run_callback(slot_key)
     except asyncio.CancelledError:
+        try:
+            schedule_store.mark_slot_finished(
+                slot_key,
+                "interrupted",
+                "Прервано перезапуском сервиса",
+                now_utc=now_utc,
+            )
+        except Exception:
+            pass
         raise
     except Exception as e:
         logger.exception("Ошибка плановой выгрузки (%s): %s", slot_key, e)
@@ -475,8 +524,10 @@ def _compute_idle_sleep_seconds(
     ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     nxt = compute_next_run(settings, now_utc=ref_utc).astimezone(timezone.utc)
     delta = (nxt - ref_utc).total_seconds()
+    if delta <= 0:
+        return 1.0
     if delta <= min_interval:
-        return min_interval
+        return max(1.0, delta + 0.5)
     return min(max_interval, max(min_interval, delta - 5.0))
 
 

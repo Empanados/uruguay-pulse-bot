@@ -1,11 +1,36 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import glob as glob_mod
+import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.chat_downloader import is_private_chat_key, load_chat_archive, parse_private_chat_key
+from src.chat_downloader import is_private_chat_key, load_chat_archive, normalize_username, parse_private_chat_key
+
+_SAFE_SLUG_RE = re.compile(r"[^a-z0-9_]+")
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_export_slug(raw: str) -> str:
+    cleaned = str(raw or "").strip()
+    if cleaned:
+        try:
+            norm = normalize_username(cleaned)
+            if norm:
+                return norm.lower()
+        except ValueError:
+            pass
+    slug = _SAFE_SLUG_RE.sub("_", cleaned.lstrip("@").lower()).strip("_")
+    return slug or "chat"
 
 
 @dataclass
@@ -72,10 +97,11 @@ def render_entities_markdown(msg: Dict[str, Any]) -> str:
 
         if etype in ("text_link", "text_url") and href:
             safe_label = etext.strip().replace("[", "\\[").replace("]", "\\]")
+            safe_href = href.replace("(", "%28").replace(")", "%29")
             if safe_label and safe_label != href:
                 lead = etext[: len(etext) - len(etext.lstrip())]
                 trail = etext[len(etext.rstrip()) :]
-                chunks.append(f"{lead}[{safe_label}]({href}){trail}")
+                chunks.append(f"{lead}[{safe_label}]({safe_href}){trail}")
             else:
                 chunks.append(href)
         elif etype == "link":
@@ -91,7 +117,8 @@ def render_entities_markdown(msg: Dict[str, Any]) -> str:
             chunks.append(_format_inline_code(etext))
         elif etype == "pre":
             code_body = etext.strip("\n")
-            chunks.append(f"\n```\n{code_body}\n```\n")
+            fence = "````" if "```" in code_body else "```"
+            chunks.append(f"\n{fence}\n{code_body}\n{fence}\n")
         elif etype == "blockquote":
             quoted = "\n".join(f"> {line}" if line else ">" for line in etext.splitlines())
             chunks.append(f"\n{quoted}\n")
@@ -155,8 +182,10 @@ def _render_single_post(
         meta_bits.append(f"Ветка #{topic_id}")
 
     reply_id = msg.get("reply_to_message_id")
-    if reply_id and (topic_id is None or int(reply_id) != int(topic_id)):
-        meta_bits.append(f"Ответ на #{reply_id}")
+    reply_int = _safe_int(reply_id, 0) if reply_id is not None else 0
+    topic_int = _safe_int(topic_id, 0) if topic_id is not None else 0
+    if reply_int and (topic_id is None or reply_int != topic_int):
+        meta_bits.append(f"Ответ на #{reply_int}")
     if link:
         meta_bits.append(link)
     if meta_bits:
@@ -265,7 +294,7 @@ def render_live_doc_entries(
                 msg_id=int(msg["id"]),
                 date_str=dt_str,
                 text=text,
-                char_count=len(text),
+                char_count=len(text.encode("utf-16-le")) // 2,
                 word_count=_count_words(text),
             )
         )
@@ -306,13 +335,23 @@ def _build_document_header(
     )
 
 
-def _cleanup_old_exports(export_dir: Path, username: str) -> None:
+def _cleanup_old_exports(
+    export_dir: Path,
+    username: str,
+    *,
+    keep_names: Optional[set] = None,
+) -> None:
     if not export_dir.exists():
         return
-    exact = export_dir / f"{username}.md"
-    exact.unlink(missing_ok=True)
-    for old_part in export_dir.glob(f"{username}_part*.md"):
-        old_part.unlink(missing_ok=True)
+    keep = keep_names or set()
+    safe_name = _sanitize_export_slug(username)
+    exact_name = f"{safe_name}.md"
+    if exact_name not in keep:
+        (export_dir / exact_name).unlink(missing_ok=True)
+    escaped = glob_mod.escape(safe_name)
+    for old_part in export_dir.glob(f"{escaped}_part*.md"):
+        if old_part.name not in keep:
+            old_part.unlink(missing_ok=True)
 
 
 def export_notebooklm_markdown(
@@ -338,14 +377,15 @@ def export_notebooklm_markdown(
         if isinstance(raw_topics, dict)
         else None
     )
-    resolved_username = (username or meta.get("username") or archive_path.stem).lstrip("@").lower()
+    resolved_username = _sanitize_export_slug(username or meta.get("username") or archive_path.stem)
     resolved_title = chat_title or meta.get("name") or f"@{resolved_username}"
     chat_type = str(meta.get("type") or "public_chat")
 
     export_dir.mkdir(parents=True, exist_ok=True)
-    _cleanup_old_exports(export_dir, resolved_username)
+    resolved_export_dir = export_dir.resolve()
 
     if not messages:
+        _cleanup_old_exports(export_dir, resolved_username)
         return NotebookExportResult(
             username=resolved_username,
             chat_title=resolved_title,
@@ -357,7 +397,7 @@ def export_notebooklm_markdown(
 
     sorted_messages = sorted(
         messages,
-        key=lambda m: (int(m.get("id", 0)), int(m.get("date_unixtime", 0))),
+        key=lambda m: (_safe_int(m.get("id"), 0), _safe_int(m.get("date_unixtime"), 0)),
     )
 
     # Резерв на заголовок документа и заголовки месяцев внутри части
@@ -370,6 +410,7 @@ def export_notebooklm_markdown(
     # одновременно в RAM весь список отрендеренных постов и склеенный текст файла.
     part_records: List[Dict[str, Any]] = []
     temp_paths: List[Path] = []
+    staged_outputs: List[Tuple[Path, Path]] = []
     active_fh = None
     cur_record: Optional[Dict[str, Any]] = None
     cur_words = 0
@@ -382,9 +423,14 @@ def export_notebooklm_markdown(
             active_fh.close()
             active_fh = None
         part_num = len(part_records) + 1
-        tmp_path = export_dir / f".{resolved_username}.tmp_part{part_num}.md"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(export_dir),
+            prefix=f".{resolved_username}.part{part_num}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
         temp_paths.append(tmp_path)
-        active_fh = tmp_path.open("w", encoding="utf-8")
+        active_fh = os.fdopen(fd, "w", encoding="utf-8")
         cur_record = {
             "tmp_path": tmp_path,
             "first_dt": "",
@@ -452,7 +498,9 @@ def export_notebooklm_markdown(
                 if total_parts == 1
                 else f"{resolved_username}_part{idx}_of_{total_parts}.md"
             )
-            out_path = export_dir / filename
+            out_path = (export_dir / filename).resolve()
+            if not out_path.is_relative_to(resolved_export_dir):
+                raise ValueError(f"Недопустимый путь экспорта: {filename!r}")
             header_text = _build_document_header(
                 chat_title=resolved_title,
                 username=resolved_username,
@@ -464,19 +512,32 @@ def export_notebooklm_markdown(
                 msg_count=rec["msg_count"],
                 exported_at=exported_at,
             )
-            with out_path.open("wb") as dst_fh:
+            fd_out, staged_name = tempfile.mkstemp(
+                dir=str(export_dir),
+                prefix=f".{filename}.",
+                suffix=".tmp",
+            )
+            staged_path = Path(staged_name)
+            temp_paths.append(staged_path)
+            with os.fdopen(fd_out, "wb") as dst_fh:
                 dst_fh.write(header_text.encode("utf-8"))
                 with rec["tmp_path"].open("rb") as src_fh:
                     shutil.copyfileobj(src_fh, dst_fh, length=64 * 1024)
+                dst_fh.flush()
+            try:
+                os.chmod(staged_path, 0o600)
+            except OSError:
+                pass
             rec["tmp_path"].unlink(missing_ok=True)
+            staged_outputs.append((staged_path, export_dir / filename))
 
             part_word_count = _count_words(header_text) + int(rec["body_words"])
-            part_byte_count = out_path.stat().st_size
+            part_byte_count = staged_path.stat().st_size
             total_words += part_word_count
-            output_files.append(out_path)
+            output_files.append(export_dir / filename)
             part_stats.append(
                 {
-                    "file": str(out_path),
+                    "file": str(export_dir / filename),
                     "filename": filename,
                     "part": idx,
                     "total_parts": total_parts,
@@ -486,6 +547,14 @@ def export_notebooklm_markdown(
                     "period": f"{rec['first_dt']} — {rec['last_dt']}",
                 }
             )
+
+        for staged_path, final_path in staged_outputs:
+            os.replace(staged_path, final_path)
+        _cleanup_old_exports(
+            export_dir,
+            resolved_username,
+            keep_names={p.name for p in output_files},
+        )
     finally:
         if active_fh is not None:
             try:

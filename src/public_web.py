@@ -7,6 +7,24 @@ from aiohttp import web
 
 _VERIFICATION_META_RE = re.compile(r'content=["\']([A-Za-z0-9_-]{8,128})["\']')
 _VERIFICATION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_EMAIL_RE = re.compile(r"^[^@\s<>\"']+@[^@\s<>\"']+\.[^@\s<>\"']+$")
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+}
+
+
+@web.middleware
+async def _security_headers_middleware(request: web.Request, handler):
+    resp = await handler(request)
+    for hdr, val in _SECURITY_HEADERS.items():
+        resp.headers.setdefault(hdr, val)
+    if request.path == "/health":
+        resp.headers.setdefault("Cache-Control", "no-store")
+    return resp
 
 _BASE_STYLE = """
 body {
@@ -129,7 +147,8 @@ def render_home_html(site_verification: str = "", base_url: str = "") -> str:
 
 def render_privacy_html(contact_email: str = "") -> str:
     """Генерирует страницу Privacy Policy для Google OAuth Branding."""
-    safe_email = html.escape(contact_email.strip(), quote=True)
+    cleaned_email = contact_email.strip()
+    safe_email = html.escape(cleaned_email, quote=True) if _EMAIL_RE.fullmatch(cleaned_email) else ""
     contact_block = (
         f'If you have any questions regarding privacy or data handling, contact the owner at '
         f'<a href="mailto:{safe_email}">{safe_email}</a>.'
@@ -197,6 +216,8 @@ def register_public_routes(
     base_url: str = "",
 ) -> None:
     """Регистрирует публичные маршруты `/`, `/privacy`, `/health` (и verification html при наличии токена)."""
+    if _security_headers_middleware not in app.middlewares:
+        app.middlewares.append(_security_headers_middleware)
     home_html = render_home_html(site_verification=site_verification, base_url=base_url)
     privacy_html = render_privacy_html(contact_email=contact_email)
     token = normalize_site_verification_token(site_verification)
@@ -245,7 +266,7 @@ async def start_public_web_server(
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
-        site = web.TCPSite(runner, host=host, port=port)
+        site = web.TCPSite(runner, host=host, port=port, shutdown_timeout=5.0)
         await site.start()
     except Exception:
         await runner.cleanup()

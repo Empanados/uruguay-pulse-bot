@@ -19,17 +19,26 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
         try:
-            os.chmod(path, mode)
+            os.chmod(tmp_path, mode)
         except OSError:
             pass
+        os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
 
 
-def atomic_write_json(path: Path, payload: Dict[str, Any], mode: int = 0o600) -> None:
+def atomic_write_json(
+    path: Path,
+    payload: Dict[str, Any],
+    mode: int = 0o600,
+    *,
+    compact: bool = False,
+) -> None:
     """Атомарно сериализует словарь в JSON."""
-    raw = json.dumps(payload, ensure_ascii=False, indent=2)
+    if compact:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    else:
+        raw = json.dumps(payload, ensure_ascii=False, indent=2)
     atomic_write_text(path, raw, mode=mode)

@@ -7,7 +7,8 @@ import sys
 
 from dotenv import load_dotenv
 
-from src.chat_downloader import resolve_telegram_credentials, sync_all_chats
+from src.chat_downloader import is_private_chat_key, resolve_telegram_credentials, sync_all_chats
+from src.memory_utils import release_unused_memory
 from src.notebook_export import export_notebooklm_markdown
 
 
@@ -89,6 +90,10 @@ def main() -> None:
         logger.error(f"❌ {e}")
         sys.exit(1)
 
+    if args.limit is not None and args.limit < 1:
+        logger.error("❌ Параметр --limit должен быть >= 1.")
+        sys.exit(1)
+
     if args.login:
         asyncio.run(_interactive_string_login(api_id, api_hash))
         return
@@ -108,25 +113,33 @@ def main() -> None:
     print("\n=== Итоги выгрузки ===")
     has_errors = False
     for r in results:
+        uname = str(r["username"])
+        ref = uname if is_private_chat_key(uname) else f"@{uname}"
         if "error" in r:
             has_errors = True
-            print(f"❌ @{r['username']}: {r['error']}")
+            print(f"❌ {ref}: {r['error']}")
         else:
             print(
-                f"✅ @{r['username']} ({r['title']}): "
+                f"✅ {ref} ({r['title']}): "
                 f"+{r['new_messages']} новых | всего {r['total_messages']} | {r['file']}"
             )
             if args.notebook_dir:
-                export_res = export_notebooklm_markdown(
-                    archive_path=Path(r["file"]),
-                    export_dir=Path(args.notebook_dir),
-                    username=r["username"],
-                    chat_title=r["title"],
-                )
-                print(
-                    f"   ↳ NotebookLM .md: {len(export_res.files)} файл(ов), "
-                    f"{export_res.total_words} слов"
-                )
+                try:
+                    export_res = export_notebooklm_markdown(
+                        archive_path=Path(r["file"]),
+                        export_dir=Path(args.notebook_dir),
+                        username=uname,
+                        chat_title=r["title"],
+                    )
+                    print(
+                        f"   ↳ NotebookLM .md: {len(export_res.files)} файл(ов), "
+                        f"{export_res.total_words} слов"
+                    )
+                except Exception as exc:
+                    has_errors = True
+                    print(f"   ❌ Ошибка экспорта .md для {ref}: {exc}")
+                finally:
+                    release_unused_memory()
     if has_errors:
         sys.exit(2)
 

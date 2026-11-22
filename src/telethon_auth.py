@@ -1,10 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+import contextvars
+from dataclasses import dataclass, field
 import io
 import logging
 from pathlib import Path
 import re
+import time
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 import segno
@@ -14,6 +16,10 @@ from src.chat_downloader import make_private_chat_key, sync_single_chat
 from src.config import BotConfig
 
 logger = logging.getLogger(__name__)
+PENDING_AUTH_TTL_SECONDS = 600.0  # 10 минут на завершение phone/QR-входа
+_ACTIVE_BATCH_CLIENT: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "_telethon_active_batch_client", default=None
+)
 
 
 class TelethonNotConfiguredError(RuntimeError):
@@ -62,6 +68,7 @@ class PendingAuthSession:
     submitting: bool = False
     qr_login: Any = None
     needs_2fa: bool = False
+    created_at: float = field(default_factory=time.monotonic)
 
 
 def render_qr_png(url: str) -> bytes:
@@ -96,7 +103,23 @@ class TelethonManager:
         self._op_lock = asyncio.Lock()
         self._pending: Dict[int, PendingAuthSession] = {}
         self._cached_profile: Optional[Dict[str, Any]] = None
+        self._last_auth_ok: Optional[bool] = None
+        self._logging_out: bool = False
         self._batch_client: Optional[Any] = None
+
+    async def _evict_expired_pending(self) -> None:
+        now = time.monotonic()
+        expired_ids = [
+            uid
+            for uid, sess in list(self._pending.items())
+            if (now - sess.created_at) > PENDING_AUTH_TTL_SECONDS
+        ]
+        for uid in expired_ids:
+            await self.cancel_pending_auth(uid)
+
+    async def close_all_pending_auth(self) -> None:
+        for uid in list(self._pending.keys()):
+            await self.cancel_pending_auth(uid)
 
     def has_credentials(self) -> bool:
         return bool(self.config.TG_API_ID and self.config.TG_API_HASH)
@@ -175,11 +198,19 @@ class TelethonManager:
             )
 
         if self._op_lock.locked():
+            if self._logging_out:
+                return AuthStatus(
+                    configured_creds=True,
+                    has_session=False,
+                    authorized=False,
+                    source="none",
+                    error="Выполняется выход из аккаунта...",
+                )
             cached = self._cached_profile or {}
             return AuthStatus(
                 configured_creds=True,
                 has_session=True,
-                authorized=True,
+                authorized=bool(self._last_auth_ok is not False),
                 source=source,
                 user_id=cached.get("user_id"),
                 username=cached.get("username"),
@@ -194,6 +225,7 @@ class TelethonManager:
                 authorized = await client.is_user_authorized()
                 if not authorized:
                     self._cached_profile = None
+                    self._last_auth_ok = False
                     return AuthStatus(
                         configured_creds=True,
                         has_session=True,
@@ -204,6 +236,7 @@ class TelethonManager:
                 me = await client.get_me()
                 info = _me_to_dict(me)
                 self._cached_profile = dict(info)
+                self._last_auth_ok = True
                 return AuthStatus(
                     configured_creds=True,
                     has_session=True,
@@ -215,6 +248,7 @@ class TelethonManager:
                     phone=info["phone"],
                 )
             except Exception as e:
+                self._last_auth_ok = False
                 return AuthStatus(
                     configured_creds=True,
                     has_session=True,
@@ -243,15 +277,21 @@ class TelethonManager:
 
         async with self._op_lock:
             client = self._build_client(session_str)
+            token: Optional[contextvars.Token[Optional[Any]]] = None
             try:
                 await client.connect()
                 if not await client.is_user_authorized():
+                    self._last_auth_ok = False
                     raise TelethonNotAuthorizedError(
                         "Сессия Telegram недействительна. Выполните повторный вход через /auth."
                     )
+                self._last_auth_ok = True
                 self._batch_client = client
+                token = _ACTIVE_BATCH_CLIENT.set(client)
                 yield
             finally:
+                if token is not None:
+                    _ACTIVE_BATCH_CLIENT.reset(token)
                 self._batch_client = None
                 try:
                     await client.disconnect()
@@ -274,9 +314,10 @@ class TelethonManager:
             )
 
         target_dir = Path(archive_dir) if archive_dir else self.config.CHATS_ARCHIVE_DIR
-        if self._batch_client is not None:
+        ctx_client = _ACTIVE_BATCH_CLIENT.get()
+        if ctx_client is not None and ctx_client is self._batch_client:
             return await sync_single_chat(
-                client=self._batch_client,
+                client=ctx_client,
                 username=username,
                 out_dir=target_dir,
                 limit=limit,
@@ -460,12 +501,6 @@ class TelethonManager:
                 if hasattr(client, "iter_dialogs"):
                     async for dialog in client.iter_dialogs(limit=limit):
                         await _collect_dialog(dialog)
-                    if limit is None:
-                        try:
-                            async for dialog in client.iter_dialogs(limit=None, folder=1):
-                                await _collect_dialog(dialog)
-                        except TypeError:
-                            pass
                 elif hasattr(client, "get_dialogs"):
                     for dialog in (await client.get_dialogs(limit=limit)) or []:
                         await _collect_dialog(dialog)
@@ -514,6 +549,7 @@ class TelethonManager:
                 "Некорректный формат номера. Укажите номер в международном формате, например: +59899123456"
             )
 
+        await self._evict_expired_pending()
         await self.cancel_pending_auth(user_id)
         client = self._build_client("")
         try:
@@ -666,24 +702,33 @@ class TelethonManager:
         return "ok", info
 
     async def submit_2fa_password(self, user_id: int, password: str) -> Dict[str, Any]:
+        await self._evict_expired_pending()
         pending = self._pending.get(user_id)
         if pending is None or not pending.needs_2fa:
             raise PendingAuthNotFoundError("Запрос 2FA-пароля не найден. Начните вход заново через /auth.")
+        if pending.submitting:
+            raise RuntimeError("Проверка 2FA-пароля уже выполняется, подождите...")
 
-        if hasattr(pending.client, "is_connected") and not pending.client.is_connected():
-            await pending.client.connect()
-        await pending.client.sign_in(password=password)
+        pending.submitting = True
+        try:
+            if hasattr(pending.client, "is_connected") and not pending.client.is_connected():
+                await pending.client.connect()
+            await pending.client.sign_in(password=password)
+        finally:
+            pending.submitting = False
+
         logger.info("Telethon 2FA sign_in succeeded for user_id=%s", user_id)
         return await self._finalize_pending_auth(user_id, pending)
 
     async def start_qr_auth(self, user_id: int) -> Tuple[bytes, str]:
         self._require_credentials()
+        await self._evict_expired_pending()
         await self.cancel_pending_auth(user_id)
         client = self._build_client("")
         try:
             await client.connect()
             qr = await client.qr_login()
-            png_bytes = render_qr_png(qr.url)
+            png_bytes = await asyncio.to_thread(render_qr_png, qr.url)
         except Exception:
             try:
                 await client.disconnect()
@@ -715,27 +760,35 @@ class TelethonManager:
         except SessionPasswordNeededError:
             pending.needs_2fa = True
             return "2fa_required", None
+        except Exception:
+            await self.cancel_pending_auth(user_id)
+            raise
 
         info = await self._finalize_pending_auth(user_id, pending)
         return "ok", info
 
     async def logout(self, revoke_remote: bool = False) -> bool:
         had_file = self.config.TELETHON_SESSION_FILE.exists()
-        if revoke_remote and self.has_credentials():
-            session_str, _ = self.get_session_string()
-            if session_str:
-                async with self._op_lock:
-                    client = self._build_client(session_str)
-                    try:
-                        await client.connect()
-                        if await client.is_user_authorized():
-                            await client.log_out()
-                    except Exception:
-                        pass
-                    finally:
+        self._logging_out = True
+        try:
+            if revoke_remote and self.has_credentials():
+                session_str, _ = self.get_session_string()
+                if session_str:
+                    async with self._op_lock:
+                        client = self._build_client(session_str)
                         try:
-                            await client.disconnect()
+                            await client.connect()
+                            if await client.is_user_authorized():
+                                await client.log_out()
                         except Exception:
                             pass
-        self.clear_session()
+                        finally:
+                            try:
+                                await client.disconnect()
+                            except Exception:
+                                pass
+            self.clear_session()
+            self._last_auth_ok = False
+        finally:
+            self._logging_out = False
         return had_file

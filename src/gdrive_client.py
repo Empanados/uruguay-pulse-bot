@@ -8,9 +8,11 @@ import inspect
 import json
 import logging
 from pathlib import Path
+import random
+import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import aiohttp
 
@@ -35,6 +37,32 @@ MARKDOWN_MIME = "text/markdown"
 MULTIPART_THRESHOLD_BYTES = 4 * 1024 * 1024  # 4 MiB
 RESUMABLE_CHUNK_SIZE = 4 * 1024 * 1024       # 4 MiB (кратно 256 KiB, как требует Drive API)
 PENDING_OAUTH_TTL_SECONDS = 900.0            # 15 минут на подтверждение OAuth
+FOLDER_META_CACHE_TTL_SECONDS = 300.0        # 5 минут кэш валидации папок Drive
+_DOCS_METRICS_FIELDS = (
+    "body/content(endIndex,paragraph/elements/textRun/content,"
+    "table/tableRows/tableCells/content,tableOfContents/content)"
+)
+_RANGE_HEADER_RE = re.compile(r"bytes=(\d+)-(\d+)", re.IGNORECASE)
+_SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _safe_drive_id(raw_id: str) -> str:
+    cleaned = str(raw_id or "").strip()
+    if not cleaned or not _SAFE_DRIVE_ID_RE.fullmatch(cleaned) or cleaned in (".", ".."):
+        raise GDriveApiError(f"Некорректный идентификатор файла Google Drive: {raw_id!r}")
+    return quote(cleaned, safe="")
+
+
+def _parse_retry_after(headers: Dict[str, str], default_delay: float) -> float:
+    raw = (headers.get("retry-after") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return min(60.0, val)
+        except ValueError:
+            pass
+    return default_delay
 
 
 class GDriveNotConfiguredError(RuntimeError):
@@ -79,27 +107,46 @@ class AiohttpTransport:
         self._timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         self._session: Optional[aiohttp.ClientSession] = None
         self._session_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_lock(self, running_loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+        if self._lock is None or self._lock_loop is not running_loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = running_loop
+        return self._lock
 
     async def _get_session(self) -> aiohttp.ClientSession:
         running_loop = asyncio.get_running_loop()
         if (
-            self._session is None
-            or self._session.closed
-            or self._session_loop is not running_loop
+            self._session is not None
+            and not self._session.closed
+            and self._session_loop is running_loop
         ):
-            if self._session is not None and not self._session.closed:
-                try:
-                    await self._session.close()
-                except Exception:
-                    pass
-            connector = aiohttp.TCPConnector(
-                limit=4,
-                keepalive_timeout=30.0,
-                enable_cleanup_closed=True,
-            )
-            self._session = aiohttp.ClientSession(timeout=self._timeout, connector=connector)
-            self._session_loop = running_loop
-        return self._session
+            return self._session
+        async with self._get_lock(running_loop):
+            if (
+                self._session is None
+                or self._session.closed
+                or self._session_loop is not running_loop
+            ):
+                if (
+                    self._session is not None
+                    and not self._session.closed
+                    and self._session_loop is running_loop
+                ):
+                    try:
+                        await self._session.close()
+                    except Exception:
+                        pass
+                connector = aiohttp.TCPConnector(
+                    limit=4,
+                    keepalive_timeout=30.0,
+                    enable_cleanup_closed=True,
+                )
+                self._session = aiohttp.ClientSession(timeout=self._timeout, connector=connector)
+                self._session_loop = running_loop
+            return self._session
 
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
@@ -225,6 +272,69 @@ def _is_docs_api_disabled_message(text: str) -> bool:
         or "service_disabled" in low
         or ("google docs api" in low and ("disabled" in low or "not been used" in low))
     )
+
+
+def _extract_google_doc_metrics(doc_payload: Dict[str, Any]) -> Tuple[int, int]:
+    """Потоково вычисляет (utf16_chars, word_count) Google Документа без склейки всего текста в RAM."""
+    max_end_index = 1
+    utf16_total = 0
+    word_count = 0
+    in_word = False
+
+    def _consume_text(content: str) -> None:
+        nonlocal utf16_total, word_count, in_word
+        if not content:
+            return
+        utf16_total += _google_doc_char_len(content)
+        words = content.split()
+        if not words:
+            in_word = False
+            return
+        starts_space = content[0].isspace()
+        ends_space = content[-1].isspace()
+        if in_word and not starts_space:
+            # Продолжение предыдущего слова через границу textRun
+            word_count += len(words) - 1
+        else:
+            word_count += len(words)
+        in_word = not ends_space
+
+    def _walk_elements(elements: Any) -> None:
+        nonlocal max_end_index
+        if not isinstance(elements, list):
+            return
+        for el in elements:
+            if not isinstance(el, dict):
+                continue
+            end_idx = el.get("endIndex")
+            if isinstance(end_idx, int) and end_idx > max_end_index:
+                max_end_index = end_idx
+            para = el.get("paragraph")
+            if isinstance(para, dict):
+                for pe in para.get("elements") or []:
+                    if isinstance(pe, dict):
+                        text_run = pe.get("textRun")
+                        if isinstance(text_run, dict):
+                            content = text_run.get("content")
+                            if isinstance(content, str):
+                                _consume_text(content)
+            table = el.get("table")
+            if isinstance(table, dict):
+                for row in table.get("tableRows") or []:
+                    if isinstance(row, dict):
+                        for cell in row.get("tableCells") or []:
+                            if isinstance(cell, dict):
+                                _walk_elements(cell.get("content"))
+            toc = el.get("tableOfContents")
+            if isinstance(toc, dict):
+                _walk_elements(toc.get("content"))
+
+    body = doc_payload.get("body")
+    if isinstance(body, dict):
+        _walk_elements(body.get("content"))
+
+    utf16_len = max(utf16_total, max(0, max_end_index - 1))
+    return utf16_len, word_count
 
 
 def _extract_google_doc_text(doc_payload: Dict[str, Any]) -> Tuple[str, int]:
@@ -360,11 +470,11 @@ def parse_oauth_callback_input(raw_input: str, expected_state: Optional[str] = N
             detail = f" ({err_desc})" if err_desc else ""
             raise GDriveApiError(f"Google отклонил доступ: {err_code}{detail}.")
 
-        if expected_state and "state" in qs and qs["state"]:
-            actual_state = qs["state"][0]
-            if not hmac.compare_digest(actual_state, expected_state):
+        if expected_state:
+            actual_state = (qs.get("state") or [""])[0]
+            if not actual_state or not hmac.compare_digest(actual_state, expected_state):
                 raise GDriveApiError(
-                    "Неверный параметр state у ссылки авторизации. Запустите подключение Google Диска заново."
+                    "Неверный или отсутствующий параметр state у ссылки авторизации. Запустите подключение Google Диска заново."
                 )
 
         code = (qs.get("code") or [""])[0].strip()
@@ -394,9 +504,17 @@ class GoogleDriveManager:
         self._transport = transport or AiohttpTransport()
         self._clock = clock
         self._token_lock = asyncio.Lock()
+        self._config_lock = asyncio.Lock()
         self._pending: Dict[int, PendingOAuthSession] = {}
+        self._json_cache: Dict[Path, Tuple[Tuple[int, int, int], Dict[str, Any]]] = {}
+        self._verified_root_ts: float = 0.0
+        self._verified_root_meta: Optional[Dict[str, Any]] = None
+        self._verified_subfolders: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
     async def close(self) -> None:
+        self._verified_root_ts = 0.0
+        self._verified_root_meta = None
+        self._verified_subfolders.clear()
         close_fn = getattr(self._transport, "close", None)
         if callable(close_fn):
             res = close_fn()
@@ -415,22 +533,42 @@ class GoogleDriveManager:
 
     def _load_json_file(self, path: Path) -> Dict[str, Any]:
         if not path.exists():
+            self._json_cache.pop(path, None)
             return {}
         try:
+            st = path.stat()
+            stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            stat_key = None
+        cached = self._json_cache.get(path)
+        if stat_key is not None and cached is not None and cached[0] == stat_key:
+            return json.loads(json.dumps(cached[1]))
+        try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            result = data if isinstance(data, dict) else {}
+            if stat_key is not None:
+                self._json_cache[path] = (stat_key, json.loads(json.dumps(result)))
+            return result
         except Exception as e:
             logger.warning("Не удалось прочитать %s: %s", path, e)
             return {}
 
+    def _save_json_file(self, path: Path, payload: Dict[str, Any]) -> None:
+        atomic_write_json(path, payload, mode=0o600)
+        try:
+            st = path.stat()
+            self._json_cache[path] = ((st.st_mtime_ns, st.st_size, st.st_ino), json.loads(json.dumps(payload)))
+        except OSError:
+            self._json_cache.pop(path, None)
+
     def _save_token_data(self, payload: Dict[str, Any]) -> None:
-        atomic_write_json(self.config.GDRIVE_TOKEN_PATH, payload, mode=0o600)
+        self._save_json_file(self.config.GDRIVE_TOKEN_PATH, payload)
 
     def _load_token_data(self) -> Dict[str, Any]:
         return self._load_json_file(self.config.GDRIVE_TOKEN_PATH)
 
     def _save_drive_config(self, payload: Dict[str, Any]) -> None:
-        atomic_write_json(self.config.GDRIVE_CONFIG_PATH, payload, mode=0o600)
+        self._save_json_file(self.config.GDRIVE_CONFIG_PATH, payload)
 
     def _load_drive_config(self) -> Dict[str, Any]:
         return self._load_json_file(self.config.GDRIVE_CONFIG_PATH)
@@ -523,48 +661,57 @@ class GoogleDriveManager:
             raise GDriveApiError(f"Не удалось получить токен Google OAuth ({_extract_drive_error_message(resp)})")
 
         payload = resp.json()
-        existing = self._load_token_data()
-        refresh_token = str(payload.get("refresh_token") or existing.get("refresh_token") or "").strip()
-        access_token = str(payload.get("access_token") or "").strip()
-        if not refresh_token or not access_token:
-            raise GDriveApiError(
-                "Google не вернул refresh_token. Повторите вход, нажав «Разрешить» на экране доступа."
-            )
+        async with self._token_lock:
+            existing = self._load_token_data()
+            refresh_token = str(payload.get("refresh_token") or existing.get("refresh_token") or "").strip()
+            access_token = str(payload.get("access_token") or "").strip()
+            if not refresh_token or not access_token:
+                raise GDriveApiError(
+                    "Google не вернул refresh_token. Повторите вход, нажав «Разрешить» на экране доступа."
+                )
 
-        expires_in = int(payload.get("expires_in") or 3600)
-        token_record = {
-            "refresh_token": refresh_token,
-            "access_token": access_token,
-            "expires_at": self._clock() + max(60, expires_in),
-            "token_type": str(payload.get("token_type") or "Bearer"),
-            "scope": str(payload.get("scope") or self.config.GOOGLE_DRIVE_SCOPES),
-            "revoked": False,
-            "error": None,
-        }
-        self._save_token_data(token_record)
-        self._pending.pop(user_id, None)
+            expires_in = int(payload.get("expires_in") or 3600)
+            token_record = {
+                "refresh_token": refresh_token,
+                "access_token": access_token,
+                "expires_at": self._clock() + max(60, expires_in),
+                "token_type": str(payload.get("token_type") or "Bearer"),
+                "scope": str(payload.get("scope") or self.config.GOOGLE_DRIVE_SCOPES),
+                "revoked": False,
+                "error": None,
+            }
+            self._save_token_data(token_record)
+            self._pending.pop(user_id, None)
 
+        self._verified_root_ts = 0.0
+        self._verified_root_meta = None
+        self._verified_subfolders.clear()
         await self.ensure_root_folder()
         return self.get_cached_status()
 
     async def disconnect(self, revoke_remote: bool = True) -> bool:
-        token_data = self._load_token_data()
-        refresh_token = str(token_data.get("refresh_token") or "").strip()
-        had_file = self.config.GDRIVE_TOKEN_PATH.exists()
+        async with self._token_lock:
+            token_data = self._load_token_data()
+            refresh_token = str(token_data.get("refresh_token") or "").strip()
+            had_file = self.config.GDRIVE_TOKEN_PATH.exists()
 
-        if revoke_remote and refresh_token:
-            try:
-                await self._transport.request(
-                    "POST",
-                    GOOGLE_OAUTH_REVOKE_URL,
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    data=urlencode({"token": refresh_token}).encode("utf-8"),
-                )
-            except Exception as e:
-                logger.warning("Не удалось отозвать токен Google удалённо: %s", e)
+            if revoke_remote and refresh_token:
+                try:
+                    await self._transport.request(
+                        "POST",
+                        GOOGLE_OAUTH_REVOKE_URL,
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        data=urlencode({"token": refresh_token}).encode("utf-8"),
+                    )
+                except Exception as e:
+                    logger.warning("Не удалось отозвать токен Google удалённо: %s", e)
 
-        self.config.GDRIVE_TOKEN_PATH.unlink(missing_ok=True)
-        return had_file
+            self.config.GDRIVE_TOKEN_PATH.unlink(missing_ok=True)
+            self._json_cache.pop(self.config.GDRIVE_TOKEN_PATH, None)
+            self._verified_root_ts = 0.0
+            self._verified_root_meta = None
+            self._verified_subfolders.clear()
+            return had_file
 
     async def _refresh_access_token_locked(self) -> str:
         client_id, client_secret = self._require_credentials()
@@ -646,30 +793,44 @@ class GoogleDriveManager:
         json_data: Optional[Dict[str, Any]] = None,
         expected_statuses: Tuple[int, ...] = (200, 201),
     ) -> HttpResponse:
-        refreshed = False
+        already_refreshed = False
+        force_refresh_next = False
         last_exc: Optional[Exception] = None
+        max_attempts = 4
 
-        for attempt in range(3):
-            token = await self.get_access_token(force_refresh=refreshed)
+        for attempt in range(max_attempts):
+            token = await self.get_access_token(force_refresh=force_refresh_next)
+            force_refresh_next = False
             req_headers = dict(headers or {})
             req_headers["Authorization"] = f"Bearer {token}"
 
-            resp = await self._transport.request(
-                method,
-                url,
-                headers=req_headers,
-                params=params,
-                data=data,
-                json_data=json_data,
-            )
+            try:
+                resp = await self._transport.request(
+                    method,
+                    url,
+                    headers=req_headers,
+                    params=params,
+                    data=data,
+                    json_data=json_data,
+                )
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                err_desc = str(exc) or type(exc).__name__
+                last_exc = GDriveApiError(f"Сетевая ошибка Google API: {err_desc}")
+                if attempt + 1 < max_attempts:
+                    delay = min(16.0, (0.75 * (2**attempt)) + random.uniform(0.0, 0.3))
+                    await asyncio.sleep(delay)
+                    continue
+                raise last_exc from exc
 
-            if resp.status == 401 and not refreshed:
-                refreshed = True
+            if resp.status == 401 and not already_refreshed:
+                already_refreshed = True
+                force_refresh_next = True
                 continue
 
-            if resp.status in (429, 500, 502, 503, 504) and attempt < 2:
+            if resp.status in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
                 last_exc = GDriveApiError(_extract_drive_error_message(resp))
-                await asyncio.sleep(0.5 * (attempt + 1))
+                base_delay = (1.0 * (2**attempt)) + random.uniform(0.0, 0.4)
+                await asyncio.sleep(_parse_retry_after(resp.headers, min(20.0, base_delay)))
                 continue
 
             if resp.status in expected_statuses:
@@ -685,10 +846,11 @@ class GoogleDriveManager:
         return (web_view_link or "").strip() or f"https://drive.google.com/drive/folders/{folder_id}"
 
     async def _get_file_metadata(self, file_id: str, fields: str) -> Optional[Dict[str, Any]]:
+        safe_id = _safe_drive_id(file_id)
         try:
             resp = await self._drive_request(
                 "GET",
-                f"{GOOGLE_DRIVE_API_BASE}/files/{file_id}",
+                f"{GOOGLE_DRIVE_API_BASE}/files/{safe_id}",
                 params={"fields": fields, "supportsAllDrives": "true"},
                 expected_statuses=(200,),
             )
@@ -727,79 +889,114 @@ class GoogleDriveManager:
                 break
         return collected
 
-    async def ensure_root_folder(self) -> Dict[str, Any]:
+    async def ensure_root_folder(self, *, force_verify: bool = False) -> Dict[str, Any]:
         """Находит или создаёт корневую папку бота в Google Drive (безопасный scope drive.file)."""
-        drive_cfg = self._load_drive_config()
-        stored_id = str(drive_cfg.get("root_folder_id") or "").strip()
+        now = self._clock()
+        if (
+            not force_verify
+            and self._verified_root_meta is not None
+            and (now - self._verified_root_ts) < FOLDER_META_CACHE_TTL_SECONDS
+        ):
+            return dict(self._verified_root_meta)
 
-        if stored_id:
-            meta = await self._get_file_metadata(
-                stored_id,
-                fields="id,name,mimeType,trashed,webViewLink,owners(emailAddress,displayName)",
-            )
-            if meta and not meta.get("trashed") and meta.get("mimeType") == DRIVE_FOLDER_MIME:
-                self._cache_root_metadata(drive_cfg, meta)
-                return meta
-            drive_cfg.pop("root_folder_id", None)
-            drive_cfg.pop("root_folder_url", None)
-            drive_cfg["chat_folders"] = {}
+        async with self._config_lock:
+            now = self._clock()
+            if (
+                not force_verify
+                and self._verified_root_meta is not None
+                and (now - self._verified_root_ts) < FOLDER_META_CACHE_TTL_SECONDS
+            ):
+                return dict(self._verified_root_meta)
 
-        # Сначала ищем папку по appProperties (работает даже если пользователь переименовал или переместил папку в chats/)
-        matches = await self._query_files(
-            q=(
-                "appProperties has { key='tg_sum_bot_root' and value='1' } "
-                f"and mimeType = '{DRIVE_FOLDER_MIME}' and trashed = false"
-            ),
-            fields="id,name,mimeType,trashed,webViewLink,owners(emailAddress,displayName)",
-        )
-        if not matches:
-            escaped_name = _drive_escape_q(self.config.GOOGLE_DRIVE_FOLDER_NAME)
+            drive_cfg = self._load_drive_config()
+            stored_id = str(drive_cfg.get("root_folder_id") or "").strip()
+
+            if stored_id:
+                meta = await self._get_file_metadata(
+                    stored_id,
+                    fields="id,name,mimeType,trashed,webViewLink,owners(emailAddress,displayName)",
+                )
+                if meta and not meta.get("trashed") and meta.get("mimeType") == DRIVE_FOLDER_MIME:
+                    self._cache_root_metadata(drive_cfg, meta)
+                    self._verified_root_meta = dict(meta)
+                    self._verified_root_ts = self._clock()
+                    return meta
+                drive_cfg.pop("root_folder_id", None)
+                drive_cfg.pop("root_folder_url", None)
+                drive_cfg["chat_folders"] = {}
+                self._verified_subfolders.clear()
+
+            # Сначала ищем папку по appProperties (работает даже если пользователь переименовал или переместил папку в chats/)
             matches = await self._query_files(
                 q=(
-                    f"name = '{escaped_name}' and mimeType = '{DRIVE_FOLDER_MIME}' "
-                    "and trashed = false"
+                    "appProperties has { key='tg_sum_bot_root' and value='1' } "
+                    f"and mimeType = '{DRIVE_FOLDER_MIME}' and trashed = false"
                 ),
                 fields="id,name,mimeType,trashed,webViewLink,owners(emailAddress,displayName)",
             )
+            if not matches:
+                escaped_name = _drive_escape_q(self.config.GOOGLE_DRIVE_FOLDER_NAME)
+                matches = await self._query_files(
+                    q=(
+                        f"name = '{escaped_name}' and mimeType = '{DRIVE_FOLDER_MIME}' "
+                        "and trashed = false"
+                    ),
+                    fields="id,name,mimeType,trashed,webViewLink,owners(emailAddress,displayName)",
+                )
 
-        if matches:
-            meta = matches[0]
+            if matches:
+                meta = matches[0]
+                self._cache_root_metadata(drive_cfg, meta)
+                self._verified_root_meta = dict(meta)
+                self._verified_root_ts = self._clock()
+                return meta
+
+            created = await self._drive_request(
+                "POST",
+                f"{GOOGLE_DRIVE_API_BASE}/files",
+                params={
+                    "fields": "id,name,mimeType,trashed,webViewLink,owners(emailAddress,displayName)",
+                    "supportsAllDrives": "true",
+                },
+                json_data={
+                    "name": self.config.GOOGLE_DRIVE_FOLDER_NAME,
+                    "mimeType": DRIVE_FOLDER_MIME,
+                    "appProperties": {"tg_sum_bot_root": "1"},
+                },
+                expected_statuses=(200, 201),
+            )
+            meta = created.json()
             self._cache_root_metadata(drive_cfg, meta)
+            self._verified_root_meta = dict(meta)
+            self._verified_root_ts = self._clock()
             return meta
-
-        created = await self._drive_request(
-            "POST",
-            f"{GOOGLE_DRIVE_API_BASE}/files",
-            params={
-                "fields": "id,name,mimeType,trashed,webViewLink,owners(emailAddress,displayName)",
-                "supportsAllDrives": "true",
-            },
-            json_data={
-                "name": self.config.GOOGLE_DRIVE_FOLDER_NAME,
-                "mimeType": DRIVE_FOLDER_MIME,
-                "appProperties": {"tg_sum_bot_root": "1"},
-            },
-            expected_statuses=(200, 201),
-        )
-        meta = created.json()
-        self._cache_root_metadata(drive_cfg, meta)
-        return meta
 
     def _cache_root_metadata(self, drive_cfg: Dict[str, Any], meta: Dict[str, Any]) -> None:
         folder_id = str(meta.get("id") or "")
         folder_name = str(meta.get("name") or self.config.GOOGLE_DRIVE_FOLDER_NAME)
         folder_url = self._folder_url(folder_id, meta.get("webViewLink"))
+        owners = meta.get("owners")
+        new_email = (
+            owners[0].get("emailAddress")
+            if isinstance(owners, list) and owners and isinstance(owners[0], dict)
+            else None
+        )
+        changed = (
+            drive_cfg.get("root_folder_id") != folder_id
+            or drive_cfg.get("root_folder_name") != folder_name
+            or drive_cfg.get("root_folder_url") != folder_url
+            or (bool(new_email) and drive_cfg.get("owner_email") != new_email)
+            or not isinstance(drive_cfg.get("chat_folders"), dict)
+        )
         drive_cfg["root_folder_id"] = folder_id
         drive_cfg["root_folder_name"] = folder_name
         drive_cfg["root_folder_url"] = folder_url
-        owners = meta.get("owners")
-        if isinstance(owners, list) and owners:
-            email = owners[0].get("emailAddress")
-            if email:
-                drive_cfg["owner_email"] = email
+        if new_email:
+            drive_cfg["owner_email"] = new_email
         if "chat_folders" not in drive_cfg or not isinstance(drive_cfg["chat_folders"], dict):
             drive_cfg["chat_folders"] = {}
-        self._save_drive_config(drive_cfg)
+        if changed or not self.config.GDRIVE_CONFIG_PATH.exists():
+            self._save_drive_config(drive_cfg)
 
     async def check_status(self) -> GDriveStatus:
         if not self.has_credentials():
@@ -807,7 +1004,7 @@ class GoogleDriveManager:
         if not self.has_authorized_token():
             return self.get_cached_status()
         try:
-            await self.ensure_root_folder()
+            await self.ensure_root_folder(force_verify=True)
             return self.get_cached_status()
         except Exception as e:
             status = self.get_cached_status()
@@ -818,65 +1015,92 @@ class GoogleDriveManager:
     async def ensure_chat_subfolder(self, root_folder_id: str, username: str) -> Dict[str, Any]:
         """Возвращает подпапку <username> внутри корневой папки бота (создаёт при отсутствии)."""
         clean_name = username.lstrip("@").strip().lower()
-        drive_cfg = self._load_drive_config()
-        chat_folders = drive_cfg.get("chat_folders")
-        if not isinstance(chat_folders, dict):
-            chat_folders = {}
+        cache_key = f"{root_folder_id}:{clean_name}"
+        cached_entry = self._verified_subfolders.get(cache_key)
+        if cached_entry is not None and (self._clock() - cached_entry[0]) < FOLDER_META_CACHE_TTL_SECONDS:
+            return dict(cached_entry[1])
 
-        cached = chat_folders.get(clean_name)
-        if isinstance(cached, dict) and cached.get("id"):
-            meta = await self._get_file_metadata(
-                str(cached["id"]),
+        async with self._config_lock:
+            cached_entry = self._verified_subfolders.get(cache_key)
+            if cached_entry is not None and (self._clock() - cached_entry[0]) < FOLDER_META_CACHE_TTL_SECONDS:
+                return dict(cached_entry[1])
+
+            drive_cfg = self._load_drive_config()
+            chat_folders = drive_cfg.get("chat_folders")
+            if not isinstance(chat_folders, dict):
+                chat_folders = {}
+
+            cached = chat_folders.get(clean_name)
+            if isinstance(cached, dict) and cached.get("id"):
+                meta = await self._get_file_metadata(
+                    str(cached["id"]),
+                    fields="id,name,mimeType,trashed,parents,webViewLink",
+                )
+                parents = (meta or {}).get("parents") or []
+                if (
+                    meta
+                    and not meta.get("trashed")
+                    and meta.get("mimeType") == DRIVE_FOLDER_MIME
+                    and (not parents or root_folder_id in parents)
+                ):
+                    new_rec = {
+                        "id": meta["id"],
+                        "url": self._folder_url(str(meta["id"]), meta.get("webViewLink")),
+                    }
+                    if chat_folders.get(clean_name) != new_rec:
+                        chat_folders[clean_name] = new_rec
+                        drive_cfg["chat_folders"] = chat_folders
+                        self._save_drive_config(drive_cfg)
+                    self._verified_subfolders[cache_key] = (self._clock(), dict(meta))
+                    return meta
+
+            escaped_root = _drive_escape_q(root_folder_id)
+            escaped_name = _drive_escape_q(clean_name)
+            matches = await self._query_files(
+                q=(
+                    f"'{escaped_root}' in parents and name = '{escaped_name}' "
+                    f"and mimeType = '{DRIVE_FOLDER_MIME}' and trashed = false"
+                ),
                 fields="id,name,mimeType,trashed,parents,webViewLink",
             )
-            parents = (meta or {}).get("parents") or []
-            if (
-                meta
-                and not meta.get("trashed")
-                and meta.get("mimeType") == DRIVE_FOLDER_MIME
-                and (not parents or root_folder_id in parents)
-            ):
-                chat_folders[clean_name] = {
-                    "id": meta["id"],
-                    "url": self._folder_url(str(meta["id"]), meta.get("webViewLink")),
-                }
+            if matches:
+                meta = matches[0]
+            else:
+                resp = await self._drive_request(
+                    "POST",
+                    f"{GOOGLE_DRIVE_API_BASE}/files",
+                    params={"fields": "id,name,mimeType,trashed,parents,webViewLink", "supportsAllDrives": "true"},
+                    json_data={
+                        "name": clean_name,
+                        "mimeType": DRIVE_FOLDER_MIME,
+                        "parents": [root_folder_id],
+                        "appProperties": {"tg_sum_bot_chat": clean_name},
+                    },
+                    expected_statuses=(200, 201),
+                )
+                meta = resp.json()
+
+            new_rec = {
+                "id": meta["id"],
+                "url": self._folder_url(str(meta["id"]), meta.get("webViewLink")),
+            }
+            if chat_folders.get(clean_name) != new_rec:
+                chat_folders[clean_name] = new_rec
                 drive_cfg["chat_folders"] = chat_folders
                 self._save_drive_config(drive_cfg)
-                return meta
+            self._verified_subfolders[cache_key] = (self._clock(), dict(meta))
+            return meta
 
-        escaped_root = _drive_escape_q(root_folder_id)
-        escaped_name = _drive_escape_q(clean_name)
-        matches = await self._query_files(
-            q=(
-                f"'{escaped_root}' in parents and name = '{escaped_name}' "
-                f"and mimeType = '{DRIVE_FOLDER_MIME}' and trashed = false"
-            ),
-            fields="id,name,mimeType,trashed,parents,webViewLink",
-        )
-        if matches:
-            meta = matches[0]
-        else:
-            resp = await self._drive_request(
-                "POST",
-                f"{GOOGLE_DRIVE_API_BASE}/files",
-                params={"fields": "id,name,mimeType,trashed,parents,webViewLink", "supportsAllDrives": "true"},
-                json_data={
-                    "name": clean_name,
-                    "mimeType": DRIVE_FOLDER_MIME,
-                    "parents": [root_folder_id],
-                    "appProperties": {"tg_sum_bot_chat": clean_name},
-                },
-                expected_statuses=(200, 201),
-            )
-            meta = resp.json()
-
-        chat_folders[clean_name] = {
-            "id": meta["id"],
-            "url": self._folder_url(str(meta["id"]), meta.get("webViewLink")),
-        }
-        drive_cfg["chat_folders"] = chat_folders
-        self._save_drive_config(drive_cfg)
-        return meta
+    def _validate_upload_uri(self, upload_uri: str) -> str:
+        parsed = urlparse(upload_uri)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or not host:
+            raise GDriveApiError(f"Недопустимый URL сессии загрузки Google Drive: {upload_uri!r}")
+        if isinstance(self._transport, AiohttpTransport) and not (
+            host == "googleapis.com" or host.endswith(".googleapis.com")
+        ):
+            raise GDriveApiError(f"Недоверенный хост сессии загрузки Google Drive: {host!r}")
+        return upload_uri
 
     async def _upload_multipart_file(
         self,
@@ -889,7 +1113,7 @@ class GoogleDriveManager:
             metadata["parents"] = [parent_folder_id]
 
         boundary = _make_boundary()
-        content_bytes = file_path.read_bytes()
+        content_bytes = await asyncio.to_thread(file_path.read_bytes)
         meta_bytes = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
 
         body = b"".join(
@@ -905,10 +1129,11 @@ class GoogleDriveManager:
                 f"--{boundary}--\r\n".encode("ascii"),
             ]
         )
+        del content_bytes
 
         method = "PATCH" if existing_file_id else "POST"
         url = (
-            f"{GOOGLE_DRIVE_UPLOAD_BASE}/files/{existing_file_id}"
+            f"{GOOGLE_DRIVE_UPLOAD_BASE}/files/{_safe_drive_id(existing_file_id)}"
             if existing_file_id
             else f"{GOOGLE_DRIVE_UPLOAD_BASE}/files"
         )
@@ -932,14 +1157,14 @@ class GoogleDriveManager:
         parent_folder_id: str,
         existing_file_id: Optional[str],
     ) -> Dict[str, Any]:
-        total_size = file_path.stat().st_size
+        total_size = (await asyncio.to_thread(file_path.stat)).st_size
         metadata: Dict[str, Any] = {"name": file_path.name, "mimeType": MARKDOWN_MIME}
         if existing_file_id is None:
             metadata["parents"] = [parent_folder_id]
 
         method = "PATCH" if existing_file_id else "POST"
         url = (
-            f"{GOOGLE_DRIVE_UPLOAD_BASE}/files/{existing_file_id}"
+            f"{GOOGLE_DRIVE_UPLOAD_BASE}/files/{_safe_drive_id(existing_file_id)}"
             if existing_file_id
             else f"{GOOGLE_DRIVE_UPLOAD_BASE}/files"
         )
@@ -959,9 +1184,10 @@ class GoogleDriveManager:
             json_data=metadata,
             expected_statuses=(200, 201),
         )
-        upload_uri = init_resp.headers.get("location")
-        if not upload_uri:
+        raw_upload_uri = init_resp.headers.get("location")
+        if not raw_upload_uri:
             raise GDriveApiError(f"Google Drive не вернул заголовок Location для загрузки {file_path.name}.")
+        upload_uri = self._validate_upload_uri(raw_upload_uri)
 
         if total_size == 0:
             fin_resp = await self._transport.request(
@@ -974,29 +1200,56 @@ class GoogleDriveManager:
                 raise GDriveApiError(_extract_drive_error_message(fin_resp))
             return fin_resp.json()
 
+        def _read_chunk_at(pos: int, size: int) -> bytes:
+            with file_path.open("rb") as fh:
+                fh.seek(pos)
+                return fh.read(size)
+
         offset = 0
-        with file_path.open("rb") as fh:
-            while offset < total_size:
-                chunk = fh.read(RESUMABLE_CHUNK_SIZE)
-                if not chunk:
-                    break
-                end = offset + len(chunk) - 1
-                put_resp = await self._transport.request(
-                    "PUT",
-                    upload_uri,
-                    headers={
-                        "Content-Type": f"{MARKDOWN_MIME}; charset=UTF-8",
-                        "Content-Length": str(len(chunk)),
-                        "Content-Range": f"bytes {offset}-{end}/{total_size}",
-                    },
-                    data=chunk,
-                )
-                if put_resp.status in (200, 201):
-                    return put_resp.json()
-                if put_resp.status == 308:
-                    offset += len(chunk)
+        while offset < total_size:
+            chunk = await asyncio.to_thread(_read_chunk_at, offset, RESUMABLE_CHUNK_SIZE)
+            if not chunk:
+                break
+            end = offset + len(chunk) - 1
+            put_resp: Optional[HttpResponse] = None
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    put_resp = await self._transport.request(
+                        "PUT",
+                        upload_uri,
+                        headers={
+                            "Content-Type": f"{MARKDOWN_MIME}; charset=UTF-8",
+                            "Content-Length": str(len(chunk)),
+                            "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                        },
+                        data=chunk,
+                    )
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    err_desc = str(exc) or type(exc).__name__
+                    last_err = GDriveApiError(f"Сетевая ошибка загрузки чанка {file_path.name}: {err_desc}")
+                    if attempt < 2:
+                        await asyncio.sleep(1.0 * (2**attempt))
+                        continue
+                    raise last_err from exc
+                if put_resp.status in (429, 500, 502, 503, 504) and attempt < 2:
+                    last_err = GDriveApiError(_extract_drive_error_message(put_resp))
+                    await asyncio.sleep(_parse_retry_after(put_resp.headers, 1.0 * (2**attempt)))
                     continue
-                raise GDriveApiError(_extract_drive_error_message(put_resp))
+                break
+
+            assert put_resp is not None
+            if put_resp.status in (200, 201):
+                return put_resp.json()
+            if put_resp.status == 308:
+                range_hdr = put_resp.headers.get("range") or ""
+                range_match = _RANGE_HEADER_RE.search(range_hdr)
+                if range_match:
+                    offset = int(range_match.group(2)) + 1
+                else:
+                    offset += len(chunk)
+                continue
+            raise GDriveApiError(_extract_drive_error_message(put_resp))
 
         raise GDriveApiError(f"Неожиданный конец загрузки файла {file_path.name}.")
 
@@ -1005,6 +1258,7 @@ class GoogleDriveManager:
         method: str,
         path: str,
         *,
+        params: Optional[Dict[str, str]] = None,
         json_data: Optional[Dict[str, Any]] = None,
         expected_statuses: Tuple[int, ...] = (200,),
     ) -> HttpResponse:
@@ -1013,6 +1267,7 @@ class GoogleDriveManager:
             return await self._drive_request(
                 method,
                 url,
+                params=params,
                 json_data=json_data,
                 expected_statuses=expected_statuses,
             )
@@ -1025,21 +1280,25 @@ class GoogleDriveManager:
             raise
 
     async def _get_live_doc_metrics(self, doc_id: str) -> Tuple[int, int]:
-        """Возвращает (utf16_chars, words) текущего содержимого Google Документа."""
-        resp = await self._docs_request("GET", f"/documents/{doc_id}")
+        """Возвращает (utf16_chars, words) текущего содержимого Google Документа (минимальный fields + streaming)."""
+        safe_id = _safe_drive_id(doc_id)
+        resp = await self._docs_request(
+            "GET",
+            f"/documents/{safe_id}",
+            params={"fields": _DOCS_METRICS_FIELDS},
+        )
         payload = resp.json()
-        full_text, utf16_len = _extract_google_doc_text(payload)
-        word_count = len(full_text.split())
-        return utf16_len, word_count
+        return _extract_google_doc_metrics(payload)
 
     async def _append_text_to_doc(self, doc_id: str, text: str) -> None:
         """Последовательно дописывает текст в конец тела Google Документа."""
+        safe_id = _safe_drive_id(doc_id)
         for chunk in _split_text_chunks(text, GOOGLE_DOC_INSERT_CHUNK_CHARS):
             if not chunk:
                 continue
             await self._docs_request(
                 "POST",
-                f"/documents/{doc_id}:batchUpdate",
+                f"/documents/{safe_id}:batchUpdate",
                 json_data={
                     "requests": [
                         {
@@ -1054,7 +1313,7 @@ class GoogleDriveManager:
 
     @staticmethod
     def live_doc_name_for_part(username: str, part_number: int) -> str:
-        clean_name = username.lstrip("@").strip() or "chat"
+        clean_name = username.lstrip("@").strip().lower() or "chat"
         return f"{clean_name}_live" if part_number <= 1 else f"{clean_name}_live_part{part_number}"
 
     @staticmethod
@@ -1073,7 +1332,7 @@ class GoogleDriveManager:
         create_resp = await self._drive_request(
             "POST",
             f"{GOOGLE_DRIVE_API_BASE}/files",
-            params={"fields": "id, name, webViewLink"},
+            params={"fields": "id, name, webViewLink", "supportsAllDrives": "true"},
             json_data={
                 "name": doc_name,
                 "mimeType": GOOGLE_DOC_MIME,
@@ -1092,7 +1351,8 @@ class GoogleDriveManager:
             try:
                 await self._drive_request(
                     "PATCH",
-                    f"{GOOGLE_DRIVE_API_BASE}/files/{doc_id}",
+                    f"{GOOGLE_DRIVE_API_BASE}/files/{_safe_drive_id(doc_id)}",
+                    params={"supportsAllDrives": "true"},
                     json_data={"trashed": True},
                     expected_statuses=(200, 204, 404),
                 )
@@ -1122,10 +1382,10 @@ class GoogleDriveManager:
         prev_doc_name: str = "",
     ) -> GDriveLiveSyncResult:
         """Создаёт стартовый (или новый) live Google Документ в папке чата на Диске."""
-        clean_name = username.lstrip("@").strip() or "chat"
+        clean_name = username.lstrip("@").strip().lower() or "chat"
         root_meta = await self.ensure_root_folder()
         root_id = str(root_meta["id"])
-        root_name = str(root_meta.get("name") or self.cfg.GOOGLE_DRIVE_FOLDER_NAME)
+        root_name = str(root_meta.get("name") or self.config.GOOGLE_DRIVE_FOLDER_NAME)
         root_url = self._folder_url(root_id, root_meta.get("webViewLink"))
 
         chat_folder_meta = await self.ensure_chat_subfolder(root_id, clean_name)
@@ -1180,13 +1440,13 @@ class GoogleDriveManager:
         on_doc_committed: Optional[Callable[[GDriveLiveDoc, int], Any]] = None,
     ) -> GDriveLiveSyncResult:
         """Дописывает новые сообщения в активный Google Документ и ротирует его при переполнении."""
-        clean_name = username.lstrip("@").strip() or "chat"
-        char_limit = max_chars if max_chars is not None else self.cfg.GOOGLE_DOC_MAX_CHARS
-        word_limit = max_words if max_words is not None else self.cfg.GOOGLE_DOC_MAX_WORDS
+        clean_name = username.lstrip("@").strip().lower() or "chat"
+        char_limit = max_chars if max_chars is not None else self.config.GOOGLE_DOC_MAX_CHARS
+        word_limit = max_words if max_words is not None else self.config.GOOGLE_DOC_MAX_WORDS
 
         root_meta = await self.ensure_root_folder()
         root_id = str(root_meta["id"])
-        root_name = str(root_meta.get("name") or self.cfg.GOOGLE_DRIVE_FOLDER_NAME)
+        root_name = str(root_meta.get("name") or self.config.GOOGLE_DRIVE_FOLDER_NAME)
         root_url = self._folder_url(root_id, root_meta.get("webViewLink"))
 
         chat_folder_meta = await self.ensure_chat_subfolder(root_id, clean_name)
@@ -1268,26 +1528,50 @@ class GoogleDriveManager:
                 batch_chars += e_chars
                 batch_words += e_words
 
+            if not batch and just_created_empty:
+                raise GDriveApiError(
+                    f"Запись #{remaining[0].msg_id} превышает жёсткий лимит Google Docs "
+                    f"({GOOGLE_DOC_HARD_CHAR_CAP} UTF-16 символов) и не помещается даже в новый документ."
+                )
+
             if batch:
-                chunk_text = "".join(e.text for e in batch)
-                await self._append_text_to_doc(active_doc.file_id, chunk_text)
-                active_doc.doc_chars += batch_chars
-                active_doc.doc_words += batch_words
-                active_doc.added_entries += len(batch)
-                active_doc.added_chars += batch_chars
-                active_doc.added_words += batch_words
-                if active_doc.first_msg_id == 0:
-                    active_doc.first_msg_id = batch[0].msg_id
-                active_doc.last_msg_id = batch[-1].msg_id
+                # Коммитим чанками по границам записей <= GOOGLE_DOC_INSERT_CHUNK_CHARS,
+                # чтобы при обрыве на середине не дублировать уже дописанные сообщения.
+                sub_start = 0
+                while sub_start < len(batch):
+                    sub_batch: List[LiveDocEntry] = []
+                    sub_chars = 0
+                    sub_words = 0
+                    while sub_start < len(batch):
+                        ent = batch[sub_start]
+                        ec = _google_doc_char_len(ent.text)
+                        if sub_batch and (sub_chars + ec) > GOOGLE_DOC_INSERT_CHUNK_CHARS:
+                            break
+                        sub_batch.append(ent)
+                        sub_chars += ec
+                        sub_words += ent.word_count
+                        sub_start += 1
 
-                if not any(d.file_id == active_doc.file_id for d in docs_touched):
-                    docs_touched.append(active_doc)
+                    chunk_text = "".join(e.text for e in sub_batch)
+                    await self._append_text_to_doc(active_doc.file_id, chunk_text)
+                    active_doc.doc_chars += sub_chars
+                    active_doc.doc_words += sub_words
+                    active_doc.added_entries += len(sub_batch)
+                    active_doc.added_chars += sub_chars
+                    active_doc.added_words += sub_words
+                    if active_doc.first_msg_id == 0:
+                        active_doc.first_msg_id = sub_batch[0].msg_id
+                    active_doc.last_msg_id = sub_batch[-1].msg_id
 
-                last_committed_id = batch[-1].msg_id
-                total_appended += len(batch)
-                total_words += batch_words
+                    if not any(d.file_id == active_doc.file_id for d in docs_touched):
+                        docs_touched.append(active_doc)
+
+                    last_committed_id = sub_batch[-1].msg_id
+                    total_appended += len(sub_batch)
+                    total_words += sub_words
+                    await _notify_commit(active_doc, last_committed_id)
+
                 remaining = remaining[len(batch) :]
-                await _notify_commit(active_doc, last_committed_id)
 
             if remaining:
                 prev_name = active_doc.name
@@ -1361,13 +1645,12 @@ class GoogleDriveManager:
                 existing_by_name[item_name] = item
 
         uploaded: List[GDriveUploadedFile] = []
-        target_names = set()
+        active_file_ids = set()
 
         for file_path in files:
-            target_names.add(file_path.name)
             existing = existing_by_name.get(file_path.name)
             existing_id = str(existing["id"]) if existing else None
-            file_size = file_path.stat().st_size
+            file_size = (await asyncio.to_thread(file_path.stat)).st_size
 
             if file_size <= MULTIPART_THRESHOLD_BYTES:
                 meta = await self._upload_multipart_file(file_path, sub_id, existing_id)
@@ -1375,6 +1658,8 @@ class GoogleDriveManager:
                 meta = await self._upload_resumable_file(file_path, sub_id, existing_id)
 
             uploaded_id = str(meta.get("id") or existing_id or "")
+            if uploaded_id:
+                active_file_ids.add(uploaded_id)
             uploaded_url = (meta.get("webViewLink") or "").strip() or (
                 f"https://drive.google.com/file/d/{uploaded_id}/view" if uploaded_id else sub_url
             )
@@ -1388,19 +1673,20 @@ class GoogleDriveManager:
                 )
             )
 
-        # Если количество частей изменилось, переносим устаревшие .md части этого чата в корзину
+        # Переносим устаревшие и дублирующиеся .md части этого чата в корзину (по file_id, а не только по имени)
         trashed_count = 0
         for item in existing_items:
             if item.get("mimeType") == DRIVE_FOLDER_MIME:
                 continue
             fname = str(item.get("name") or "")
+            fid = str(item.get("id") or "")
             is_chat_export = fname == f"{clean_name}.md" or (
                 fname.startswith(f"{clean_name}_part") and fname.endswith(".md")
             )
-            if is_chat_export and fname not in target_names:
+            if is_chat_export and fid and fid not in active_file_ids:
                 await self._drive_request(
                     "PATCH",
-                    f"{GOOGLE_DRIVE_API_BASE}/files/{item['id']}",
+                    f"{GOOGLE_DRIVE_API_BASE}/files/{_safe_drive_id(fid)}",
                     params={"supportsAllDrives": "true"},
                     json_data={"trashed": True},
                     expected_statuses=(200,),

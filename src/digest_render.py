@@ -10,6 +10,7 @@ from src.digest_prep import PreparedSource
 TELEGRAM_MAX_POST_LEN = 3950
 MAX_CITATIONS_PER_ITEM = 4
 MAX_ITEMS_PER_SOURCE = 6
+MAX_ITEM_TEXT_CHARS = 1000
 
 _TAG_TOKEN_RE = re.compile(r"\bM(\d+)\b", re.IGNORECASE)
 _INLINE_TAG_LEAK_RE = re.compile(
@@ -71,15 +72,26 @@ def _clean_item_text(raw_text: str) -> str:
     text = _INLINE_TAG_LEAK_RE.sub("", text)
     text = re.sub(r"\s{2,}", " ", text)
     text = re.sub(r"\s+([.,;:!?])", r"\1", text)
-    return text.strip()
+    text = text.strip()
+    if len(text) > MAX_ITEM_TEXT_CHARS:
+        cut = text[: MAX_ITEM_TEXT_CHARS - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        if len(cut) < MAX_ITEM_TEXT_CHARS // 2:
+            cut = text[: MAX_ITEM_TEXT_CHARS - 1].rstrip()
+        text = cut + "…"
+    return text
 
 
 def _format_item_html(text: str) -> str:
     """Безопасно экранирует HTML и преобразует опциональный префикс **Тема:** в <b>Тема:</b>."""
+    if len(text) > MAX_ITEM_TEXT_CHARS:
+        cut = text[: MAX_ITEM_TEXT_CHARS - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        if len(cut) < MAX_ITEM_TEXT_CHARS // 2:
+            cut = text[: MAX_ITEM_TEXT_CHARS - 1].rstrip()
+        text = cut + "…"
     match = _LEADING_BOLD_PREFIX_RE.match(text)
     if match:
         prefix = html.escape(match.group(1).strip())
-        rest = html.escape(match.group(2).strip())
+        rest = html.escape(match.group(2).replace("**", "").strip())
         if rest:
             return f"<b>{prefix}</b> {rest}"
         return f"<b>{prefix}</b>"
@@ -190,8 +202,13 @@ def _format_window_header(
     except Exception:
         tz = timezone.utc
 
-    start_dt = datetime.fromtimestamp(window_start_ts, tz=tz)
-    end_dt = datetime.fromtimestamp(window_end_ts, tz=tz)
+    try:
+        start_dt = datetime.fromtimestamp(window_start_ts, tz=tz)
+        end_dt = datetime.fromtimestamp(window_end_ts, tz=tz)
+    except (OverflowError, OSError, ValueError):
+        now_dt = datetime.now(tz)
+        start_dt = now_dt
+        end_dt = now_dt
     end_mon = _RU_MONTHS_SHORT.get(end_dt.month, str(end_dt.month))
 
     if start_dt.date() == end_dt.date():
@@ -274,9 +291,9 @@ def render_digest_messages(
     else:
         footer_html = f"<i>Источников в выпуске: {len(active_sources)}.</i>"
 
-    # Готовим атомарные блоки по каналам; если один канал > max_len - 200, режем его по буллитам
+    # Готовим атомарные блоки по каналам; учитываем длину шапки, чтобы не плодить «пустую» первую часть
     rendered_blocks: List[str] = []
-    block_budget = max(800, max_len - 250)
+    block_budget = max(400, max_len - len(header_html) - 2)
 
     for src in active_sources:
         src_header, bullet_lines = _render_source_block_lines(src)
