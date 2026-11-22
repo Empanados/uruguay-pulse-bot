@@ -4037,5 +4037,27 @@ class DigestChannelTests(unittest.TestCase):
         self.assertIn('href="https://t.me/uruguays_chat/50"', out)
 
 
+        # 4. Дублирующие префиксы рубрик («Документы и законы:», «**Услуги:**») удаляются,
+        # а конкретные подтемы («**Itaú:**») и обычные фразы сохраняются
+        from src.digest_render import _strip_redundant_category_prefix
+
+        self.assertEqual(
+            _strip_redundant_category_prefix("**Документы и законы:** В чате обсуждали правила BPS."),
+            "В чате обсуждали правила BPS.",
+        )
+        self.assertEqual(
+            _strip_redundant_category_prefix("Услуги: присяжный переводчик принимает заказы."),
+            "Присяжный переводчик принимает заказы.",
+        )
+        self.assertEqual(
+            _strip_redundant_category_prefix("**Itaú:** Комиссия снижена."),
+            "**Itaú:** Комиссия снижена.",
+        )
+        self.assertEqual(
+            _strip_redundant_category_prefix("Жильё в Поситос подорожало на 5%."),
+            "Жильё в Поситос подорожало на 5%.",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

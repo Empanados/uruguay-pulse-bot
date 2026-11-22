@@ -29,6 +29,17 @@ _CATEGORY_PREFIX_HINTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("services", ("услуг", "мастер", "врач", "юрист", "переводчик", "доставк", "ремонт", "сервис")),
 )
 _SOURCE_FAMILY_SUFFIX_RE = re.compile(r"(?:_?chats?|_?channel|_?group|_?uy)$", re.IGNORECASE)
+_REDUNDANT_CATEGORY_PREFIX_RE = re.compile(
+    r"^(?:\*\*\s*)?(?:"
+    r"банки(?:\s+и\s+переводы|\s*,\s*переводы\s+и\s+налоги)?|переводы|финансы|налоги"
+    r"|документы(?:\s+и\s+законы|\s*,\s*легализация\s+и\s+законы)?|легализация(?:\s+и\s+документы)?|законы|миграция"
+    r"|жиль[её](?:\s+и\s+недвижимость)?|недвижимость|аренда"
+    r"|(?:предстоящие\s+)?(?:мероприятия|события)|мероприятие|событие|афиша"
+    r"|услуги|услуга"
+    r"|другое(?:\s+важное)?"
+    r")(?:\s*:\s*\*\*|\s*\*\*\s*:|\s*:)\s*",
+    re.IGNORECASE,
+)
 
 _TAG_TOKEN_RE = re.compile(r"\bM(\d+)\b", re.IGNORECASE)
 _INLINE_TAG_LEAK_RE = re.compile(
@@ -294,6 +305,18 @@ def _render_source_block_lines(src: VerifiedSourceDigest) -> Tuple[str, List[str
     return header, bullet_lines
 
 
+def _strip_redundant_category_prefix(text: str) -> str:
+    """Убирает дублирующий заголовок рубрики в начале буллита ('Документы и законы: ...')."""
+    if not text:
+        return ""
+    stripped = _REDUNDANT_CATEGORY_PREFIX_RE.sub("", text, count=1).strip()
+    if not stripped:
+        return text
+    if stripped[0].islower():
+        stripped = stripped[0].upper() + stripped[1:]
+    return stripped
+
+
 def _render_category_block_lines(
     category_key: str,
     entries: Sequence[Tuple[VerifiedSourceDigest, VerifiedItem]],
@@ -315,12 +338,13 @@ def _render_category_block_lines(
     merged: List[Tuple[str, List[Tuple[str, List[Tuple[int, str]]]]]] = []
     seen_index: Dict[str, int] = {}
     for src, item in ordered:
-        norm_key = re.sub(r"\s+", " ", item.text.strip().lower())
+        cleaned_text = _strip_redundant_category_prefix(item.text)
+        norm_key = re.sub(r"\s+", " ", cleaned_text.strip().lower())
         if norm_key in seen_index:
             merged[seen_index[norm_key]][1].append((src.title, item.citations))
         else:
             seen_index[norm_key] = len(merged)
-            merged.append((item.text, [(src.title, item.citations)]))
+            merged.append((cleaned_text, [(src.title, item.citations)]))
 
     bullet_lines: List[str] = []
     cite_num = 1
