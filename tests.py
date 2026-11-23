@@ -3779,6 +3779,58 @@ class DigestChannelTests(unittest.TestCase):
         self.assertIn("TimeoutError", str(ctx.exception))
         self.assertNotIn("AIzaSuperSecretKey999", str(ctx.exception))
 
+        # 5. Повторный проход по цепочке при сплошном HTTP 503 (high demand)
+        pass_calls: list[str] = []
+
+        async def fake_503_then_ok(model: str, payload: dict) -> tuple[int, str]:
+            pass_calls.append(model)
+            if len(pass_calls) <= 2:
+                return 503, '{"error": {"message": "High demand"}}'
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "sources": [
+                                                    {
+                                                        "source_key": "chan_a",
+                                                        "items": [
+                                                            {
+                                                                "text": "Новость",
+                                                                "category": "general",
+                                                                "source_ids": ["M1"],
+                                                            }
+                                                        ],
+                                                    }
+                                                ]
+                                            }
+                                        )
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                }
+            )
+
+        client_503 = GeminiDigestClient(
+            "fake-key",
+            primary_model="gemini-4-hydrogen",
+            fallback_models=["gemini-2.5-flash"],
+            max_retries=0,
+            request_fn=fake_503_then_ok,
+        )
+        client_503._chain_retry_passes = 1
+        client_503._chain_retry_delay = 0.0
+        res_503 = asyncio.run(client_503.generate_digest([_make_src("chan_a", tokens=100)]))
+        self.assertEqual(pass_calls, ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-4-hydrogen"])
+        self.assertEqual(res_503.models_used, ["gemini-4-hydrogen"])
+
     def test_digest_render_overflow_and_no_orphan_header(self) -> None:
         from src.digest_render import VerifiedItem, VerifiedSourceDigest, render_digest_messages
 

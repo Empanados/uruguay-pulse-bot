@@ -336,13 +336,21 @@ class GeminiDigestClient:
                 seen.add(m)
                 self.model_chain.append(m)
         if not self.model_chain:
-            self.model_chain = ["gemini-4-hydrogen", "gemini-flash-latest", "gemini-3.5-flash-lite"]
+            self.model_chain = [
+                "gemini-4-hydrogen",
+                "gemini-flash-latest",
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-flash",
+            ]
 
         self.primary_model = self.model_chain[0]
-        self.fallback_model = self.model_chain[-1] if len(self.model_chain) > 1 else ""
+        lite_cand = next((m for m in self.model_chain[1:] if "lite" in m.lower()), "")
+        self.fallback_model = lite_cand or (self.model_chain[-1] if len(self.model_chain) > 1 else "")
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max(0, int(max_retries))
         self._request_fn = request_fn
+        self._chain_retry_passes = 1 if request_fn is None else 0
+        self._chain_retry_delay = 10.0 if request_fn is None else 0.0
         self._session: Optional[aiohttp.ClientSession] = None
 
     async def __aenter__(self) -> "GeminiDigestClient":
@@ -595,33 +603,61 @@ class GeminiDigestClient:
         candidates = [m for m in ordered if m not in dep] + [m for m in ordered if m in dep]
 
         last_exc: Optional[DigestApiError] = None
-        for idx, model_name in enumerate(candidates):
-            has_next = idx + 1 < len(candidates)
-            try:
-                parsed, in_tok, out_tok = await self._call_model_with_retries(
-                    model_name,
-                    payload,
-                    is_last_candidate=not has_next,
-                    is_map_stage=is_map_stage,
-                )
-                return parsed, model_name, in_tok, out_tok
-            except DigestApiError as exc:
-                last_exc = exc
-                if deprioritized_models is not None and exc.status_code in (404, 429):
-                    deprioritized_models.add(model_name)
-                can_fallback = (
-                    has_next
-                    and exc.allow_fallback
-                    and (exc.status_code is None or exc.status_code in FALLBACK_TRIGGER_STATUS_CODES)
-                )
-                if not can_fallback:
-                    raise
+        total_passes = 1 + max(0, int(self._chain_retry_passes))
+        for pass_idx in range(total_passes):
+            if pass_idx > 0:
+                # Повторный проход делаем только по моделям, не отсеянным по 404/429
+                retry_cands = [m for m in ordered if m not in dep] or list(candidates)
+                candidates = retry_cands
                 logger.warning(
-                    "Модель %s недоступна (%s), переключаюсь на следующую в цепочке (%s).",
-                    model_name,
-                    exc,
-                    candidates[idx + 1],
+                    "Все модели цепочки временно перегружены (HTTP 503), жду %.0f сек перед повторным проходом (%d/%d)...",
+                    self._chain_retry_delay,
+                    pass_idx + 1,
+                    total_passes,
                 )
+                if self._chain_retry_delay > 0:
+                    await asyncio.sleep(self._chain_retry_delay)
+
+            for idx, model_name in enumerate(candidates):
+                has_next = idx + 1 < len(candidates)
+                try:
+                    parsed, in_tok, out_tok = await self._call_model_with_retries(
+                        model_name,
+                        payload,
+                        is_last_candidate=not has_next,
+                        is_map_stage=is_map_stage,
+                    )
+                    return parsed, model_name, in_tok, out_tok
+                except DigestApiError as exc:
+                    last_exc = exc
+                    if deprioritized_models is not None and exc.status_code in (404, 429):
+                        deprioritized_models.add(model_name)
+                    can_fallback = (
+                        has_next
+                        and exc.allow_fallback
+                        and (exc.status_code is None or exc.status_code in FALLBACK_TRIGGER_STATUS_CODES)
+                    )
+                    if not can_fallback:
+                        if not has_next and pass_idx + 1 < total_passes and exc.status_code in RETRYABLE_STATUS_CODES:
+                            break
+                        if len(candidates) > 1:
+                            chain_str = " → ".join(candidates)
+                            raise DigestApiError(
+                                f"{exc} (проверены модели: {chain_str})",
+                                status_code=exc.status_code,
+                                retry_after=exc.retry_after,
+                                allow_fallback=exc.allow_fallback,
+                            ) from exc
+                        raise
+                    logger.warning(
+                        "Модель %s недоступна (%s), переключаюсь на следующую в цепочке (%s).",
+                        model_name,
+                        exc,
+                        candidates[idx + 1],
+                    )
+            else:
+                break
+
         assert last_exc is not None
         raise last_exc
 
