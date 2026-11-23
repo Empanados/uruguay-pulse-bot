@@ -14,7 +14,7 @@ from src.config import is_valid_gemini_model_id
 logger = logging.getLogger(__name__)
 
 MAX_RECENT_ITEMS_PER_SOURCE = 6
-MAX_CUSTOM_INSTRUCTIONS_LEN = 1200
+MAX_CUSTOM_INSTRUCTIONS_LEN = 4000
 
 
 def _safe_int(val: Any, default: int = 0) -> int:

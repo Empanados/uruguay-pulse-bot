@@ -4233,7 +4233,15 @@ async def fsm_digest_instructions(message: Message, state: FSMContext) -> None:
     updated = digest_store.update(custom_instructions=new_instr)
     await state.clear()
     text, kb = build_digest_panel_view(updated, schedule_store.load(), chat_store.list_chats(), bot_cfg=cfg)
-    note = "✅ Дополнительные инструкции очищены." if not new_instr else "✅ Дополнительные инструкции сохранены."
+    if not new_instr:
+        note = "✅ Дополнительные инструкции очищены."
+    elif len(new_instr) > len(updated.custom_instructions):
+        note = (
+            f"⚠️ Инструкции сохранены, но сокращены до лимита "
+            f"<b>{len(updated.custom_instructions)}</b> символов (было {len(new_instr)})."
+        )
+    else:
+        note = "✅ Дополнительные инструкции сохранены."
     await send_safe_message(
         message.bot,
         message.chat.id,
