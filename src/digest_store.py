@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 MAX_RECENT_ITEMS_PER_SOURCE = 6
 MAX_CUSTOM_INSTRUCTIONS_LEN = 4000
+DEFAULT_DIGEST_MAX_MESSAGES = 2
+MIN_DIGEST_MAX_MESSAGES = 1
+MAX_DIGEST_MAX_MESSAGES = 10
+DIGEST_MAX_MESSAGES_PRESETS = (1, 2, 3, 4, 5)
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -62,6 +66,7 @@ class DigestSettings:
     target_channel_username: Optional[str] = None
     target_channel_title: Optional[str] = None
     filter_ads: bool = True
+    max_messages: int = DEFAULT_DIGEST_MAX_MESSAGES
     custom_instructions: str = ""
     model_chain: List[str] = field(default_factory=list)
     cursors: Dict[str, int] = field(default_factory=dict)
@@ -149,12 +154,16 @@ class DigestSettings:
                     seen_models.add(cleaned_m)
                     clean_models.append(cleaned_m)
 
+        raw_max_msg = _safe_int(self.max_messages, DEFAULT_DIGEST_MAX_MESSAGES)
+        clean_max_messages = max(MIN_DIGEST_MAX_MESSAGES, min(MAX_DIGEST_MAX_MESSAGES, raw_max_msg))
+
         return DigestSettings(
             enabled=bool(self.enabled and target_id is not None),
             target_channel_id=target_id,
             target_channel_username=_normalize_username(self.target_channel_username),
             target_channel_title=str(self.target_channel_title or "").strip() or None,
             filter_ads=bool(self.filter_ads),
+            max_messages=clean_max_messages,
             custom_instructions=instructions,
             model_chain=clean_models[:10],
             cursors=clean_cursors,
@@ -177,6 +186,7 @@ def _clone_settings(settings: DigestSettings) -> DigestSettings:
         target_channel_username=data["target_channel_username"],
         target_channel_title=data["target_channel_title"],
         filter_ads=bool(data["filter_ads"]),
+        max_messages=int(data.get("max_messages", DEFAULT_DIGEST_MAX_MESSAGES)),
         custom_instructions=str(data["custom_instructions"]),
         model_chain=list(data.get("model_chain") or []),
         cursors=dict(data["cursors"]),
@@ -248,6 +258,7 @@ class DigestStore:
                 target_channel_username=raw.get("target_channel_username"),
                 target_channel_title=raw.get("target_channel_title"),
                 filter_ads=bool(raw.get("filter_ads", True)),
+                max_messages=_safe_int(raw.get("max_messages"), DEFAULT_DIGEST_MAX_MESSAGES),
                 custom_instructions=str(raw.get("custom_instructions") or ""),
                 model_chain=raw.get("model_chain") if isinstance(raw.get("model_chain"), list) else [],
                 cursors=raw.get("cursors") if isinstance(raw.get("cursors"), dict) else {},
@@ -331,6 +342,7 @@ class DigestStore:
         *,
         enabled: Optional[bool] = None,
         filter_ads: Optional[bool] = None,
+        max_messages: Optional[int] = None,
         custom_instructions: Optional[str] = None,
     ) -> DigestSettings:
         with self._lock:
@@ -341,6 +353,11 @@ class DigestStore:
                 current.enabled = bool(enabled)
             if filter_ads is not None:
                 current.filter_ads = bool(filter_ads)
+            if max_messages is not None:
+                current.max_messages = max(
+                    MIN_DIGEST_MAX_MESSAGES,
+                    min(MAX_DIGEST_MAX_MESSAGES, _safe_int(max_messages, DEFAULT_DIGEST_MAX_MESSAGES)),
+                )
             if custom_instructions is not None:
                 current.custom_instructions = str(custom_instructions).strip()[:MAX_CUSTOM_INSTRUCTIONS_LEN]
             return self.save(current)

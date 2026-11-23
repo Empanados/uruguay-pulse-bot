@@ -3075,7 +3075,9 @@ class DigestChannelTests(unittest.TestCase):
         )
         self.assertGreaterEqual(len(parts), 2)
         joined = "\n".join(parts)
-        self.assertIn("Пульс Уругвая · Сводки", joined)
+        self.assertIn("Сводка за ", joined)
+        self.assertNotIn("Пульс Уругвая · Сводки", joined)
+        self.assertNotIn("в остальных без значимых обновлений", joined)
         self.assertIn("Канал A &lt;Новости&gt;", joined)
         self.assertIn("&lt;5%&gt;", joined)
         self.assertIn("<b>Экономика:</b>", joined)
@@ -3268,7 +3270,8 @@ class DigestChannelTests(unittest.TestCase):
             # В канал -100555444 ушёл дайджест со ссылкой на пост #11
             channel_msgs = [txt for cid, txt in sent_messages if cid == -100555444]
             self.assertEqual(len(channel_msgs), 1)
-            self.assertIn("Пульс Уругвая · Сводки", channel_msgs[0])
+            self.assertIn("Сводка за ", channel_msgs[0])
+            self.assertNotIn("Пульс Уругвая · Сводки", channel_msgs[0])
             self.assertIn('href="https://t.me/uruguays/11"', channel_msgs[0])
 
             # Владельцу (111) пришёл объединённый отчёт с подробным блоком о дайджесте
@@ -4463,6 +4466,25 @@ class DigestChannelTests(unittest.TestCase):
             self.assertEqual(prep_synced.window_end_ts, now_ts)
             self.assertEqual(prep_synced.window_start_ts, now_ts - 8 * 3600)
             self.assertEqual([m.msg_id for m in prep_synced.sources[0].messages], [12, 13])
+
+            # 3. Лимит количества сообщений сводки (по умолчанию 2), кнопка в UI и системный промпт
+            from src.digest_llm import build_digest_system_instruction
+
+            self.assertEqual(dcfg.max_messages, 2)
+            sys_prompt = build_digest_system_instruction(max_messages=3)
+            self.assertIn("максимум в 3 Telegram-сообщения", sys_prompt)
+            outcome_quiet = bot.DigestRunOutcome(
+                status="ok",
+                summary="ok",
+                active_sources=5,
+                total_public_sources=52,
+                total_items=10,
+                model_used="gemini-4-hydrogen",
+                input_tokens=100,
+                output_tokens=50,
+            )
+            stats_html = bot._format_digest_stats_lines(outcome_quiet)
+            self.assertIn("В выпуске <b>5 из 52</b> источников <i>(в остальных без значимых обновлений)</i>", stats_html)
 
 
 if __name__ == "__main__":

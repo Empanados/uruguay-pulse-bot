@@ -272,13 +272,11 @@ def _format_window_header(
             f"{end_dt.day} {end_mon} {end_dt.strftime('%H:%M')}"
         )
 
-    title_safe = html.escape((channel_title or "Сводка").strip())
     lines: List[str] = []
     if dry_run:
         lines.append("🧪 <b>ТЕСТОВЫЙ ДАЙДЖЕСТ</b> <i>(только в личку, в канал не отправлено)</i>")
         lines.append("")
-    lines.append(f"📰 <b>{title_safe}</b>")
-    lines.append(f"🕒 <i>{html.escape(period_str)}</i>")
+    lines.append(f"🕒 <b>Сводка за {html.escape(period_str)}</b>")
     return "\n".join(lines)
 
 
@@ -564,6 +562,7 @@ def render_digest_messages(
     channel_title: Optional[str] = None,
     dry_run: bool = False,
     max_len: int = TELEGRAM_MAX_POST_LEN,
+    max_messages: Optional[int] = None,
     group_by_topic: bool = True,
     dedup_clusters: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[str]:
@@ -585,15 +584,6 @@ def render_digest_messages(
         channel_title=channel_title,
         dry_run=dry_run,
     )
-
-    quiet_count = max(0, int(total_public_sources) - len(active_sources))
-    if quiet_count > 0:
-        footer_html = (
-            f"<i>В выпуске {len(active_sources)} из {total_public_sources} источников "
-            f"(в остальных без значимых обновлений).</i>"
-        )
-    else:
-        footer_html = f"<i>Источников в выпуске: {len(active_sources)}.</i>"
 
     # Готовим атомарные блоки (по рубрикам или по каналам); учитываем длину шапки, чтобы не плодить «пустую» первую часть
     rendered_blocks: List[str] = []
@@ -663,12 +653,11 @@ def render_digest_messages(
             current_parts.append(block)
             current_len += sep_len + len(block)
 
-    if current_len + 2 + len(footer_html) <= max_len:
-        current_parts.append(footer_html)
+    if current_parts:
         messages.append("\n\n".join(current_parts))
-    else:
-        messages.append("\n\n".join(current_parts))
-        messages.append(footer_html)
+
+    if max_messages is not None and int(max_messages) >= 1 and len(messages) > int(max_messages):
+        messages = messages[: int(max_messages)]
 
     # Если вышло несколько частей, добавим аккуратную нумерацию продолжениям
     if len(messages) > 1:

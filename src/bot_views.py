@@ -746,6 +746,7 @@ def build_digest_panel_view(
         f"• Общее расписание: {sched_line}",
         f"• Публичных источников: <b>{len(public_sources)}</b>"
         + (f" <i>(приватных исключено: {private_count})</i>" if private_count else ""),
+        f"• Лимит объёма сводки: <b>до {dcfg.max_messages} сообщ.</b>",
         f"• Фильтр рекламы: <b>{ads_line}</b>",
     ]
     if dcfg.custom_instructions:
@@ -801,6 +802,14 @@ def build_digest_panel_view(
                 text=f"🚫 Реклама: {'скрывать' if dcfg.filter_ads else 'показывать'}",
                 callback_data="digest:toggle_ads",
             ),
+            InlineKeyboardButton(
+                text=f"📏 Лимит: {dcfg.max_messages} сообщ.",
+                callback_data="digest:cycle_max_msg",
+            ),
+        ]
+    )
+    rows.append(
+        [
             InlineKeyboardButton(text="✏️ Инструкции", callback_data="digest:set_instructions"),
         ]
     )

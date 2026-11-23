@@ -90,7 +90,7 @@ from src.config import BotConfig, config as default_config
 from src.digest_llm import DigestApiError, DigestNotConfiguredError, GeminiDigestClient
 from src.digest_prep import prepare_public_digest_input
 from src.digest_render import build_dedup_prompt_items, render_digest_messages, verify_digest_sources
-from src.digest_store import DigestSettings, DigestStore
+from src.digest_store import DIGEST_MAX_MESSAGES_PRESETS, DigestSettings, DigestStore
 from src.gdrive_client import (
     GDocsApiDisabledError,
     GDriveApiError,
@@ -863,8 +863,16 @@ def _format_digest_stats_lines(
         if tok_total > 0 or outcome.model_used or fallback_model
         else ""
     )
+    quiet_count = max(0, int(outcome.total_public_sources) - int(outcome.active_sources))
+    if quiet_count > 0:
+        sources_line = (
+            f"• В выпуске <b>{outcome.active_sources} из {outcome.total_public_sources}</b> источников "
+            f"<i>(в остальных без значимых обновлений)</i>"
+        )
+    else:
+        sources_line = f"• Источников в выпуске: <b>{outcome.active_sources}/{outcome.total_public_sources}</b>"
     return (
-        f"• Источников в выпуске: <b>{outcome.active_sources}/{outcome.total_public_sources}</b>\n"
+        f"{sources_line}\n"
         f"• Тезисов: <b>{outcome.total_items}</b>{dropped_note}{model_line}{tok_line}"
     )
 
@@ -1025,6 +1033,7 @@ async def perform_digest_generation(
         gen = await client.generate_digest(
             prepared.sources,
             custom_instructions=dcfg.custom_instructions,
+            max_messages=dcfg.max_messages,
             inter_batch_delay_seconds=13.0 if owns_client else 0.0,
         )
         verified = verify_digest_sources(gen.raw_sources, prepared.sources)
@@ -1071,6 +1080,7 @@ async def perform_digest_generation(
         timezone_name=scfg.timezone,
         channel_title=dcfg.target_channel_title or "Пульс Уругвая · Сводки",
         dry_run=dry_run,
+        max_messages=dcfg.max_messages,
         dedup_clusters=dedup_clusters,
     )
 
@@ -4024,6 +4034,24 @@ async def cb_digest_toggle_ads(callback: CallbackQuery) -> None:
     if callback.message:
         await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
     await callback.answer("Фильтр рекламы включён" if updated.filter_ads else "Фильтр рекламы выключен")
+
+
+@router.callback_query(F.data == "digest:cycle_max_msg")
+async def cb_digest_cycle_max_messages(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = digest_store.load()
+    presets = list(DIGEST_MAX_MESSAGES_PRESETS)
+    try:
+        idx = presets.index(current.max_messages)
+        next_val = presets[(idx + 1) % len(presets)]
+    except ValueError:
+        next_val = presets[0]
+    updated = digest_store.update(max_messages=next_val)
+    if callback.message:
+        await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer(f"Лимит объёма сводки: до {updated.max_messages} сообщ.")
 
 
 @router.callback_query(F.data.startswith("digest:set_sched:"))

@@ -149,7 +149,14 @@ class DigestGenerationResult:
         return ", ".join(seen)
 
 
-def build_digest_system_instruction(custom_instructions: str = "") -> str:
+def build_digest_system_instruction(
+    custom_instructions: str = "",
+    *,
+    max_messages: int = 2,
+) -> str:
+    safe_max_msg = max(1, min(10, int(max_messages or 2)))
+    approx_chars = safe_max_msg * 3600
+    msg_word = "сообщение" if safe_max_msg == 1 else ("сообщения" if safe_max_msg in (2, 3, 4) else "сообщений")
     base = (
         "Ты — строгий, точный редактор новостного и аналитического дайджеста Telegram-каналов и чатов "
         "(в стиле Google NotebookLM: строго по источникам, без домыслов и воды).\n\n"
@@ -169,8 +176,10 @@ def build_digest_system_instruction(custom_instructions: str = "") -> str:
         "4. ОБЯЗАТЕЛЬНЫЕ ЦИТАТЫ (source_ids): каждый пункт в items ОБЯЗАН содержать от 1 до 4 точных тегов "
         "сообщений (например, [\"M3\", \"M7\"]) из блока ИМЕННО ЭТОГО source_key. Запрещено выдумывать теги "
         "или брать теги из другого источника. Не вставляй сами теги [M3] внутрь поля text.\n"
-        "5. ПЛОТНОСТЬ, РУБРИКИ И СТРУКТУРА: для каждого источника сформируй от 1 до 5 (максимум 6) самых значимых пунктов. "
-        "Каждый пункт — 1–2 (максимум 3) информативных предложения с конкретикой (цифры, цены, места, даты, сроки). "
+        "5. ПЛОТНОСТЬ, ЛИМИТ ОБЪЁМА, РУБРИКИ И СТРУКТУРА: итоговая сводка со всех источников должна уместиться "
+        f"максимум в {safe_max_msg} Telegram-{msg_word} (суммарный объём всего выпуска — не более ~{approx_chars} символов). "
+        "Поэтому пиши ёмко и без воды: отбирай только действительно значимые новости, обсуждения, мероприятия и услуги "
+        "(1–4 самых важных пункта на активный источник, по 1–2 информативных предложения с конкретикой: цифры, цены, места, даты, сроки). "
         "НЕ начинай текст пункта с названия рубрики (не пиши «Документы и законы:», «Банки и переводы:», «Жильё:», "
         "«Мероприятие:», «Услуги:»), так как рубрика уже выводится отдельным заголовком; начинай сразу с сути "
         "или короткого конкретного субъекта (например, «**Itaú:** ...», «**Выборы BPS:** ...»).\n"
@@ -843,6 +852,7 @@ class GeminiDigestClient:
         sources: Sequence[PreparedSource],
         *,
         custom_instructions: str = "",
+        max_messages: int = 2,
         inter_batch_delay_seconds: float = 0.0,
     ) -> DigestGenerationResult:
         """Генерирует структурированное саммари по всем переданным публичным источникам."""
@@ -851,7 +861,10 @@ class GeminiDigestClient:
             return result
 
         batches = pack_sources_into_batches(sources)
-        sys_instruction = build_digest_system_instruction(custom_instructions)
+        sys_instruction = build_digest_system_instruction(
+            custom_instructions,
+            max_messages=max_messages,
+        )
         deprioritized_models: Set[str] = set()
         last_call_ts_ref: List[float] = [0.0]
 
