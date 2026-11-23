@@ -313,7 +313,7 @@ class GeminiDigestClient:
         self,
         api_key: str,
         *,
-        primary_model: str = "gemini-flash-latest",
+        primary_model: str = "gemini-4-hydrogen",
         fallback_model: str = "gemini-3.5-flash-lite",
         fallback_models: Optional[Sequence[str]] = None,
         timeout_seconds: float = 90.0,
@@ -336,7 +336,7 @@ class GeminiDigestClient:
                 seen.add(m)
                 self.model_chain.append(m)
         if not self.model_chain:
-            self.model_chain = ["gemini-flash-latest", "gemini-3.5-flash-lite"]
+            self.model_chain = ["gemini-4-hydrogen", "gemini-flash-latest", "gemini-3.5-flash-lite"]
 
         self.primary_model = self.model_chain[0]
         self.fallback_model = self.model_chain[-1] if len(self.model_chain) > 1 else ""

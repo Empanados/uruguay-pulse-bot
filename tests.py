@@ -3333,6 +3333,7 @@ class DigestChannelTests(unittest.TestCase):
                 [
                     {"id": "gemini-2.5-flash"},
                     {"id": "gemini-3.5-flash"},
+                    {"id": "gemini-4-hydrogen"},
                     {"id": "gemini-3.8-flash"},
                     {"id": "gemini-flash-latest"},
                     {"id": "gemini-3.7-flash"},
@@ -3342,6 +3343,7 @@ class DigestChannelTests(unittest.TestCase):
             self.assertEqual(
                 [m["id"] for m in sorted_models],
                 [
+                    "gemini-4-hydrogen",
                     "gemini-flash-latest",
                     "gemini-3.8-flash",
                     "gemini-3.7-flash",
@@ -3496,11 +3498,11 @@ class DigestChannelTests(unittest.TestCase):
                     "super-webhook-secret",
                 ):
                     self.assertNotIn(secret, rendered)
-                # GEMINI_MODEL из окружения игнорируется, по умолчанию используется gemini-flash-latest
-                self.assertEqual(cfg_obj.DIGEST_MODEL, "gemini-flash-latest")
+                # GEMINI_MODEL из окружения игнорируется, по умолчанию используется gemini-4-hydrogen
+                self.assertEqual(cfg_obj.DIGEST_MODEL, "gemini-4-hydrogen")
                 self.assertEqual(
                     cfg_obj.get_digest_model_chain()[:2],
-                    ["gemini-flash-latest", "gemini-3.5-flash-lite"],
+                    ["gemini-4-hydrogen", "gemini-3.5-flash-lite"],
                 )
 
             # env_file=None не подхватывает локальный .env файл

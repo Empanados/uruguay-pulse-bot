@@ -1456,12 +1456,12 @@ def build_batch_sync_report_parts(
 
 
 def _sort_gemini_models(models: List[Dict[str, str]]) -> List[Dict[str, str]]:
-    """Сортирует модели Gemini: сначала актуальные flash, внутри — более новые версии сверху."""
+    """Сортирует модели Gemini: сначала актуальные flash / gemini-4-hydrogen, внутри — более новые версии сверху."""
     def _key(item: Dict[str, str]) -> tuple[int, int, int, int, int, str]:
         mid = str(item.get("id") or "").lower()
-        if "flash" in mid and "lite" not in mid and "omni" not in mid:
+        if ("flash" in mid and "lite" not in mid and "omni" not in mid) or "hydrogen" in mid:
             tier = 0
-        elif "pro" in mid and "omni" not in mid:
+        elif ("pro" in mid and "omni" not in mid) or any(t in mid for t in ("neon", "argon", "carbon")):
             tier = 1
         elif "omni" in mid:
             tier = 2
@@ -1470,12 +1470,12 @@ def _sort_gemini_models(models: List[Dict[str, str]]) -> List[Dict[str, str]]:
         else:
             tier = 4
 
-        is_latest = 0 if mid.endswith("-latest") else 1
+        is_top_entry = 0 if (mid == "gemini-4-hydrogen" or mid.endswith("-latest")) else 1
         m = _GEMINI_VERSION_RE.search(mid)
         major = int(m.group(1)) if m else 0
         minor = int(m.group(2)) if (m and m.group(2) is not None) else 0
         is_preview = 1 if "preview" in mid else 0
-        return (tier, is_latest, -major, -minor, is_preview, mid)
+        return (tier, is_top_entry, -major, -minor, is_preview, mid)
 
     return sorted(models, key=_key)
 
