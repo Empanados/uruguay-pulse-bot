@@ -2902,6 +2902,7 @@ async def cb_download_chat(callback: CallbackQuery) -> None:
                 notify_chat_ids=[callback.message.chat.id],
                 trigger_label="🔄 Ручная синхронизация всех чатов",
                 interactive_chat_id=callback.message.chat.id,
+                run_digest=False,
             ),
             "ручная синхронизация всех чатов",
             notify_bot=callback.message.bot,

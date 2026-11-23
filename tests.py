@@ -2113,6 +2113,32 @@ class MultiChatAddRemoveTests(unittest.TestCase):
             self.assertFalse(any(cb_data.startswith("dl:") and cb_data != "dl:__all__" for _, cb_data in edited_btns))
             self.assertNotIn("menu:download", [cb_data for _, cb_data in edited_btns])
 
+            batch_calls = []
+
+            async def fake_batch_sync(*args, **kwargs):
+                batch_calls.append((args, kwargs))
+                return "ok", "done"
+
+            async def _run_dl_all() -> None:
+                cb_dl = SimpleNamespace(
+                    from_user=SimpleNamespace(id=111),
+                    data="dl:__all__",
+                    message=SimpleNamespace(chat=SimpleNamespace(id=111), bot=SimpleNamespace()),
+                    answer=fake_cb_answer,
+                )
+                with (
+                    patch.object(bot, "is_user_allowed", return_value=True),
+                    patch.object(bot, "is_sync_busy", return_value=False),
+                    patch.object(bot, "perform_batch_sync", side_effect=fake_batch_sync),
+                ):
+                    await bot.cb_download_chat(cb_dl)
+                    if bot._active_sync_task is not None:
+                        await bot._active_sync_task
+
+            asyncio.run(_run_dl_all())
+            self.assertEqual(len(batch_calls), 1)
+            self.assertIs(batch_calls[0][1].get("run_digest"), False)
+
 
 class ResourceOptimizationTests(unittest.TestCase):
     def test_archive_pruning_header_read_and_incremental_totals(self) -> None:
