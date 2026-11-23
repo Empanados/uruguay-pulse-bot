@@ -212,6 +212,46 @@ def _build_source_prompt_block(
     return "\n".join(lines).strip()
 
 
+_TAIL_UNIXTIME_RE = re.compile(r'"date_unixtime"\s*:\s*"?(\d{9,11})"?')
+_TAIL_ISO_DATE_RE = re.compile(r'"date"\s*:\s*"([^"]{10,40})"')
+
+
+def _peek_archive_latest_unixtime(archive_path: Path, tail_bytes: int = 16384) -> int:
+    """
+    Быстро (за O(1) памяти, читая только хвост файла) извлекает unix-время последнего
+    сообщения в JSON-архиве чата.
+    """
+    try:
+        size = archive_path.stat().st_size
+        if size <= 0:
+            return 0
+        with archive_path.open("rb") as f:
+            if size > tail_bytes:
+                f.seek(size - tail_bytes)
+            chunk = f.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return 0
+
+    ts_matches = _TAIL_UNIXTIME_RE.findall(chunk)
+    if ts_matches:
+        try:
+            return max(int(x) for x in ts_matches)
+        except ValueError:
+            pass
+
+    iso_matches = _TAIL_ISO_DATE_RE.findall(chunk)
+    best_ts = 0
+    for raw_date in iso_matches:
+        try:
+            dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            best_ts = max(best_ts, int(dt.timestamp()))
+        except ValueError:
+            continue
+    return best_ts
+
+
 def prepare_public_digest_input(
     *,
     chat_store: ChatListStore,
@@ -224,13 +264,39 @@ def prepare_public_digest_input(
     """
     Собирает срез новых сообщений по всем публичным чатам/каналам из списка бота,
     исключая приватные чаты и сам целевой канал-дайджест.
+    При dry_run=True отсчитывает период lookback_hours назад от самого свежего доступного сообщения
+    в локальных архивах (чтобы режим «без синхронизации» анализировал полный период от последней выгрузки).
     """
     ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_ts = int(ref_utc.timestamp())
-    cutoff_ts = now_ts - max(1, int(lookback_hours)) * 3600
-
     resolved_archive_dir = Path(archive_dir).resolve()
     all_entries = chat_store.list_chats()
+
+    anchor_end_ts = now_ts
+    if dry_run:
+        latest_available_ts = 0
+        for entry in all_entries:
+            raw_uname = str(entry.get("username") or "").strip()
+            if not raw_uname:
+                continue
+            try:
+                uname = clean_chat_reference(raw_uname)
+            except ValueError:
+                continue
+            if is_private_chat_entry(entry) or is_private_chat_key(uname):
+                continue
+            if digest_settings.matches_target_channel(username=uname, chat_id=entry.get("chat_id")):
+                continue
+            arch_path = (Path(archive_dir) / f"{uname}.json").resolve()
+            if arch_path.is_relative_to(resolved_archive_dir) and arch_path.exists():
+                ts = _peek_archive_latest_unixtime(arch_path)
+                if ts > latest_available_ts:
+                    latest_available_ts = ts
+        if latest_available_ts > 0:
+            anchor_end_ts = latest_available_ts
+
+    cutoff_ts = anchor_end_ts - max(1, int(lookback_hours)) * 3600
+
     sources: List[PreparedSource] = []
     skipped_empty: List[str] = []
     cursors_for_empty: Dict[str, int] = {}
@@ -441,7 +507,7 @@ def prepare_public_digest_input(
                 kept_messages=len(indexed_messages),
                 max_msg_id=max_window_id,
                 min_unixtime=min_ts or cutoff_ts,
-                max_unixtime=max_ts or now_ts,
+                max_unixtime=max_ts or anchor_end_ts,
                 index_map=index_map,
                 messages=indexed_messages,
                 formatted_block=formatted_block,
@@ -465,7 +531,7 @@ def prepare_public_digest_input(
         skipped_empty_sources=skipped_empty,
         skipped_private_count=skipped_private,
         window_start_ts=effective_start_ts,
-        window_end_ts=now_ts,
+        window_end_ts=anchor_end_ts,
         cursors_for_empty=cursors_for_empty,
     )
 

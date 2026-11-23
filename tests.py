@@ -4344,6 +4344,88 @@ class DigestChannelTests(unittest.TestCase):
             asyncio.run(resolve_chat_entity(client, "external_two"))
         self.assertEqual(username_calls, ["external_one"])
 
+    def test_dry_run_anchors_period_to_latest_available_message(self) -> None:
+        from src.chat_downloader import save_chat_archive_atomic
+        from src.chat_store import ChatListStore
+        from src.digest_prep import prepare_public_digest_input
+        from src.digest_store import DigestSettings
+
+        now_dt = datetime(2026, 11, 23, 14, 0, tzinfo=timezone.utc)
+        now_ts = int(now_dt.timestamp())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            archive_dir = storage / "chats"
+            archive_dir.mkdir(parents=True)
+            seed = Path(tmp) / "chats.txt"
+            seed.write_text("", encoding="utf-8")
+
+            cs = ChatListStore(storage / "chats_list.json", archive_dir, seed)
+            cs.add_chats(["@uy_news"])
+
+            # Сценарий 1: последняя синхронизация была 4 часа назад (t = now - 4h),
+            # а утреннее сообщение этого 8-часового окна было за 7 часов до той синхронизации (t = now - 11h).
+            # В режиме dry_run («без синхронизации») окно 8ч должно отсчитываться от последнего доступного
+            # сообщения (now - 4h), захватывая оба сообщения (от now - 12h до now - 4h)!
+            t_last_sync_msg = now_ts - 4 * 3600
+            t_earlier_in_window = now_ts - 11 * 3600
+            t_too_old = now_ts - 15 * 3600
+
+            save_chat_archive_atomic(
+                archive_path=archive_dir / "uy_news.json",
+                chat_id=101,
+                chat_title="Новости Уругвая",
+                chat_type="public_channel",
+                username="uy_news",
+                last_message_id=12,
+                messages=[
+                    {"id": 10, "date_unixtime": str(t_too_old), "text": "Слишком старая новость за пределами 8ч"},
+                    {"id": 11, "date_unixtime": str(t_earlier_in_window), "text": "Утренняя новость внутри 8ч от последней синхронизации"},
+                    {"id": 12, "date_unixtime": str(t_last_sync_msg), "text": "Последняя скачанная новость 4 часа назад"},
+                ],
+            )
+
+            dcfg = DigestSettings(enabled=True, target_channel_id=-100999)
+            prep_nosync = prepare_public_digest_input(
+                chat_store=cs,
+                archive_dir=archive_dir,
+                digest_settings=dcfg,
+                lookback_hours=8,
+                dry_run=True,
+                now_utc=now_dt,
+            )
+            self.assertEqual(prep_nosync.window_end_ts, t_last_sync_msg)
+            self.assertEqual(prep_nosync.window_start_ts, t_last_sync_msg - 8 * 3600)
+            self.assertEqual([m.msg_id for m in prep_nosync.sources[0].messages], [11, 12])
+
+            # Сценарий 2: прошла свежая синхронизация и появилось новое сообщение в now_ts ->
+            # окно 8ч сдвигается к новому сообщению (now - 8h .. now), поэтому #11 (now - 11h) выходит из окна.
+            save_chat_archive_atomic(
+                archive_path=archive_dir / "uy_news.json",
+                chat_id=101,
+                chat_title="Новости Уругвая",
+                chat_type="public_channel",
+                username="uy_news",
+                last_message_id=13,
+                messages=[
+                    {"id": 10, "date_unixtime": str(t_too_old), "text": "Слишком старая новость"},
+                    {"id": 11, "date_unixtime": str(t_earlier_in_window), "text": "Утренняя новость"},
+                    {"id": 12, "date_unixtime": str(t_last_sync_msg), "text": "Новость 4 часа назад"},
+                    {"id": 13, "date_unixtime": str(now_ts), "text": "Только что синхронизированная свежая новость"},
+                ],
+            )
+            prep_synced = prepare_public_digest_input(
+                chat_store=cs,
+                archive_dir=archive_dir,
+                digest_settings=dcfg,
+                lookback_hours=8,
+                dry_run=True,
+                now_utc=now_dt,
+            )
+            self.assertEqual(prep_synced.window_end_ts, now_ts)
+            self.assertEqual(prep_synced.window_start_ts, now_ts - 8 * 3600)
+            self.assertEqual([m.msg_id for m in prep_synced.sources[0].messages], [12, 13])
+
 
 if __name__ == "__main__":
     unittest.main()
