@@ -3229,6 +3229,7 @@ async def cb_sched_run_now(callback: CallbackQuery) -> None:
             notify_chat_ids=[callback.message.chat.id],
             trigger_label="🚀 Внеплановая выгрузка всех чатов",
             interactive_chat_id=callback.message.chat.id,
+            run_digest=False,
         ),
         "внеплановая выгрузка всех чатов",
         notify_bot=callback.message.bot,

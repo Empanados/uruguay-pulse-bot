@@ -173,7 +173,6 @@ class BotConfig:
 
         raw_digest_model = (
             os.getenv("DIGEST_MODEL", "").strip()
-            or os.getenv("GEMINI_MODEL", "").strip()
             or DEFAULT_DIGEST_MODEL
         )
         if not is_valid_gemini_model_id(raw_digest_model):

@@ -3480,7 +3480,7 @@ class DigestChannelTests(unittest.TestCase):
                     "GEMINI_API_KEY": "AIzaSecretKey789",
                     "GOOGLE_CLIENT_SECRET": "GOCSPX-secret",
                     "WEBHOOK_SECRET": "super-webhook-secret",
-                    "GEMINI_MODEL": "gemini-3.7-flash",
+                    "GEMINI_MODEL": "gemini-3.8-flash",
                     "DIGEST_FALLBACK_MODEL": "gemini-3.5-flash-lite",
                     "STORAGE_DIR": tmp,
                 },
@@ -3496,10 +3496,11 @@ class DigestChannelTests(unittest.TestCase):
                     "super-webhook-secret",
                 ):
                     self.assertNotIn(secret, rendered)
-                self.assertEqual(cfg_obj.DIGEST_MODEL, "gemini-3.7-flash")
+                # GEMINI_MODEL из окружения игнорируется, по умолчанию используется gemini-flash-latest
+                self.assertEqual(cfg_obj.DIGEST_MODEL, "gemini-flash-latest")
                 self.assertEqual(
                     cfg_obj.get_digest_model_chain()[:2],
-                    ["gemini-3.7-flash", "gemini-3.5-flash-lite"],
+                    ["gemini-flash-latest", "gemini-3.5-flash-lite"],
                 )
 
             # env_file=None не подхватывает локальный .env файл

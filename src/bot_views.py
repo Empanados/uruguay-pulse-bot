@@ -644,7 +644,6 @@ def build_schedule_panel_view(settings: ScheduleSettings) -> tuple[str, InlineKe
                 InlineKeyboardButton(text=times_btn_label, callback_data="sched:times_menu"),
             ],
             [InlineKeyboardButton(text="🌍 Часовой пояс", callback_data="sched:tz_menu")],
-            [InlineKeyboardButton(text="🚀 Запустить все чаты сейчас", callback_data="sched:run_now")],
             [
                 InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
                 InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
@@ -805,18 +804,19 @@ def build_digest_panel_view(
             InlineKeyboardButton(text="✏️ Инструкции", callback_data="digest:set_instructions"),
         ]
     )
-    rows.append([InlineKeyboardButton(text="🤖 Модели Gemini (цепочка / проверка)", callback_data="digest:models")])
-    if not scfg.enabled or scfg.interval_hours != bot_cfg.DIGEST_DEFAULT_HOURS:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"⏰ Включить расписание раз в {bot_cfg.DIGEST_DEFAULT_HOURS} ч",
-                    callback_data=f"digest:set_sched:{bot_cfg.DIGEST_DEFAULT_HOURS}",
-                )
-            ]
+    if not scfg.enabled:
+        sched_btn = InlineKeyboardButton(
+            text=f"⏰ Вкл. раз в {bot_cfg.DIGEST_DEFAULT_HOURS} ч",
+            callback_data=f"digest:set_sched:{bot_cfg.DIGEST_DEFAULT_HOURS}",
         )
     else:
-        rows.append([InlineKeyboardButton(text="⏰ Настроить расписание", callback_data="menu:schedule")])
+        sched_btn = InlineKeyboardButton(text="⏰ Расписание", callback_data="menu:schedule")
+    rows.append(
+        [
+            InlineKeyboardButton(text="🤖 Модели Gemini", callback_data="digest:models"),
+            sched_btn,
+        ]
+    )
 
     rows.append(
         [
