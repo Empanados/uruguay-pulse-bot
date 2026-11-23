@@ -340,7 +340,7 @@ class GeminiDigestClient:
                 "gemini-4-hydrogen",
                 "gemini-flash-latest",
                 "gemini-3.5-flash-lite",
-                "gemini-2.5-flash",
+                "gemini-3.1-flash-lite",
             ]
 
         self.primary_model = self.model_chain[0]
@@ -603,6 +603,7 @@ class GeminiDigestClient:
         candidates = [m for m in ordered if m not in dep] + [m for m in ordered if m in dep]
 
         last_exc: Optional[DigestApiError] = None
+        last_retryable_exc: Optional[DigestApiError] = None
         total_passes = 1 + max(0, int(self._chain_retry_passes))
         for pass_idx in range(total_passes):
             if pass_idx > 0:
@@ -610,7 +611,7 @@ class GeminiDigestClient:
                 retry_cands = [m for m in ordered if m not in dep] or list(candidates)
                 candidates = retry_cands
                 logger.warning(
-                    "Все модели цепочки временно перегружены (HTTP 503), жду %.0f сек перед повторным проходом (%d/%d)...",
+                    "Все доступные модели цепочки временно перегружены (HTTP 503), жду %.0f сек перед повторным проходом (%d/%d)...",
                     self._chain_retry_delay,
                     pass_idx + 1,
                     total_passes,
@@ -618,6 +619,7 @@ class GeminiDigestClient:
                 if self._chain_retry_delay > 0:
                     await asyncio.sleep(self._chain_retry_delay)
 
+            saw_retryable_in_pass = False
             for idx, model_name in enumerate(candidates):
                 has_next = idx + 1 < len(candidates)
                 try:
@@ -630,6 +632,9 @@ class GeminiDigestClient:
                     return parsed, model_name, in_tok, out_tok
                 except DigestApiError as exc:
                     last_exc = exc
+                    if exc.status_code in RETRYABLE_STATUS_CODES:
+                        saw_retryable_in_pass = True
+                        last_retryable_exc = exc
                     if deprioritized_models is not None and exc.status_code in (404, 429):
                         deprioritized_models.add(model_name)
                     can_fallback = (
@@ -638,16 +643,28 @@ class GeminiDigestClient:
                         and (exc.status_code is None or exc.status_code in FALLBACK_TRIGGER_STATUS_CODES)
                     )
                     if not can_fallback:
-                        if not has_next and pass_idx + 1 < total_passes and exc.status_code in RETRYABLE_STATUS_CODES:
+                        # Если последняя модель упала (даже с 404/429), но в проходе были 503 и остались живые модели — идём на второй проход
+                        has_retryable_candidates = any(m not in dep for m in ordered)
+                        if (
+                            not has_next
+                            and pass_idx + 1 < total_passes
+                            and saw_retryable_in_pass
+                            and has_retryable_candidates
+                        ):
                             break
-                        if len(candidates) > 1:
-                            chain_str = " → ".join(candidates)
+                        report_exc = (
+                            last_retryable_exc
+                            if (last_retryable_exc is not None and exc.status_code == 404 and len(ordered) > 1)
+                            else exc
+                        )
+                        if len(ordered) > 1:
+                            chain_str = " → ".join(ordered)
                             raise DigestApiError(
-                                f"{exc} (проверены модели: {chain_str})",
-                                status_code=exc.status_code,
-                                retry_after=exc.retry_after,
-                                allow_fallback=exc.allow_fallback,
-                            ) from exc
+                                f"{report_exc} (проверены модели: {chain_str})",
+                                status_code=report_exc.status_code,
+                                retry_after=report_exc.retry_after,
+                                allow_fallback=report_exc.allow_fallback,
+                            ) from report_exc
                         raise
                     logger.warning(
                         "Модель %s недоступна (%s), переключаюсь на следующую в цепочке (%s).",
