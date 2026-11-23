@@ -453,6 +453,7 @@ def save_chat_archive_atomic(
     *,
     pruned_up_to_id: int = 0,
     pruned_messages_count: int = 0,
+    access_hash: Optional[int] = None,
 ) -> None:
     """Atomically writes the structured chat JSON archive to disk in compact format."""
     archive_path.parent.mkdir(parents=True, exist_ok=True)
@@ -467,6 +468,8 @@ def save_chat_archive_atomic(
         "last_message_id": int(last_message_id),
         "total_messages": total_messages,
     }
+    if access_hash is not None:
+        payload["access_hash"] = int(access_hash)
     if pruned_up_to_id > 0:
         payload["pruned_up_to_id"] = int(pruned_up_to_id)
     if pruned_messages_count > 0:
@@ -557,6 +560,8 @@ def prune_chat_archive(
         if isinstance(raw_topics, dict)
         else None
     )
+    raw_access_hash = meta.get("access_hash")
+    saved_access_hash = int(raw_access_hash) if raw_access_hash is not None else None
     save_chat_archive_atomic(
         archive_path=archive_path,
         chat_id=int(meta.get("id") or 0),
@@ -568,6 +573,7 @@ def prune_chat_archive(
         topics=topics_map,
         pruned_up_to_id=max(prev_pruned_up_to, max_pruned_id),
         pruned_messages_count=prev_pruned_count + pruned_now,
+        access_hash=saved_access_hash,
     )
     return True
 
@@ -657,18 +663,141 @@ def _entity_matches_private_kind(entity: Any, kind: str) -> bool:
     return False
 
 
+async def _lookup_entity_in_client_dialogs(
+    client: Any,
+    *,
+    username: Optional[str] = None,
+    raw_id: Optional[int] = None,
+    private_kind: Optional[str] = None,
+) -> Optional[Any]:
+    """
+    Однократно за сессию клиента прогревает кэш диалогов через iter_dialogs()/get_dialogs()
+    и ищет сущность по @username или ID без вызова лимитируемого contacts.ResolveUsernameRequest.
+    """
+    by_uname: Optional[Dict[str, Any]] = getattr(client, "_cached_dialogs_by_uname", None)
+    by_id: Optional[List[Any]] = getattr(client, "_cached_dialog_entities", None)
+    if by_uname is None or by_id is None:
+        by_uname = {}
+        by_id = []
+        try:
+            if hasattr(client, "iter_dialogs"):
+                async for dialog in client.iter_dialogs():
+                    ent = getattr(dialog, "entity", None)
+                    if ent is None:
+                        continue
+                    by_id.append(ent)
+                    u = getattr(ent, "username", None)
+                    if isinstance(u, str) and u.strip():
+                        by_uname[u.strip().lower()] = ent
+            elif hasattr(client, "get_dialogs"):
+                dialogs = await client.get_dialogs()
+                for dialog in dialogs or []:
+                    ent = getattr(dialog, "entity", None)
+                    if ent is None:
+                        continue
+                    by_id.append(ent)
+                    u = getattr(ent, "username", None)
+                    if isinstance(u, str) and u.strip():
+                        by_uname[u.strip().lower()] = ent
+        except Exception:
+            pass
+        try:
+            setattr(client, "_cached_dialogs_by_uname", by_uname)
+            setattr(client, "_cached_dialog_entities", by_id)
+        except Exception:
+            pass
+
+    if username:
+        found = by_uname.get(username.lstrip("@").strip().lower())
+        if found is not None:
+            return found
+
+    if raw_id is not None:
+        for ent in by_id:
+            ent_id = getattr(ent, "id", None)
+            if ent_id is not None and int(ent_id) == int(raw_id):
+                if private_kind is None or _entity_matches_private_kind(ent, private_kind):
+                    return ent
+    return None
+
+
 async def resolve_chat_entity(
     client: Any,
     target: str,
     access_hash: Optional[int] = None,
+    chat_id: Optional[int] = None,
 ) -> Any:
     """
     Резолвит Telethon entity по публичному @username или ключу приватного чата (priv_c_/priv_g_/priv_u_).
-    Для приватных чатов с чистой StringSession автоматически прогревает кэш через iter_dialogs().
+    Чтобы не упираться в жёсткий суточный лимит Telegram на contacts.ResolveUsernameRequest (~200 запросов/сутки),
+    сначала использует сохранённые (chat_id, access_hash) через InputPeerChannel и кэш диалогов аккаунта.
     """
+    from telethon.errors import FloodWaitError
+
     parsed = parse_private_chat_key(target)
     if parsed is None:
-        return await client.get_entity(target)
+        # 1. Быстрый путь без ResolveUsernameRequest: если уже известны chat_id и access_hash
+        if chat_id is not None and access_hash is not None and int(chat_id) > 0:
+            try:
+                from telethon.tl.types import InputPeerChannel
+
+                peer = InputPeerChannel(int(chat_id), int(access_hash))
+                ent = await client.get_entity(peer)
+                ent_uname = getattr(ent, "username", None)
+                ent_title = getattr(ent, "title", None)
+                if (
+                    ent is not None
+                    and getattr(ent, "id", None) is not None
+                    and (ent_uname is None or isinstance(ent_uname, str))
+                    and (ent_title is None or isinstance(ent_title, str))
+                ):
+                    return ent
+            except Exception:
+                pass
+
+        # 2. Проверяем кэш диалогов аккаунта (один запрос GetDialogs вместо десятков ResolveUsernameRequest)
+        if hasattr(client, "iter_dialogs") or hasattr(client, "get_dialogs"):
+            from_dialogs = await _lookup_entity_in_client_dialogs(
+                client, username=target, raw_id=chat_id
+            )
+            if from_dialogs is not None:
+                return from_dialogs
+
+        cached_flood: Optional[Exception] = getattr(client, "_resolve_username_flood_exc", None)
+        if cached_flood is not None:
+            raise cached_flood
+
+        # 3. Плавный троттлинг между вызовами ResolveUsernameRequest в реальной сессии Telethon
+        if type(client).__module__.startswith("telethon"):
+            last_resolve_ts = float(getattr(client, "_last_resolve_username_ts", 0.0) or 0.0)
+            if last_resolve_ts > 0:
+                elapsed = time.monotonic() - last_resolve_ts
+                if elapsed < 0.85:
+                    await asyncio.sleep(0.85 - elapsed)
+            try:
+                setattr(client, "_last_resolve_username_ts", time.monotonic())
+            except Exception:
+                pass
+
+        try:
+            return await client.get_entity(target)
+        except FloodWaitError as e:
+            from_dialogs = await _lookup_entity_in_client_dialogs(
+                client, username=target, raw_id=chat_id
+            )
+            if from_dialogs is not None:
+                return from_dialogs
+            wait_sec = int(getattr(e, "seconds", 0) or 0)
+            if 0 < wait_sec <= 30:
+                logger.warning(f"⏳ Короткий FloodWait на резолве @{target}: жду {wait_sec + 1} сек...")
+                await asyncio.sleep(wait_sec + 1)
+                return await client.get_entity(target)
+            if wait_sec > 30:
+                try:
+                    setattr(client, "_resolve_username_flood_exc", e)
+                except Exception:
+                    pass
+            raise
 
     kind, raw_id = parsed
     candidates: List[Any] = []
@@ -695,23 +824,11 @@ async def resolve_chat_entity(
             continue
 
     # Прогреваем кэш диалогов (StringSession не хранит entity cache между перезапусками).
-    if hasattr(client, "iter_dialogs"):
-        async for dialog in client.iter_dialogs():
-            ent = getattr(dialog, "entity", None)
-            if ent is None:
-                continue
-            ent_id = getattr(ent, "id", None)
-            if ent_id is not None and int(ent_id) == raw_id and _entity_matches_private_kind(ent, kind):
-                return ent
-    elif hasattr(client, "get_dialogs"):
-        dialogs = await client.get_dialogs()
-        for dialog in dialogs or []:
-            ent = getattr(dialog, "entity", None)
-            if ent is None:
-                continue
-            ent_id = getattr(ent, "id", None)
-            if ent_id is not None and int(ent_id) == raw_id and _entity_matches_private_kind(ent, kind):
-                return ent
+    from_dialogs = await _lookup_entity_in_client_dialogs(
+        client, raw_id=raw_id, private_kind=kind
+    )
+    if from_dialogs is not None:
+        return from_dialogs
 
     raise ValueError(
         f"Приватный чат {target} не найден в диалогах подключённого Telegram-аккаунта. "
@@ -728,6 +845,7 @@ async def sync_single_chat(
     also_md: bool = False,
     progress_callback: Optional[Callable[[int, int], Any]] = None,
     access_hash: Optional[int] = None,
+    chat_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Incrementally downloads text messages for a single public or private chat/channel.
@@ -758,7 +876,18 @@ async def sync_single_chat(
     topics_dirty = False
 
     is_private = is_private_chat_key(normalized_target)
-    entity = await resolve_chat_entity(client, normalized_target, access_hash=access_hash)
+    effective_chat_id = chat_id if chat_id is not None else (int(archive_meta.get("id") or 0) or None)
+    effective_access_hash = (
+        access_hash
+        if access_hash is not None
+        else (int(archive_meta["access_hash"]) if archive_meta.get("access_hash") is not None else None)
+    )
+    entity = await resolve_chat_entity(
+        client,
+        normalized_target,
+        access_hash=effective_access_hash,
+        chat_id=effective_chat_id,
+    )
     canonical_username = normalized_target.lower() if is_private else (getattr(entity, "username", None) or normalized_target)
     chat_title = getattr(entity, "title", None) or (
         " ".join(p for p in (getattr(entity, "first_name", None), getattr(entity, "last_name", None)) if p).strip()
@@ -767,6 +896,8 @@ async def sync_single_chat(
     chat_id = int(entity.id)
     chat_type = _detect_chat_type(entity)
     resolved_access_hash = getattr(entity, "access_hash", None)
+    if resolved_access_hash is None and effective_access_hash is not None:
+        resolved_access_hash = effective_access_hash
 
     mode_label = f"дозагрузка (min_id > {min_id})" if min_id > 0 else "полная первичная выгрузка"
     log_ref = f"🔒 {chat_title} [{canonical_username}]" if is_private else f"@{canonical_username} ({chat_title})"
@@ -791,6 +922,7 @@ async def sync_single_chat(
             topics_map if topics_map else None,
             pruned_up_to_id=pruned_up_to_id,
             pruned_messages_count=pruned_messages_count,
+            access_hash=int(resolved_access_hash) if resolved_access_hash is not None else None,
         )
 
     iter_kwargs: Dict[str, Any] = {"min_id": min_id, "reverse": True}

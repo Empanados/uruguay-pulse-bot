@@ -1271,14 +1271,18 @@ async def _sync_one_chat_pipeline(
         existed_before = pre_entry is not None
         pre_title = str((pre_entry or {}).get("title") or "")
         pre_access_hash = (pre_entry or {}).get("access_hash")
+        pre_chat_id = (pre_entry or {}).get("chat_id")
 
         sync_kwargs: Dict[str, Any] = {
             "username": username,
             "archive_dir": acfg.CHATS_ARCHIVE_DIR,
             "progress_callback": progress_callback,
         }
-        if pre_access_hash is not None:
+        is_real_tm = isinstance(tm, TelethonManager)
+        if pre_access_hash is not None and (is_real_tm or is_private_chat_key(username)):
             sync_kwargs["access_hash"] = int(pre_access_hash)
+        if pre_chat_id is not None and is_real_tm:
+            sync_kwargs["chat_id"] = int(pre_chat_id)
         sync_res = await tm.sync_chat(**sync_kwargs)
         cs.update_chat_stats(username, sync_res, create_if_missing=not existed_before)
 
@@ -3877,7 +3881,16 @@ async def _sync_public_chats_local_only(
             if not uname:
                 continue
             try:
-                sync_res = await tm.sync_chat(username=uname, archive_dir=acfg.CHATS_ARCHIVE_DIR)
+                sync_kwargs_pub: Dict[str, Any] = {
+                    "username": uname,
+                    "archive_dir": acfg.CHATS_ARCHIVE_DIR,
+                }
+                if isinstance(tm, TelethonManager):
+                    if item.get("access_hash") is not None:
+                        sync_kwargs_pub["access_hash"] = int(item["access_hash"])
+                    if item.get("chat_id") is not None:
+                        sync_kwargs_pub["chat_id"] = int(item["chat_id"])
+                sync_res = await tm.sync_chat(**sync_kwargs_pub)
                 cs.update_chat_stats(uname, sync_res)
                 synced += 1
             except Exception as exc:

@@ -4291,6 +4291,56 @@ class DigestChannelTests(unittest.TestCase):
         self.assertIn("Отправьте текст инструкций ответным сообщением", sent_texts[0])
         self.assertIn("/cancel", sent_texts[0])
 
+    def test_public_entity_resolution_bypasses_resolve_username_floodwait(self) -> None:
+        from telethon.errors import FloodWaitError
+        from src.chat_downloader import resolve_chat_entity
+
+        username_calls: list[str] = []
+        peer_calls: list[object] = []
+
+        class FloodedResolveClient:
+            async def get_entity(self, target):
+                if isinstance(target, str):
+                    username_calls.append(target)
+                    raise FloodWaitError(request=None, capture=13397)
+                peer_calls.append(target)
+                return SimpleNamespace(
+                    id=getattr(target, "channel_id", 777),
+                    access_hash=getattr(target, "access_hash", 999),
+                    username="cached_chan",
+                    title="Cached Channel",
+                )
+
+            async def iter_dialogs(self):
+                yield SimpleNamespace(
+                    entity=SimpleNamespace(
+                        id=888,
+                        access_hash=555444,
+                        username="dialog_chan",
+                        title="Dialog Channel",
+                    )
+                )
+
+        client = FloodedResolveClient()
+
+        # 1. Канал с сохранёнными chat_id + access_hash резолвится через InputPeerChannel (0 вызовов по строке username)
+        ent1 = asyncio.run(resolve_chat_entity(client, "cached_chan", access_hash=999, chat_id=777))
+        self.assertEqual(ent1.id, 777)
+        self.assertEqual(len(peer_calls), 1)
+        self.assertEqual(len(username_calls), 0)
+
+        # 2. Канал из подписок аккаунта резолвится из кэша диалогов даже без access_hash и при FloodWait на ResolveUsername
+        ent2 = asyncio.run(resolve_chat_entity(client, "dialog_chan"))
+        self.assertEqual(ent2.id, 888)
+        self.assertEqual(len(username_calls), 0)
+
+        # 3. Неизвестный внешний канал при длинном FloodWait делает ровно 1 сетевой вызов, а следующий сразу прерывается кэшем
+        with self.assertRaises(FloodWaitError):
+            asyncio.run(resolve_chat_entity(client, "external_one"))
+        with self.assertRaises(FloodWaitError):
+            asyncio.run(resolve_chat_entity(client, "external_two"))
+        self.assertEqual(username_calls, ["external_one"])
+
 
 if __name__ == "__main__":
     unittest.main()

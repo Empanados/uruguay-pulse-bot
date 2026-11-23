@@ -305,6 +305,7 @@ class TelethonManager:
         limit: Optional[int] = None,
         progress_callback: Optional[Callable[[int, int], Any]] = None,
         access_hash: Optional[int] = None,
+        chat_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         self._require_credentials()
         session_str, _ = self.get_session_string()
@@ -323,6 +324,7 @@ class TelethonManager:
                 limit=limit,
                 progress_callback=progress_callback,
                 access_hash=access_hash,
+                chat_id=chat_id,
             )
 
         async with self._op_lock:
@@ -340,6 +342,7 @@ class TelethonManager:
                     limit=limit,
                     progress_callback=progress_callback,
                     access_hash=access_hash,
+                    chat_id=chat_id,
                 )
             finally:
                 try:
