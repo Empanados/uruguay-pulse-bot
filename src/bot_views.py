@@ -333,6 +333,48 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def build_chat_added_keyboard(
+    chats: List[Dict],
+    *,
+    added_username: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    """Клавиатура после добавления чата: предлагает добавить ещё чат или остановить первичную синхронизацию."""
+    rows: List[List[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="➕ Добавить публичный", callback_data="menu:add"),
+            InlineKeyboardButton(text="🔒 Добавить приватный", callback_data="menu:add_private"),
+        ]
+    ]
+    if added_username:
+        clean_u = added_username.lstrip("@").strip().lower()
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🛑 Остановить синхронизацию",
+                    callback_data=f"sync_stop:{clean_u}",
+                )
+            ]
+        )
+    if chats:
+        rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
+
+    chats_label = f"💬 Чаты ({len(chats)})" if chats else "💬 Чаты"
+    rows.append(
+        [
+            InlineKeyboardButton(text=chats_label, callback_data="menu:chats"),
+            InlineKeyboardButton(text="📰 Дайджест", callback_data="menu:digest"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:refresh"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+
 def build_gdrive_panel_view(
     status: GDriveStatus,
     *,

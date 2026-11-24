@@ -70,6 +70,7 @@ from src.bot_views import (
     build_download_keyboard,
     build_gdrive_guide_view as _views_build_gdrive_guide_view,
     build_gdrive_panel_view as _views_build_gdrive_panel_view,
+    build_chat_added_keyboard,
     build_main_menu_keyboard,
     build_private_search_results_keyboard,
     build_remove_keyboard,
@@ -155,6 +156,8 @@ _last_auth_phones: Dict[int, str] = {}
 _sync_pipeline_lock = asyncio.Lock()
 _active_sync_task: Optional[asyncio.Task] = None
 _active_sync_label: str = ""
+_active_sync_usernames: Set[str] = set()
+_sync_status_messages: Dict[str, Message] = {}
 
 
 def _get_auth_ui_lock(user_id: int) -> asyncio.Lock:
@@ -716,6 +719,7 @@ def _make_sync_progress_callbacks(
     status_message: Optional[Message],
     label_safe: str,
     prefix_label: str = "",
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> tuple[Callable[[int, int], Awaitable[None]], Callable[[str, int, int], Awaitable[None]]]:
     """Создаёт колбэки прогресса и этапов выгрузки для одиночной и пакетной синхронизации."""
     last_edit_ts = 0.0
@@ -732,6 +736,7 @@ def _make_sync_progress_callbacks(
             status_message,
             f"{lead} <b>{label_safe}</b>...\n"
             f"Просмотрено: {scanned:,} | Новых текстовых: {new_msgs:,}".replace(",", " "),
+            reply_markup=reply_markup,
         )
 
     async def on_stage(stage: str, file_count: int, total_words: int) -> None:
@@ -743,28 +748,28 @@ def _make_sync_progress_callbacks(
                 if head
                 else f"📝 Формирую стартовые <code>.md</code> для Google NotebookLM (<b>{label_safe}</b>)..."
             )
-            await _safe_edit_text(status_message, text)
+            await _safe_edit_text(status_message, text, reply_markup=reply_markup)
         elif stage == "upload":
             text = (
                 f"{head}загружаю на Google Диск (<b>{label_safe}</b>: {file_count} .md файл., {total_words:,} слов)...".replace(",", " ")
                 if head
                 else f"☁️ Загружаю на Google Диск (<b>{label_safe}</b>: {file_count} .md файл., {total_words:,} слов)...".replace(",", " ")
             )
-            await _safe_edit_text(status_message, text)
+            await _safe_edit_text(status_message, text, reply_markup=reply_markup)
         elif stage == "live_init":
             text = (
                 f"{head}создаю live Google Документ (<b>{label_safe}</b>)..."
                 if head
                 else f"📄 Создаю live Google Документ для автообновлений (<b>{label_safe}</b>)..."
             )
-            await _safe_edit_text(status_message, text)
+            await _safe_edit_text(status_message, text, reply_markup=reply_markup)
         elif stage == "live_append":
             text = (
                 f"{head}дописываю в Google Документ (<b>{label_safe}</b>: +{file_count} сообщ., {total_words:,} слов)...".replace(",", " ")
                 if head
                 else f"📄 Дописываю в Google Документ (<b>{label_safe}</b>: +{file_count} сообщ., {total_words:,} слов)...".replace(",", " ")
             )
-            await _safe_edit_text(status_message, text)
+            await _safe_edit_text(status_message, text, reply_markup=reply_markup)
 
     return on_progress, on_stage
 
@@ -1084,6 +1089,7 @@ async def perform_digest_generation(
                 dedup_clusters, _dedup_model, d_in, d_out = await client.deduplicate_items(
                     dedup_input,
                     max_messages=dcfg.max_messages,
+                    custom_instructions=dcfg.custom_instructions,
                     global_recent_items=dcfg.global_recent_items,
                     inter_batch_delay_seconds=inter_delay,
                 )
@@ -1659,14 +1665,36 @@ async def perform_single_download(
             await send_safe_message(bot, tg_chat_id, err_text, reply_markup=kb)
         return False
 
+    clean_target = username.lstrip("@").strip().lower()
+    _active_sync_usernames.add(clean_target)
+
+    stop_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🛑 Остановить синхронизацию",
+                    callback_data=f"sync_stop:{clean_target}",
+                )
+            ]
+        ]
+    )
+
     if status_message is None:
         status_message = await send_safe_message(
             bot,
             tg_chat_id,
             f"⏳ Синхронизирую <b>{label_safe}</b> (только текст, без медиа)...",
+            reply_markup=stop_kb,
         )
 
-    on_progress, on_stage = _make_sync_progress_callbacks(status_message, label_safe)
+    if status_message is not None:
+        _sync_status_messages[clean_target] = status_message
+
+    on_progress, on_stage = _make_sync_progress_callbacks(
+        status_message,
+        label_safe,
+        reply_markup=stop_kb,
+    )
 
     try:
         async with _sync_pipeline_lock:
@@ -1679,7 +1707,17 @@ async def perform_single_download(
                 active_chat_store=active_chat_store,
                 active_cfg=active_cfg,
             )
+    except asyncio.CancelledError:
+        logger.info("Синхронизация @%s была отменена.", clean_target)
+        if status_message is not None:
+            try:
+                await status_message.delete()
+            except Exception:
+                pass
+        raise
     finally:
+        _active_sync_usernames.discard(clean_target)
+        _sync_status_messages.pop(clean_target, None)
         close_gm = getattr(gm, "close", None)
         if callable(close_gm):
             try:
@@ -1973,11 +2011,12 @@ async def _finish_add_chat(
         summary_parts.append(f"⚠️ Пропущены некорректные ({len(errors)}): {err_items}.")
 
     prefix = "\n".join(summary_parts)
+    added_target = added[0] if len(added) == 1 else None
     await send_safe_message(
         bot,
         tg_chat_id,
         f"{prefix}\n\n{build_main_menu_text(chats, tm, gdrive=gm)}",
-        reply_markup=build_main_menu_keyboard(chats),
+        reply_markup=build_chat_added_keyboard(chats, added_username=added_target),
     )
 
     if added:
@@ -2716,10 +2755,11 @@ async def cb_private_pick(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.message:
         return
 
+    added_target = str(entry.get("username") or "")
     await _safe_edit_text(
         callback.message,
         f"{added_notice}\n\n{build_main_menu_text(chats, telethon_mgr)}",
-        reply_markup=build_main_menu_keyboard(chats),
+        reply_markup=build_chat_added_keyboard(chats, added_username=added_target),
     )
 
     if (
@@ -2990,6 +3030,85 @@ async def cb_download_chat(callback: CallbackQuery) -> None:
         await _safe_callback_answer(callback, "Другая выгрузка уже выполняется, подождите.", show_alert=True)
         return
     await _safe_callback_answer(callback, "Запускаю синхронизацию...")
+
+
+@router.callback_query(F.data.startswith("sync_stop:"))
+async def cb_sync_stop(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    raw_target = (callback.data or "").split("sync_stop:", 1)[1].strip()
+    try:
+        target = clean_chat_reference(raw_target) if raw_target else ""
+    except ValueError:
+        target = raw_target.lstrip("@").strip().lower()
+
+    if not target:
+        await callback.answer("Некорректный идентификатор чата.", show_alert=True)
+        return
+
+    # 1. Если активна фоновая задача синхронизации этого чата — отменяем её
+    global _active_sync_task
+    if target in _active_sync_usernames:
+        if _active_sync_task is not None and not _active_sync_task.done():
+            _active_sync_task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(_active_sync_task), timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+        _active_sync_usernames.discard(target)
+
+    # 2. Получаем метаданные до удаления
+    existing_entry = chat_store.get_chat(target)
+    label = (
+        _format_chat_label(target, existing_entry.get("title") if existing_entry else None)
+        if existing_entry
+        else f"@{target}"
+    )
+    live_doc_id = str(existing_entry.get("live_doc_id") or "") if existing_entry else None
+
+    # 3. Удаляем чат из списка и локальный json-архив
+    username, removed = chat_store.remove_chat(target, delete_archive=True)
+
+    # 4. Удаляем локальные .md файлы экспорта
+    for md_file in cfg.EXPORTS_DIR.glob(f"{target}*.md"):
+        try:
+            md_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # 5. Удаляем артефакты на Google Диске (папку чата и live Google Doc)
+    try:
+        await gdrive_mgr.delete_chat_artifacts(target, live_doc_id=live_doc_id)
+    except Exception as drive_err:
+        logger.warning("Ошибка удаления артефактов @%s на Google Диске: %s", target, drive_err)
+
+    # 6. Очищаем курсоры дайджеста
+    try:
+        digest_store.prune_removed_sources(c["username"] for c in chat_store.list_chats())
+    except Exception:
+        pass
+
+    # 7. Если было отдельное status_message — удаляем его
+    status_msg = _sync_status_messages.pop(target, None)
+    if status_msg is not None and callback.message and status_msg.message_id != callback.message.message_id:
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+    chats = chat_store.list_chats()
+    notice = (
+        f"🛑 <b>Синхронизация остановлена.</b>\n"
+        f"Чат <b>{html.escape(label)}</b> удалён из списка, все связанные файлы полностью очищены.\n\n"
+        f"{build_main_menu_text(chats, telethon_mgr, gdrive=gdrive_mgr)}"
+    )
+    if callback.message:
+        await _safe_edit_text(callback.message, notice, reply_markup=build_main_menu_keyboard(chats))
+    else:
+        await send_safe_message(callback.bot, callback.from_user.id, notice, reply_markup=build_main_menu_keyboard(chats))
+    await callback.answer("Синхронизация остановлена, чат и файлы удалены", show_alert=True)
 
 
 @router.callback_query(F.data == "menu:gdrive")

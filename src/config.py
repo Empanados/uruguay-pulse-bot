@@ -267,10 +267,9 @@ class BotConfig:
         candidates: List[str] = []
         if custom_chain:
             candidates.extend(custom_chain)
-        else:
-            candidates.append(self.DIGEST_MODEL)
-            candidates.extend(self.DIGEST_FALLBACK_MODELS)
-            candidates.append(self.DIGEST_FALLBACK_MODEL)
+        candidates.append(self.DIGEST_MODEL)
+        candidates.extend(self.DIGEST_FALLBACK_MODELS)
+        candidates.append(self.DIGEST_FALLBACK_MODEL)
         seen = set()
         chain: List[str] = []
         for m in candidates:

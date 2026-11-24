@@ -1703,3 +1703,53 @@ class GoogleDriveManager:
             files=uploaded,
             trashed_stale_count=trashed_count,
         )
+
+    async def delete_chat_artifacts(self, username: str, *, live_doc_id: Optional[str] = None) -> bool:
+        """
+        Переносит в корзину Google Drive папку чата и связанный Google Doc при отмене добавления чата.
+        Возвращает True, если хотя бы один объект был перемещён в корзину.
+        """
+        clean_name = username.lstrip("@").strip().lower()
+        if not self.has_authorized_token():
+            return False
+
+        trashed_any = False
+        if live_doc_id:
+            try:
+                await self._drive_request(
+                    "PATCH",
+                    f"{GOOGLE_DRIVE_API_BASE}/files/{_safe_drive_id(live_doc_id)}",
+                    params={"supportsAllDrives": "true"},
+                    json_data={"trashed": True},
+                    expected_statuses=(200, 204, 404),
+                )
+                trashed_any = True
+            except Exception as e:
+                logger.warning("Не удалось удалить Google Документ %s чата @%s: %s", live_doc_id, clean_name, e)
+
+        drive_cfg = self._load_drive_config()
+        chat_folders = drive_cfg.get("chat_folders")
+        if isinstance(chat_folders, dict) and clean_name in chat_folders:
+            folder_rec = chat_folders.get(clean_name)
+            folder_id = str(folder_rec.get("id") or "") if isinstance(folder_rec, dict) else ""
+            if folder_id:
+                try:
+                    await self._drive_request(
+                        "PATCH",
+                        f"{GOOGLE_DRIVE_API_BASE}/files/{_safe_drive_id(folder_id)}",
+                        params={"supportsAllDrives": "true"},
+                        json_data={"trashed": True},
+                        expected_statuses=(200, 204, 404),
+                    )
+                    trashed_any = True
+                except Exception as e:
+                    logger.warning("Не удалось удалить папку чата @%s на Google Диске: %s", clean_name, e)
+            chat_folders.pop(clean_name, None)
+            drive_cfg["chat_folders"] = chat_folders
+            self._save_drive_config(drive_cfg)
+
+        self._verified_subfolders = {
+            k: v for k, v in self._verified_subfolders.items() if not k.endswith(f":{clean_name}")
+        }
+        return trashed_any
+

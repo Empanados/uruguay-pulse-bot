@@ -4677,6 +4677,152 @@ class DigestChannelTests(unittest.TestCase):
             )
             self.assertEqual(committed.global_recent_items, ["Тема 1", "Тема 2", "Тема 3"])
 
+    def test_chat_added_keyboard_and_sync_stop_flow(self) -> None:
+        """Тест кнопок добавления нового чата и остановки первичной синхронизации."""
+        from src.bot_views import build_chat_added_keyboard
+        from src.config import BotConfig
+        from src.gdrive_client import GoogleDriveManager
+
+        def _make_local_cfg(tmp: str) -> BotConfig:
+            storage = Path(tmp) / "storage"
+            return BotConfig(
+                TELEGRAM_BOT_TOKEN="tok:123",
+                ALLOWED_USER_IDS=[111],
+                GOOGLE_CLIENT_ID="gid.apps.googleusercontent.com",
+                GOOGLE_CLIENT_SECRET="gsecret",
+                GOOGLE_DRIVE_FOLDER_NAME="tg-sum-bot",
+                BOT_TIMEZONE="America/Montevideo",
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=Path(tmp) / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule_settings.json",
+            )
+
+        # 1. Проверяем структуру клавиатуры
+        kb = build_chat_added_keyboard([{"username": "test_chat", "title": "Test Chat"}], added_username="new_chat")
+        all_buttons = [btn for row in kb.inline_keyboard for btn in row]
+        button_texts = [btn.text for btn in all_buttons]
+        callbacks = [btn.callback_data for btn in all_buttons]
+
+        self.assertIn("➕ Добавить публичный", button_texts)
+        self.assertIn("🔒 Добавить приватный", button_texts)
+        self.assertIn("🛑 Остановить синхронизацию", button_texts)
+        self.assertIn("menu:add", callbacks)
+        self.assertIn("menu:add_private", callbacks)
+        self.assertIn("sync_stop:new_chat", callbacks)
+
+        # 2. Проверяем delete_chat_artifacts на GoogleDriveManager
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_local = _make_local_cfg(tmp)
+            cfg_local.ensure_dirs()
+            cfg_local.GDRIVE_TOKEN_PATH.write_text(json.dumps({"refresh_token": "fake_rt"}))
+            cfg_file = cfg_local.GDRIVE_CONFIG_PATH
+            cfg_file.write_text(json.dumps({
+                "authorized": True,
+                "token_info": {"access_token": "fake", "expires_at": 9999999999},
+                "chat_folders": {
+                    "test_stop": {"id": "f_123", "name": "test_stop"}
+                }
+            }))
+            requests_log = []
+
+            async def fake_drive_req(method, url, **kwargs):
+                requests_log.append((method, url, kwargs.get("json_data")))
+                return {"id": "ok", "trashed": True}
+
+            gm = GoogleDriveManager(cfg_local)
+            gm._drive_request = fake_drive_req
+
+            res = asyncio.run(gm.delete_chat_artifacts("test_stop", live_doc_id="doc_456"))
+            self.assertTrue(res)
+            # Должно быть 2 PATCH-запроса с trashed: True
+            self.assertEqual(len(requests_log), 2)
+            self.assertIn("files/doc_456", requests_log[0][1])
+            self.assertEqual(requests_log[0][2], {"trashed": True})
+            self.assertIn("files/f_123", requests_log[1][1])
+            self.assertEqual(requests_log[1][2], {"trashed": True})
+
+            # Папка удалена из gdrive_config.json
+            reloaded = json.loads(cfg_file.read_text())
+            self.assertNotIn("test_stop", reloaded.get("chat_folders", {}))
+
+    def test_model_chain_appends_fallbacks_and_dedup_accepts_instructions(self) -> None:
+        """Проверяем, что к кастомной модели всегда добавляются резервные, а в дедупликацию передаются инструкции."""
+        from src.config import BotConfig
+        from src.digest_llm import GeminiDigestClient
+
+        def _make_local_cfg(tmp: str) -> BotConfig:
+            storage = Path(tmp) / "storage"
+            return BotConfig(
+                TELEGRAM_BOT_TOKEN="tok:123",
+                ALLOWED_USER_IDS=[111],
+                GOOGLE_CLIENT_ID="gid.apps.googleusercontent.com",
+                GOOGLE_CLIENT_SECRET="gsecret",
+                GOOGLE_DRIVE_FOLDER_NAME="tg-sum-bot",
+                BOT_TIMEZONE="America/Montevideo",
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=Path(tmp) / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule_settings.json",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_inst = _make_local_cfg(tmp)
+            # Пользователь выбрал только gemini-3.5-flash-lite
+            chain = cfg_inst.get_digest_model_chain(["gemini-3.5-flash-lite"])
+            self.assertEqual(chain[0], "gemini-3.5-flash-lite")
+            # Но цепочка не остаётся из одной модели — за ней есть резервные!
+            self.assertGreater(len(chain), 2)
+            self.assertIn("gemini-4-hydrogen", chain)
+            self.assertIn("gemini-flash-latest", chain)
+
+        # Проверка передачи custom_instructions в deduplicate_items
+        payload_captured = []
+
+        async def fake_req(model, payload):
+            payload_captured.append(payload)
+            return 200, json.dumps({
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": '{"clusters": [], "drop_ids": ["I1"]}'}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+            })
+
+        client = GeminiDigestClient("fake-key", request_fn=fake_req)
+        items = [
+            {"id": "I1", "category": "general", "text": "Новость 1", "source_key": "uruguay_info"},
+            {"id": "I2", "category": "general", "text": "Новость 2", "source_key": "other_chat"},
+        ]
+        user_inst = "если не вмещается, жертвовать постами из @uruguay_info"
+        clusters, model_used, in_t, out_t = asyncio.run(
+            client.deduplicate_items(
+                items,
+                max_messages=2,
+                custom_instructions=user_inst,
+            )
+        )
+        self.assertEqual(len(clusters), 1)
+        self.assertTrue(clusters[0].get("drop"))
+        self.assertIn("I1", clusters[0].get("item_ids"))
+
+        # Проверяем, что в системную инструкцию попали указания
+        sys_text = payload_captured[0]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("ДОПОЛНИТЕЛЬНЫЕ УКАЗАНИЯ ВЛАДЕЛЬЦА КАНАЛА", sys_text)
+        self.assertIn("@uruguay_info", sys_text)
+
 
 if __name__ == "__main__":
     unittest.main()

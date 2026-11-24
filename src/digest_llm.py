@@ -362,8 +362,8 @@ class GeminiDigestClient:
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max(0, int(max_retries))
         self._request_fn = request_fn
-        self._chain_retry_passes = 1 if request_fn is None else 0
-        self._chain_retry_delay = 10.0 if request_fn is None else 0.0
+        self._chain_retry_passes = 2 if request_fn is None else 0
+        self._chain_retry_delay = 12.0 if request_fn is None else 0.0
         self._session: Optional[aiohttp.ClientSession] = None
         self._last_call_ts: float = 0.0
         self._deprioritized_models: Set[str] = set()
@@ -515,8 +515,14 @@ class GeminiDigestClient:
                 status in RETRYABLE_STATUS_CODES
                 or (status == 429 and is_last_candidate)
             )
-            if should_retry and attempt < self.max_retries:
-                delay = retry_after if retry_after is not None else (2.0 * (2**attempt) + random.uniform(0.0, 0.5))
+            effective_max_retries = (self.max_retries + 1) if status == 503 else self.max_retries
+            if should_retry and attempt < effective_max_retries:
+                if status == 503 and retry_after is None:
+                    delay = 3.0 * (2**attempt) + random.uniform(0.5, 1.5)
+                elif retry_after is not None:
+                    delay = retry_after
+                else:
+                    delay = 2.0 * (2**attempt) + random.uniform(0.0, 0.5)
                 await asyncio.sleep(min(30.0, delay))
                 attempt += 1
                 continue
@@ -946,6 +952,7 @@ class GeminiDigestClient:
         items: Sequence[Dict[str, Any]],
         *,
         max_messages: int = 2,
+        custom_instructions: str = "",
         global_recent_items: Optional[Sequence[str]] = None,
         inter_batch_delay_seconds: float = 0.0,
         deprioritized_models: Optional[Set[str]] = None,
@@ -985,6 +992,11 @@ class GeminiDigestClient:
             "(в каждой представленной рубрике должен остаться хотя бы один самый важный пункт).\n"
             "4. Одиночные уникальные пункты, которые не требуют склейки, сжатия или удаления, не включай ни в clusters, ни в drop_ids."
         )
+        extra_inst = (custom_instructions or "").strip()
+        if extra_inst:
+            dedup_sys += (
+                f"\n\nДОПОЛНИТЕЛЬНЫЕ УКАЗАНИЯ ВЛАДЕЛЬЦА КАНАЛА (ПРИОРИТЕТЫ ОТБОРА И СОКРАЩЕНИЯ):\n{extra_inst}"
+            )
 
         lines: List[str] = []
         for entry in items:
