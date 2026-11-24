@@ -2123,6 +2123,28 @@ async def cmd_add_private(message: Message, command: CommandObject, state: FSMCo
     await _prompt_private_chat_search(message.bot, message.chat.id, state)
 
 
+async def _cleanup_removed_chat_artifacts(
+    username: str,
+    *,
+    live_doc_id: Optional[str] = None,
+    active_gdrive: Optional[GoogleDriveManager] = None,
+    active_cfg: Optional[BotConfig] = None,
+) -> None:
+    """Удаляет локальные .md файлы экспорта и артефакты на Google Диске (папку чата и live Google Doc)."""
+    clean_u = username.lstrip("@").strip().lower()
+    c = active_cfg or cfg
+    gm = active_gdrive or gdrive_mgr
+    for md_file in c.EXPORTS_DIR.glob(f"{clean_u}*.md"):
+        try:
+            md_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        await gm.delete_chat_artifacts(clean_u, live_doc_id=live_doc_id)
+    except Exception as drive_err:
+        logger.warning("Ошибка удаления артефактов @%s на Google Диске: %s", clean_u, drive_err)
+
+
 @router.message(Command("remove"))
 async def cmd_remove(message: Message, command: CommandObject, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
@@ -2131,11 +2153,16 @@ async def cmd_remove(message: Message, command: CommandObject, state: FSMContext
     arg = (command.args or "").strip()
     if arg:
         tokens = split_chat_references(arg)
-        existing_map = {c["username"]: _format_chat_label_from_entry(c) for c in chat_store.list_chats()}
+        chats_before = {c["username"]: c for c in chat_store.list_chats()}
+        existing_map = {c["username"]: _format_chat_label_from_entry(c) for c in chats_before.values()}
         removed, not_found, errors = chat_store.remove_chats(tokens, delete_archive=True)
         chats = chat_store.list_chats()
         if removed:
             digest_store.prune_removed_sources(c["username"] for c in chats)
+            for u in removed:
+                entry = chats_before.get(u)
+                live_id = str(entry.get("live_doc_id") or "") if entry else None
+                await _cleanup_removed_chat_artifacts(u, live_doc_id=live_id)
         parts: List[str] = []
         if len(removed) == 1:
             lbl = html.escape(existing_map.get(removed[0]) or _format_chat_label(removed[0]))
@@ -2949,14 +2976,19 @@ async def cb_remove_apply(callback: CallbackQuery, state: FSMContext) -> None:
     if not selected:
         await callback.answer("Сначала выберите хотя бы один чат.", show_alert=True)
         return
-    existing_map = {c["username"]: _format_chat_label_from_entry(c) for c in chat_store.list_chats()}
+    chats_before = {c["username"]: c for c in chat_store.list_chats()}
+    existing_map = {c["username"]: _format_chat_label_from_entry(c) for c in chats_before.values()}
     removed, _not_found, _errors = chat_store.remove_chats(selected, delete_archive=True)
     if removed:
         digest_store.prune_removed_sources(c["username"] for c in chat_store.list_chats())
+        for u in removed:
+            entry = chats_before.get(u)
+            live_id = str(entry.get("live_doc_id") or "") if entry else None
+            await _cleanup_removed_chat_artifacts(u, live_doc_id=live_id)
         removed_str = ", ".join(
             f"<b>{html.escape(existing_map.get(u) or _format_chat_label(u))}</b>" for u in removed
         )
-        note = f"🗑 Удалено ({len(removed)}): {removed_str}"
+        note = f"🗑 Удалено ({len(removed)}): {removed_str} (файлы на Google Диске очищены)"
         answer_text = f"Удалено чатов: {len(removed)}"
     else:
         note = "⚠️ Выбранные чаты уже отсутствуют в списке."
@@ -2974,6 +3006,7 @@ async def cb_remove_chat(callback: CallbackQuery, state: FSMContext) -> None:
     existing_entry = None
     try:
         existing_entry = chat_store.get_chat(target)
+        live_id = str(existing_entry.get("live_doc_id") or "") if existing_entry else None
         username, removed = chat_store.remove_chat(target, delete_archive=True)
     except ValueError as e:
         await callback.answer(str(e), show_alert=True)
@@ -2981,8 +3014,9 @@ async def cb_remove_chat(callback: CallbackQuery, state: FSMContext) -> None:
 
     if removed:
         digest_store.prune_removed_sources(c["username"] for c in chat_store.list_chats())
+        await _cleanup_removed_chat_artifacts(username, live_doc_id=live_id)
     lbl = _format_chat_label(username, existing_entry.get("title") if existing_entry else None)
-    note = f"🗑 Удалено: <b>{html.escape(lbl)}</b>" if removed else ""
+    note = f"🗑 Удалено: <b>{html.escape(lbl)}</b> (файлы на Диске очищены)" if removed else ""
     data = await state.get_data()
     selected = set(data.get("rm_selected") or [])
     selected.discard(username)
@@ -3071,20 +3105,10 @@ async def cb_sync_stop(callback: CallbackQuery, state: FSMContext) -> None:
     # 3. Удаляем чат из списка и локальный json-архив
     username, removed = chat_store.remove_chat(target, delete_archive=True)
 
-    # 4. Удаляем локальные .md файлы экспорта
-    for md_file in cfg.EXPORTS_DIR.glob(f"{target}*.md"):
-        try:
-            md_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+    # 4. Удаляем локальные .md и артефакты на Google Диске (папку чата и live Google Doc)
+    await _cleanup_removed_chat_artifacts(target, live_doc_id=live_doc_id)
 
-    # 5. Удаляем артефакты на Google Диске (папку чата и live Google Doc)
-    try:
-        await gdrive_mgr.delete_chat_artifacts(target, live_doc_id=live_doc_id)
-    except Exception as drive_err:
-        logger.warning("Ошибка удаления артефактов @%s на Google Диске: %s", target, drive_err)
-
-    # 6. Очищаем курсоры дайджеста
+    # 5. Очищаем курсоры дайджеста
     try:
         digest_store.prune_removed_sources(c["username"] for c in chat_store.list_chats())
     except Exception:

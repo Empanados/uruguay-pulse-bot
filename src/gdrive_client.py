@@ -1729,24 +1729,44 @@ class GoogleDriveManager:
 
         drive_cfg = self._load_drive_config()
         chat_folders = drive_cfg.get("chat_folders")
+        folder_id = ""
         if isinstance(chat_folders, dict) and clean_name in chat_folders:
             folder_rec = chat_folders.get(clean_name)
             folder_id = str(folder_rec.get("id") or "") if isinstance(folder_rec, dict) else ""
-            if folder_id:
-                try:
-                    await self._drive_request(
-                        "PATCH",
-                        f"{GOOGLE_DRIVE_API_BASE}/files/{_safe_drive_id(folder_id)}",
-                        params={"supportsAllDrives": "true"},
-                        json_data={"trashed": True},
-                        expected_statuses=(200, 204, 404),
-                    )
-                    trashed_any = True
-                except Exception as e:
-                    logger.warning("Не удалось удалить папку чата @%s на Google Диске: %s", clean_name, e)
             chat_folders.pop(clean_name, None)
             drive_cfg["chat_folders"] = chat_folders
             self._save_drive_config(drive_cfg)
+
+        if not folder_id:
+            try:
+                root_meta = await self.ensure_root_folder()
+                root_id = str(root_meta["id"])
+                escaped_root = _drive_escape_q(root_id)
+                escaped_name = _drive_escape_q(clean_name)
+                matches = await self._query_files(
+                    q=(
+                        f"'{escaped_root}' in parents and name = '{escaped_name}' "
+                        f"and mimeType = '{DRIVE_FOLDER_MIME}' and trashed = false"
+                    ),
+                    fields="id,name,mimeType,trashed",
+                )
+                if matches and matches[0].get("id"):
+                    folder_id = str(matches[0]["id"])
+            except Exception as e:
+                logger.warning("Не удалось найти папку чата @%s на Google Диске через поиск: %s", clean_name, e)
+
+        if folder_id:
+            try:
+                await self._drive_request(
+                    "PATCH",
+                    f"{GOOGLE_DRIVE_API_BASE}/files/{_safe_drive_id(folder_id)}",
+                    params={"supportsAllDrives": "true"},
+                    json_data={"trashed": True},
+                    expected_statuses=(200, 204, 404),
+                )
+                trashed_any = True
+            except Exception as e:
+                logger.warning("Не удалось удалить папку чата @%s на Google Диске: %s", clean_name, e)
 
         self._verified_subfolders = {
             k: v for k, v in self._verified_subfolders.items() if not k.endswith(f":{clean_name}")

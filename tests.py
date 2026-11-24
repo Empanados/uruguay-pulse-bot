@@ -4751,6 +4751,22 @@ class DigestChannelTests(unittest.TestCase):
             reloaded = json.loads(cfg_file.read_text())
             self.assertNotIn("test_stop", reloaded.get("chat_folders", {}))
 
+            # 3. Проверяем _cleanup_removed_chat_artifacts
+            from bot import _cleanup_removed_chat_artifacts
+            md_file = cfg_local.EXPORTS_DIR / "test_stop_part1.md"
+            md_file.write_text("# Test")
+            self.assertTrue(md_file.exists())
+
+            cleanup_called = []
+            async def fake_del_art(u, live_doc_id=None):
+                cleanup_called.append((u, live_doc_id))
+                return True
+            gm.delete_chat_artifacts = fake_del_art
+
+            asyncio.run(_cleanup_removed_chat_artifacts("test_stop", live_doc_id="doc_789", active_gdrive=gm, active_cfg=cfg_local))
+            self.assertFalse(md_file.exists())
+            self.assertEqual(cleanup_called, [("test_stop", "doc_789")])
+
     def test_model_chain_appends_fallbacks_and_dedup_accepts_instructions(self) -> None:
         """Проверяем, что к кастомной модели всегда добавляются резервные, а в дедупликацию передаются инструкции."""
         from src.config import BotConfig
