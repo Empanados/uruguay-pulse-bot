@@ -4467,12 +4467,12 @@ class DigestChannelTests(unittest.TestCase):
             self.assertEqual(prep_synced.window_start_ts, now_ts - 8 * 3600)
             self.assertEqual([m.msg_id for m in prep_synced.sources[0].messages], [12, 13])
 
-            # 3. Лимит количества сообщений сводки (по умолчанию 2), кнопка в UI и системный промпт
+            # 3. Лимит количества сообщений сводки (по умолчанию 2): 1-й проход не режет объём, 2-й проход ужимает под лимит
             from src.digest_llm import build_digest_system_instruction
 
             self.assertEqual(dcfg.max_messages, 2)
             sys_prompt = build_digest_system_instruction(max_messages=3)
-            self.assertIn("максимум в 3 Telegram-сообщения", sys_prompt)
+            self.assertIn("на этом первом этапе НЕ урезай важные темы под общий лимит", sys_prompt)
             outcome_quiet = bot.DigestRunOutcome(
                 status="ok",
                 summary="ok",
