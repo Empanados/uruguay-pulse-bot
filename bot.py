@@ -988,10 +988,16 @@ async def perform_digest_generation(
     dcfg = ds.load()
     scfg = ss.load()
 
-    if active_llm_client is None and not acfg.GEMINI_API_KEY:
+    active_api_key = acfg.get_gemini_api_key(dry_run=dry_run)
+    if active_llm_client is None and not active_api_key:
         err = (
-            "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY). "
+            "Не задан GEMINI_DRY_RUN_API_KEY (или GEMINI_API_KEY). "
             "Добавьте ключ Google AI Studio в переменные окружения."
+            if dry_run
+            else (
+                "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY). "
+                "Добавьте ключ Google AI Studio в переменные окружения."
+            )
         )
         if not dry_run:
             ds.record_run_result(status="error", summary="нет GEMINI_API_KEY", now_utc=now_utc)
@@ -1050,7 +1056,7 @@ async def perform_digest_generation(
     owns_client = active_llm_client is None
     model_chain = acfg.get_digest_model_chain(dcfg.model_chain)
     client = active_llm_client or GeminiDigestClient(
-        acfg.GEMINI_API_KEY,
+        active_api_key,
         primary_model=model_chain[0],
         fallback_models=model_chain[1:],
     )
@@ -4381,8 +4387,12 @@ async def cb_digest_test(callback: CallbackQuery) -> None:
     if not callback.message:
         await _safe_callback_answer(callback)
         return
-    if not cfg.GEMINI_API_KEY:
-        await _safe_callback_answer(callback, "Сначала добавьте GEMINI_API_KEY в переменные окружения.", show_alert=True)
+    if not cfg.get_gemini_api_key(dry_run=True):
+        await _safe_callback_answer(
+            callback,
+            "Сначала добавьте GEMINI_API_KEY (или GEMINI_DRY_RUN_API_KEY) в переменные окружения.",
+            show_alert=True,
+        )
         return
     text, kb = build_digest_test_choice_view()
     await _safe_edit_text(callback.message, text, reply_markup=kb)
@@ -4397,8 +4407,12 @@ async def cb_digest_test_run(callback: CallbackQuery) -> None:
     if not callback.message:
         await _safe_callback_answer(callback)
         return
-    if not cfg.GEMINI_API_KEY:
-        await _safe_callback_answer(callback, "Сначала добавьте GEMINI_API_KEY в переменные окружения.", show_alert=True)
+    if not cfg.get_gemini_api_key(dry_run=True):
+        await _safe_callback_answer(
+            callback,
+            "Сначала добавьте GEMINI_API_KEY (или GEMINI_DRY_RUN_API_KEY) в переменные окружения.",
+            show_alert=True,
+        )
         return
     sync_chats = callback.data == "digest:test:sync"
     task = _try_launch_background_sync(
@@ -4547,8 +4561,9 @@ async def cb_digest_models(callback: CallbackQuery, state: FSMContext) -> None:
         return
     available: Optional[List[Dict[str, str]]] = None
     fetch_err = ""
-    if cfg.GEMINI_API_KEY:
-        client = GeminiDigestClient(cfg.GEMINI_API_KEY, max_retries=0)
+    models_api_key = cfg.GEMINI_API_KEY or cfg.GEMINI_DRY_RUN_API_KEY
+    if models_api_key:
+        client = GeminiDigestClient(models_api_key, max_retries=0)
         try:
             available = _sort_gemini_models(await client.list_available_models())
             await state.update_data(digest_available_models=[m["id"] for m in available[:10]])

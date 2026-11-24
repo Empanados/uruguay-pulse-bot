@@ -116,6 +116,8 @@ def _format_bytes_human(num_bytes: int) -> str:
 
 def _format_digest_status_short(dcfg: DigestSettings, bot_cfg: BotConfig) -> str:
     if not bot_cfg.GEMINI_API_KEY:
+        if bot_cfg.GEMINI_DRY_RUN_API_KEY:
+            return "🟡 только тест-ключ"
         return "🔴 нет GEMINI_API_KEY"
     if dcfg.target_channel_id is None:
         return "🟡 канал не подключён"
@@ -760,11 +762,13 @@ def build_digest_panel_view(
     chain_preview = " → ".join(f"<code>{html.escape(m)}</code>" for m in model_chain[:3])
     if len(model_chain) > 3:
         chain_preview += f" <i>(+{len(model_chain) - 3})</i>"
-    api_line = (
-        f"🟢 подключён ({chain_preview})"
-        if bot_cfg.GEMINI_API_KEY
-        else "🔴 не задан <code>GEMINI_API_KEY</code> (добавьте ключ из Google AI Studio в переменные окружения)"
-    )
+    dry_key_badge = " <i>(тесты: 🟢 отдельный ключ)</i>" if bot_cfg.GEMINI_DRY_RUN_API_KEY else ""
+    if bot_cfg.GEMINI_API_KEY:
+        api_line = f"🟢 подключён ({chain_preview}){dry_key_badge}"
+    elif bot_cfg.GEMINI_DRY_RUN_API_KEY:
+        api_line = f"🟡 подключён только тестовый ключ ({chain_preview})"
+    else:
+        api_line = "🔴 не задан <code>GEMINI_API_KEY</code> (добавьте ключ из Google AI Studio в переменные окружения)"
 
     if dcfg.target_channel_id is not None:
         ch_label = html.escape(dcfg.target_channel_label())

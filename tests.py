@@ -3483,6 +3483,7 @@ class DigestChannelTests(unittest.TestCase):
                     "TELEGRAM_BOT_TOKEN": "secret-bot-token-123",
                     "TG_API_HASH": "secret-api-hash-456",
                     "GEMINI_API_KEY": "AIzaSecretKey789",
+                    "GEMINI_DRY_RUN_API_KEY": "AIzaDryRunKey111",
                     "GOOGLE_CLIENT_SECRET": "GOCSPX-secret",
                     "WEBHOOK_SECRET": "super-webhook-secret",
                     "GEMINI_MODEL": "gemini-3.8-flash",
@@ -3497,12 +3498,15 @@ class DigestChannelTests(unittest.TestCase):
                     "secret-bot-token-123",
                     "secret-api-hash-456",
                     "AIzaSecretKey789",
+                    "AIzaDryRunKey111",
                     "GOCSPX-secret",
                     "super-webhook-secret",
                 ):
                     self.assertNotIn(secret, rendered)
                 # GEMINI_MODEL из окружения игнорируется, по умолчанию используется gemini-4-hydrogen
                 self.assertEqual(cfg_obj.DIGEST_MODEL, "gemini-4-hydrogen")
+                self.assertEqual(cfg_obj.get_gemini_api_key(dry_run=False), "AIzaSecretKey789")
+                self.assertEqual(cfg_obj.get_gemini_api_key(dry_run=True), "AIzaDryRunKey111")
                 self.assertEqual(
                     cfg_obj.get_digest_model_chain()[:2],
                     ["gemini-4-hydrogen", "gemini-3.5-flash-lite"],
@@ -4838,6 +4842,33 @@ class DigestChannelTests(unittest.TestCase):
         sys_text = payload_captured[0]["systemInstruction"]["parts"][0]["text"]
         self.assertIn("ДОПОЛНИТЕЛЬНЫЕ УКАЗАНИЯ ВЛАДЕЛЬЦА КАНАЛА", sys_text)
         self.assertIn("@uruguay_info", sys_text)
+
+    def test_gemini_dry_run_api_key_separation(self) -> None:
+        from src.config import BotConfig
+
+        # 1. Задан только GEMINI_API_KEY -> и прод, и dry_run используют его
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "prod-key"}, clear=True):
+            cfg = BotConfig.from_env(env_file=None)
+            self.assertEqual(cfg.get_gemini_api_key(dry_run=False), "prod-key")
+            self.assertEqual(cfg.get_gemini_api_key(dry_run=True), "prod-key")
+
+        # 2. Заданы и GEMINI_API_KEY, и GEMINI_DRY_RUN_API_KEY -> разделяются
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "prod-key", "GEMINI_DRY_RUN_API_KEY": "dry-key"}, clear=True):
+            cfg = BotConfig.from_env(env_file=None)
+            self.assertEqual(cfg.get_gemini_api_key(dry_run=False), "prod-key")
+            self.assertEqual(cfg.get_gemini_api_key(dry_run=True), "dry-key")
+
+        # 3. Поддержка алиаса GEMINI_API_KEY_DRY_RUN
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "prod-key", "GEMINI_API_KEY_DRY_RUN": "dry-alias-key"}, clear=True):
+            cfg = BotConfig.from_env(env_file=None)
+            self.assertEqual(cfg.get_gemini_api_key(dry_run=False), "prod-key")
+            self.assertEqual(cfg.get_gemini_api_key(dry_run=True), "dry-alias-key")
+
+        # 4. Задан только dry-run ключ -> прод пустой, dry-run возвращает ключ
+        with patch.dict(os.environ, {"GEMINI_DRY_RUN_API_KEY": "dry-only-key"}, clear=True):
+            cfg = BotConfig.from_env(env_file=None)
+            self.assertEqual(cfg.get_gemini_api_key(dry_run=False), "")
+            self.assertEqual(cfg.get_gemini_api_key(dry_run=True), "dry-only-key")
 
 
 if __name__ == "__main__":

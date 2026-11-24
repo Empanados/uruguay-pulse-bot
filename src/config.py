@@ -137,6 +137,7 @@ class BotConfig:
     )
 
     GEMINI_API_KEY: str = field(default="", repr=False)
+    GEMINI_DRY_RUN_API_KEY: str = field(default="", repr=False)
     DIGEST_MODEL: str = DEFAULT_DIGEST_MODEL
     DIGEST_FALLBACK_MODEL: str = DEFAULT_DIGEST_FALLBACK_MODEL
     DIGEST_FALLBACK_MODELS: List[str] = field(
@@ -225,6 +226,10 @@ class BotConfig:
                 os.getenv("GEMINI_API_KEY", "").strip()
                 or os.getenv("GOOGLE_API_KEY", "").strip()
             ),
+            GEMINI_DRY_RUN_API_KEY=(
+                os.getenv("GEMINI_DRY_RUN_API_KEY", "").strip()
+                or os.getenv("GEMINI_API_KEY_DRY_RUN", "").strip()
+            ),
             DIGEST_MODEL=raw_digest_model,
             DIGEST_FALLBACK_MODEL=fallback_single,
             DIGEST_FALLBACK_MODELS=fallback_models,
@@ -262,6 +267,16 @@ class BotConfig:
         if self.ADMIN_USER_ID is not None:
             allowed.add(self.ADMIN_USER_ID)
         return allowed
+
+    def get_gemini_api_key(self, *, dry_run: bool = False) -> str:
+        """
+        Возвращает API-ключ Gemini.
+        Если dry_run=True и задан GEMINI_DRY_RUN_API_KEY, используется он.
+        В противном случае используется основной GEMINI_API_KEY.
+        """
+        if dry_run and self.GEMINI_DRY_RUN_API_KEY:
+            return self.GEMINI_DRY_RUN_API_KEY
+        return self.GEMINI_API_KEY
 
     def get_digest_model_chain(self, custom_chain: Optional[List[str]] = None) -> List[str]:
         candidates: List[str] = []
