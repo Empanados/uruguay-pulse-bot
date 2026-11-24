@@ -521,7 +521,9 @@ class GeminiDigestClient:
                 status in RETRYABLE_STATUS_CODES
                 or (status == 429 and is_last_candidate)
             )
-            effective_max_retries = (self.max_retries + 1) if status == 503 else self.max_retries
+            # При 503 на модели с резервом сразу переключаемся на следующую модель в цепочке (fast-failover),
+            # не тратя минуты на повторные попытки в перегруженную модель.
+            effective_max_retries = 0 if (status == 503 and not is_last_candidate) else self.max_retries
             if should_retry and attempt < effective_max_retries:
                 if status == 503 and retry_after is None:
                     delay = 3.0 * (2**attempt) + random.uniform(0.5, 1.5)

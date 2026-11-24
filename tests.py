@@ -4963,6 +4963,35 @@ class DigestChannelTests(unittest.TestCase):
         asyncio.run(c_key_fb.generate_digest([dummy_src]))
         self.assertEqual(key_calls, ["exhausted-prod-key", "reserve-key"])
 
+        # 7. Fast-failover при 503: даже при max_retries=2 модель с резервом делает ровно 1 попытку и сразу идёт к следующей
+        fast_calls: list[str] = []
+
+        async def fake_503_fast(model: str, payload: dict) -> tuple[int, str]:
+            fast_calls.append(model)
+            if model == "gemini-4-hydrogen":
+                return 503, '{"error": {"message": "High demand"}}'
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {"parts": [{"text": '{"sources": []}'}]},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+                }
+            )
+
+        c_fast = GeminiDigestClient(
+            "prod-key",
+            primary_model="gemini-4-hydrogen",
+            fallback_models=["gemini-3.5-flash-lite"],
+            max_retries=2,
+            request_fn=fake_503_fast,
+        )
+        asyncio.run(c_fast.generate_digest([dummy_src]))
+        self.assertEqual(fast_calls, ["gemini-4-hydrogen", "gemini-3.5-flash-lite"])
+
 
 if __name__ == "__main__":
     unittest.main()
