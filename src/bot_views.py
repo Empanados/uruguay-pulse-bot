@@ -746,7 +746,7 @@ def build_digest_panel_view(
         f"• Общее расписание: {sched_line}",
         f"• Публичных источников: <b>{len(public_sources)}</b>"
         + (f" <i>(приватных исключено: {private_count})</i>" if private_count else ""),
-        f"• Лимит объёма сводки: <b>до {dcfg.max_messages} сообщ.</b>",
+        f"• Лимит объёма сводки: <b>до {dcfg.max_messages} сообщ.</b> <i>(~{dcfg.max_messages * 3600:,} симв.)</i>".replace(",", " "),
         f"• Фильтр рекламы: <b>{ads_line}</b>",
     ]
     if dcfg.custom_instructions:

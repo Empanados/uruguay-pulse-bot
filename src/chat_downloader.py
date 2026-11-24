@@ -680,25 +680,34 @@ async def _lookup_entity_in_client_dialogs(
         by_uname = {}
         by_id = []
         try:
+            def _index_dialog_entity(ent: Any) -> None:
+                by_id.append(ent)
+                u = getattr(ent, "username", None)
+                if isinstance(u, str) and u.strip():
+                    by_uname[u.strip().lower()] = ent
+                for u_obj in getattr(ent, "usernames", None) or []:
+                    u_extra = getattr(u_obj, "username", None)
+                    if getattr(u_obj, "active", True) and isinstance(u_extra, str) and u_extra.strip():
+                        by_uname[u_extra.strip().lower()] = ent
+
             if hasattr(client, "iter_dialogs"):
-                async for dialog in client.iter_dialogs():
+                try:
+                    dialog_iter = client.iter_dialogs(limit=800)
+                except TypeError:
+                    dialog_iter = client.iter_dialogs()
+                async for dialog in dialog_iter:
                     ent = getattr(dialog, "entity", None)
-                    if ent is None:
-                        continue
-                    by_id.append(ent)
-                    u = getattr(ent, "username", None)
-                    if isinstance(u, str) and u.strip():
-                        by_uname[u.strip().lower()] = ent
+                    if ent is not None:
+                        _index_dialog_entity(ent)
             elif hasattr(client, "get_dialogs"):
-                dialogs = await client.get_dialogs()
+                try:
+                    dialogs = await client.get_dialogs(limit=800)
+                except TypeError:
+                    dialogs = await client.get_dialogs()
                 for dialog in dialogs or []:
                     ent = getattr(dialog, "entity", None)
-                    if ent is None:
-                        continue
-                    by_id.append(ent)
-                    u = getattr(ent, "username", None)
-                    if isinstance(u, str) and u.strip():
-                        by_uname[u.strip().lower()] = ent
+                    if ent is not None:
+                        _index_dialog_entity(ent)
         except Exception:
             pass
         try:
@@ -888,7 +897,16 @@ async def sync_single_chat(
         access_hash=effective_access_hash,
         chat_id=effective_chat_id,
     )
-    canonical_username = normalized_target.lower() if is_private else (getattr(entity, "username", None) or normalized_target)
+    ent_uname_raw = getattr(entity, "username", None)
+    if not is_private and isinstance(ent_uname_raw, str) and ent_uname_raw.strip():
+        if ent_uname_raw.strip().lower() != normalized_target.lower():
+            logger.warning(
+                "Публичный юзернейм чата @%s изменился в Telegram на @%s (сохраняю ключ архива @%s).",
+                normalized_target,
+                ent_uname_raw.strip(),
+                normalized_target,
+            )
+    canonical_username = normalized_target.lower() if is_private else normalized_target
     chat_title = getattr(entity, "title", None) or (
         " ".join(p for p in (getattr(entity, "first_name", None), getattr(entity, "last_name", None)) if p).strip()
         or canonical_username

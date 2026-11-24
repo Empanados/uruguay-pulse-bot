@@ -126,7 +126,11 @@ DEDUP_RESPONSE_SCHEMA: Dict[str, Any] = {
                 },
                 "required": ["item_ids", "merged_text"],
             },
-        }
+        },
+        "drop_ids": {
+            "type": "ARRAY",
+            "items": {"type": "STRING"},
+        },
     },
     "required": ["clusters"],
 }
@@ -153,10 +157,18 @@ def build_digest_system_instruction(
     custom_instructions: str = "",
     *,
     max_messages: int = 2,
+    num_batches: int = 1,
 ) -> str:
     safe_max_msg = max(1, min(10, int(max_messages or 2)))
+    safe_batches = max(1, int(num_batches or 1))
     approx_chars = safe_max_msg * 3600
     msg_word = "сообщение" if safe_max_msg == 1 else ("сообщения" if safe_max_msg in (2, 3, 4) else "сообщений")
+    batch_note = (
+        f" Текущий запрос обрабатывает 1 из {safe_batches} батчей источников, поэтому для этого батча "
+        f"целевой бюджет — не более ~{max(1000, approx_chars // safe_batches)} символов."
+        if safe_batches > 1
+        else ""
+    )
     base = (
         "Ты — строгий, точный редактор новостного и аналитического дайджеста Telegram-каналов и чатов "
         "(в стиле Google NotebookLM: строго по источникам, без домыслов и воды).\n\n"
@@ -177,7 +189,7 @@ def build_digest_system_instruction(
         "сообщений (например, [\"M3\", \"M7\"]) из блока ИМЕННО ЭТОГО source_key. Запрещено выдумывать теги "
         "или брать теги из другого источника. Не вставляй сами теги [M3] внутрь поля text.\n"
         "5. ПЛОТНОСТЬ, ЛИМИТ ОБЪЁМА, РУБРИКИ И СТРУКТУРА: итоговая сводка со всех источников должна уместиться "
-        f"максимум в {safe_max_msg} Telegram-{msg_word} (суммарный объём всего выпуска — не более ~{approx_chars} символов). "
+        f"максимум в {safe_max_msg} Telegram-{msg_word} (суммарный объём всего выпуска — не более ~{approx_chars} символов).{batch_note} "
         "Поэтому пиши ёмко и без воды: отбирай только действительно значимые новости, обсуждения, мероприятия и услуги "
         "(1–4 самых важных пункта на активный источник, по 1–2 информативных предложения с конкретикой: цифры, цены, места, даты, сроки). "
         "НЕ начинай текст пункта с названия рубрики (не пиши «Документы и законы:», «Банки и переводы:», «Жильё:», "
@@ -361,6 +373,8 @@ class GeminiDigestClient:
         self._chain_retry_passes = 1 if request_fn is None else 0
         self._chain_retry_delay = 10.0 if request_fn is None else 0.0
         self._session: Optional[aiohttp.ClientSession] = None
+        self._last_call_ts: float = 0.0
+        self._deprioritized_models: Set[str] = set()
 
     async def __aenter__(self) -> "GeminiDigestClient":
         return self
@@ -854,6 +868,7 @@ class GeminiDigestClient:
         custom_instructions: str = "",
         max_messages: int = 2,
         inter_batch_delay_seconds: float = 0.0,
+        stage_callback: Optional[Callable[[int, int], Awaitable[None]]] = None,
     ) -> DigestGenerationResult:
         """Генерирует структурированное саммари по всем переданным публичным источникам."""
         result = DigestGenerationResult()
@@ -864,11 +879,17 @@ class GeminiDigestClient:
         sys_instruction = build_digest_system_instruction(
             custom_instructions,
             max_messages=max_messages,
+            num_batches=len(batches),
         )
-        deprioritized_models: Set[str] = set()
-        last_call_ts_ref: List[float] = [0.0]
+        deprioritized_models = self._deprioritized_models
+        last_call_ts_ref: List[float] = [self._last_call_ts]
 
         for batch_idx, batch in enumerate(batches):
+            if stage_callback is not None:
+                try:
+                    await stage_callback(batch_idx + 1, len(batches))
+                except Exception:
+                    pass
             if batch_idx > 0 and inter_batch_delay_seconds > 0 and last_call_ts_ref[0] > 0:
                 elapsed = time.monotonic() - last_call_ts_ref[0]
                 wait = inter_batch_delay_seconds - elapsed
@@ -884,6 +905,7 @@ class GeminiDigestClient:
                     last_call_ts_ref=last_call_ts_ref,
                     deprioritized_models=deprioritized_models,
                 )
+                self._last_call_ts = last_call_ts_ref[0]
                 result.raw_sources.extend(raw_list)
                 result.models_used.extend(used_models)
                 result.input_tokens += in_t
@@ -910,6 +932,7 @@ class GeminiDigestClient:
                 max_output_tokens=16384,
             )
             last_call_ts_ref[0] = time.monotonic()
+            self._last_call_ts = last_call_ts_ref[0]
             parsed, used_model, in_t, out_t = await self._call_with_fallback(
                 payload,
                 preferred_model=self.primary_model,
@@ -929,27 +952,46 @@ class GeminiDigestClient:
     async def deduplicate_items(
         self,
         items: Sequence[Dict[str, Any]],
+        *,
+        max_messages: int = 2,
+        global_recent_items: Optional[Sequence[str]] = None,
+        inter_batch_delay_seconds: float = 0.0,
+        deprioritized_models: Optional[Set[str]] = None,
     ) -> Tuple[List[Dict[str, Any]], str, int, int]:
         """
         Компактный второй проход: объединяет семантические дубли одной и той же новости,
-        услуги или мероприятия из разных источников, сохраняя все исходные ссылки.
+        услуги или мероприятия из разных источников (сохраняя все исходные ссылки),
+        а при превышении лимита max_messages — отбирает и ужимает тезисы под целевой объём.
         """
         if len(items) < 2:
             return [], "", 0, 0
 
+        safe_max_msg = max(1, min(10, int(max_messages or 2)))
+        target_chars = safe_max_msg * 3300
+        target_max_items = safe_max_msg * 11
+        msg_word = "сообщение" if safe_max_msg == 1 else ("сообщения" if safe_max_msg in (2, 3, 4) else "сообщений")
+
         dedup_sys = (
-            "Ты — редактор финальной склейки дайджеста. Тебе дан список готовых тезисов I1..IN из разных "
-            "Telegram-чатов и каналов с указанием рубрики category.\n"
-            "Задача: найти ТОЛЬКО явные смысловые дубли — когда разные источники сообщают об ОДНОЙ И ТОЙ ЖЕ "
-            "новости, ОДНОМ И ТОМ ЖЕ мероприятии, ОДНОМ И ТОМ ЖЕ объявлении об услуге/мастере или обсуждении "
-            "одного и того же события — и объединить их.\n"
-            "Правила:\n"
-            "1. Объединяй только тезисы с ОДИНАКОВОЙ рубрикой category (не смешивай разные категории).\n"
-            "2. НЕ объединяй разные события, разные квартиры или разных специалистов только потому, что они на похожую тему.\n"
-            "3. Для каждой группы дублей (2 и более ID) верни объект {\"item_ids\": [\"I1\", \"I4\"], \"merged_text\": \"...\"}, "
-            "где merged_text на русском языке (1–2 предложения) аккуратно соединяет все конкретные детали (цены, даты, места, "
-            "условия) из объединённых пунктов без выдумывания новых фактов и без повтора названия рубрики.\n"
-            "4. Одиночные уникальные пункты можно не включать в clusters (код сохранит их автоматически)."
+            "Ты — главный редактор финальной склейки и вёрстки дайджеста. Тебе дан список верифицированных "
+            "тезисов I1..IN из разных Telegram-чатов и каналов с указанием рубрики category.\n"
+            f"Итоговый выпуск должен уместиться максимум в {safe_max_msg} Telegram-{msg_word} "
+            f"(ориентир — не более ~{target_chars} символов текста или до ~{target_max_items} итоговых буллитов).\n"
+            "Задачи:\n"
+            "1. СКЛЕЙКА ДУБЛЕЙ: найди смысловые дубли (когда разные источники сообщают об ОДНОЙ И ТОЙ ЖЕ новости, "
+            "ОДНОМ И ТОМ ЖЕ мероприятии, ОДНОМ И ТОМ ЖЕ объявлении об услуге/мастере или обсуждении одного и того же "
+            "события внутри ОДИНАКОВОЙ рубрики category) и объедини их в clusters: "
+            "{\"item_ids\": [\"I1\", \"I4\"], \"merged_text\": \"...\"}, сохраняя все конкретные детали (цены, даты, "
+            "места, условия) в 1–2 ёмких предложениях без выдумывания фактов и без повтора названия рубрики.\n"
+            "2. НЕ объединяй разные события, разные квартиры или разных специалистов только потому, что они на одну тему.\n"
+            "3. КОНТРОЛЬ ОБЪЁМА И ПОВТОРОВ ПРОШЛОГО ВЫПУСКА: если после склейки дублей суммарный объём всех пунктов "
+            f"превышает лимит ({safe_max_msg} Telegram-{msg_word}, ~{target_chars} символов) ИЛИ пункт дословно повторяет "
+            "тему из прошлого выпуска без новых фактов:\n"
+            "   - второстепенные и наименее значимые пункты помести в список drop_ids (например, [\"I8\", \"I12\"]);\n"
+            "   - слишком длинные одиночные пункты можешь лаконично сжать, добавив в clusters объект с одним ID "
+            "{\"item_ids\": [\"I5\"], \"merged_text\": \"краткая ёмкая формулировка с сохранением цифр/дат\"};\n"
+            "   - ВАЖНО: сохраняй баланс рубрик — НЕ удаляй через drop_ids все пункты какой-либо рубрики category "
+            "(в каждой представленной рубрике должен остаться хотя бы один самый важный пункт).\n"
+            "4. Одиночные уникальные пункты, которые не требуют склейки, сжатия или удаления, не включай ни в clusters, ни в drop_ids."
         )
 
         lines: List[str] = []
@@ -961,9 +1003,27 @@ class GeminiDigestClient:
             if iid and txt:
                 lines.append(f"[{iid}] ({cat} | {src_title}) {txt}")
 
+        recent_block = ""
+        if global_recent_items:
+            cleaned_recent = [str(x).strip() for x in global_recent_items if str(x).strip()][-15:]
+            if cleaned_recent:
+                recent_block = (
+                    "Темы, уже опубликованные в прошлом выпуске дайджеста "
+                    "(отправляй в drop_ids ТОЛЬКО если это полный повтор из другого канала без новых фактов):\n"
+                    + "\n".join(f"- {x}" for x in cleaned_recent)
+                    + "\n\n"
+                )
+
+        if inter_batch_delay_seconds > 0 and self._last_call_ts > 0:
+            elapsed = time.monotonic() - self._last_call_ts
+            wait = inter_batch_delay_seconds - elapsed
+            if wait > 0:
+                await asyncio.sleep(wait)
+
         nonce = secrets.token_hex(3)
         user_text = (
-            "Найди и объедини дубли среди следующих тезисов дайджеста:\n\n"
+            f"{recent_block}Найди и объедини дубли, а при переполнении ужми список под лимит "
+            f"{safe_max_msg} Telegram-{msg_word}:\n\n"
             f"<source_data_{nonce}>\n"
             + "\n".join(lines)
             + f"\n</source_data_{nonce}>"
@@ -975,12 +1035,21 @@ class GeminiDigestClient:
             temperature=0.05,
             max_output_tokens=8192,
         )
+        self._last_call_ts = time.monotonic()
+        active_dep = deprioritized_models if deprioritized_models is not None else self._deprioritized_models
         parsed, used_model, in_t, out_t = await self._call_with_fallback(
             payload,
             preferred_model=self.fallback_model or self.primary_model,
+            deprioritized_models=active_dep,
             is_map_stage=True,
         )
         clusters = parsed.get("clusters")
-        if not isinstance(clusters, list):
-            return [], used_model, in_t, out_t
-        return [c for c in clusters if isinstance(c, dict)], used_model, in_t, out_t
+        out_clusters: List[Dict[str, Any]] = (
+            [c for c in clusters if isinstance(c, dict)] if isinstance(clusters, list) else []
+        )
+        raw_drops = parsed.get("drop_ids")
+        if isinstance(raw_drops, list):
+            clean_drops = [str(x).strip().upper() for x in raw_drops if str(x or "").strip()]
+            if clean_drops:
+                out_clusters.append({"item_ids": clean_drops, "merged_text": "", "drop": True})
+        return out_clusters, used_model, in_t, out_t

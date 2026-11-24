@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from src.chat_downloader import is_private_chat_key, load_chat_archive
+from src.chat_downloader import is_private_chat_key, load_chat_archive, read_chat_archive_header
 from src.chat_store import ChatListStore, clean_chat_reference, is_private_chat_entry
 from src.digest_store import DigestSettings
 from src.memory_utils import release_unused_memory
@@ -87,6 +87,10 @@ class PreparedDigestInput:
     window_start_ts: int
     window_end_ts: int
     cursors_for_empty: Dict[str, int] = field(default_factory=dict)
+    empty_window_count: int = 0
+    filtered_only_count: int = 0
+    total_skipped_ads: int = 0
+    total_skipped_noise: int = 0
 
 
 def estimate_tokens(text: str) -> int:
@@ -259,22 +263,25 @@ def prepare_public_digest_input(
     digest_settings: DigestSettings,
     lookback_hours: int = 8,
     dry_run: bool = False,
+    anchor_to_latest: Optional[bool] = None,
     now_utc: Optional[datetime] = None,
 ) -> PreparedDigestInput:
     """
     Собирает срез новых сообщений по всем публичным чатам/каналам из списка бота,
     исключая приватные чаты и сам целевой канал-дайджест.
-    При dry_run=True отсчитывает период lookback_hours назад от самого свежего доступного сообщения
-    в локальных архивах (чтобы режим «без синхронизации» анализировал полный период от последней выгрузки).
+    При anchor_to_latest=True (по умолчанию для dry_run без синхронизации) отсчитывает период
+    lookback_hours назад от самого свежего доступного сообщения в локальных архивах,
+    защищаясь от перекоса одним точечно обновлённым чатом.
     """
     ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_ts = int(ref_utc.timestamp())
     resolved_archive_dir = Path(archive_dir).resolve()
     all_entries = chat_store.list_chats()
 
+    should_anchor = bool(dry_run) if anchor_to_latest is None else bool(anchor_to_latest)
+    peeked_latest_ts: Dict[str, int] = {}
     anchor_end_ts = now_ts
-    if dry_run:
-        latest_available_ts = 0
+    if should_anchor:
         for entry in all_entries:
             raw_uname = str(entry.get("username") or "").strip()
             if not raw_uname:
@@ -290,10 +297,16 @@ def prepare_public_digest_input(
             arch_path = (Path(archive_dir) / f"{uname}.json").resolve()
             if arch_path.is_relative_to(resolved_archive_dir) and arch_path.exists():
                 ts = _peek_archive_latest_unixtime(arch_path)
-                if ts > latest_available_ts:
-                    latest_available_ts = ts
-        if latest_available_ts > 0:
-            anchor_end_ts = latest_available_ts
+                if ts > 0:
+                    peeked_latest_ts[uname] = ts
+
+        if peeked_latest_ts:
+            sorted_ts = sorted(peeked_latest_ts.values(), reverse=True)
+            outlier_gap = max(3600, max(1, int(lookback_hours)) * 1800)
+            if len(sorted_ts) >= 4 and (sorted_ts[0] - sorted_ts[1]) > outlier_gap:
+                anchor_end_ts = sorted_ts[1]
+            else:
+                anchor_end_ts = sorted_ts[0]
 
     cutoff_ts = anchor_end_ts - max(1, int(lookback_hours)) * 3600
 
@@ -302,6 +315,10 @@ def prepare_public_digest_input(
     cursors_for_empty: Dict[str, int] = {}
     skipped_private = 0
     total_public = 0
+    empty_window_count = 0
+    filtered_only_count = 0
+    total_skipped_ads = 0
+    total_skipped_noise = 0
     used_cursor_mode_any = False
 
     for entry in all_entries:
@@ -322,7 +339,35 @@ def prepare_public_digest_input(
         archive_path = (Path(archive_dir) / f"{uname}.json").resolve()
         if not archive_path.is_relative_to(resolved_archive_dir) or not archive_path.exists():
             skipped_empty.append(uname)
+            empty_window_count += 1
             continue
+
+        cursor_id = int(digest_settings.cursors.get(uname, 0))
+        use_time_window = dry_run or cursor_id <= 0
+        if not use_time_window:
+            used_cursor_mode_any = True
+
+        # Быстрый пропуск крупных неактивных архивов без полного json.load() в память
+        try:
+            file_size = archive_path.stat().st_size
+        except OSError:
+            file_size = 0
+        if file_size > 16384:
+            if not use_time_window:
+                hdr = read_chat_archive_header(archive_path)
+                hdr_last_id = int((hdr or {}).get("last_message_id") or 0)
+                if 0 < hdr_last_id <= cursor_id:
+                    skipped_empty.append(uname)
+                    empty_window_count += 1
+                    continue
+            else:
+                tail_ts = peeked_latest_ts.get(uname)
+                if tail_ts is None:
+                    tail_ts = _peek_archive_latest_unixtime(archive_path)
+                if 0 < tail_ts < cutoff_ts:
+                    skipped_empty.append(uname)
+                    empty_window_count += 1
+                    continue
 
         meta, raw_messages, _, archive_last_id = load_chat_archive(archive_path)
         raw_count = len(raw_messages)
@@ -335,11 +380,6 @@ def prepare_public_digest_input(
             if isinstance(raw_topics, dict)
             else {}
         )
-
-        cursor_id = int(digest_settings.cursors.get(uname, 0))
-        use_time_window = dry_run or cursor_id <= 0
-        if not use_time_window:
-            used_cursor_mode_any = True
 
         window_raw: List[Tuple[int, int, Dict[str, Any]]] = []
         window_ids: Set[int] = set()
@@ -368,6 +408,7 @@ def prepare_public_digest_input(
 
         if not window_raw:
             skipped_empty.append(uname)
+            empty_window_count += 1
             if not dry_run and max_seen_id > cursor_id:
                 cursors_for_empty[uname] = max_seen_id
             del meta, raw_messages, window_raw, window_ids
@@ -428,8 +469,11 @@ def prepare_public_digest_input(
             filtered_candidates.append((mid, msg_ts, msg, _truncate_text(body, MAX_MESSAGE_CHARS)))
 
         del window_raw
+        total_skipped_ads += skipped_ads
+        total_skipped_noise += skipped_noise
         if not filtered_candidates:
             skipped_empty.append(uname)
+            filtered_only_count += 1
             if not dry_run and max_window_id > cursor_id:
                 cursors_for_empty[uname] = max_window_id
             del parent_lookup, filtered_candidates
@@ -533,6 +577,10 @@ def prepare_public_digest_input(
         window_start_ts=effective_start_ts,
         window_end_ts=anchor_end_ts,
         cursors_for_empty=cursors_for_empty,
+        empty_window_count=empty_window_count,
+        filtered_only_count=filtered_only_count,
+        total_skipped_ads=total_skipped_ads,
+        total_skipped_noise=total_skipped_noise,
     )
 
 
@@ -541,7 +589,7 @@ def pack_sources_into_batches(
     *,
     max_batch_tokens: int = 45_000,
     large_source_threshold: int = 35_000,
-    max_sources_per_batch: int = 15,
+    max_sources_per_batch: int = 25,
 ) -> List[List[PreparedSource]]:
     """
     Адаптивно упаковывает источники в батчи для Gemini API:

@@ -14,6 +14,7 @@ from src.config import is_valid_gemini_model_id
 logger = logging.getLogger(__name__)
 
 MAX_RECENT_ITEMS_PER_SOURCE = 6
+MAX_GLOBAL_RECENT_ITEMS = 24
 MAX_CUSTOM_INSTRUCTIONS_LEN = 4000
 DEFAULT_DIGEST_MAX_MESSAGES = 2
 MIN_DIGEST_MAX_MESSAGES = 1
@@ -71,6 +72,7 @@ class DigestSettings:
     model_chain: List[str] = field(default_factory=list)
     cursors: Dict[str, int] = field(default_factory=dict)
     recent_items: Dict[str, List[str]] = field(default_factory=dict)
+    global_recent_items: List[str] = field(default_factory=list)
     last_run_at: Optional[str] = None
     last_run_status: Optional[str] = None
     last_run_summary: Optional[str] = None
@@ -137,6 +139,17 @@ class DigestSettings:
                 if items:
                     clean_recent[key] = items[-MAX_RECENT_ITEMS_PER_SOURCE:]
 
+        clean_global_recent: List[str] = []
+        if isinstance(self.global_recent_items, (list, tuple)):
+            seen_global = set()
+            for x in self.global_recent_items:
+                s = str(x or "").strip()[:240]
+                low_s = s.lower()
+                if s and low_s not in seen_global:
+                    seen_global.add(low_s)
+                    clean_global_recent.append(s)
+            clean_global_recent = clean_global_recent[-MAX_GLOBAL_RECENT_ITEMS:]
+
         target_id: Optional[int] = None
         if self.target_channel_id is not None:
             try:
@@ -168,6 +181,7 @@ class DigestSettings:
             model_chain=clean_models[:10],
             cursors=clean_cursors,
             recent_items=clean_recent,
+            global_recent_items=clean_global_recent,
             last_run_at=str(self.last_run_at) if self.last_run_at else None,
             last_run_status=str(self.last_run_status) if self.last_run_status else None,
             last_run_summary=str(self.last_run_summary) if self.last_run_summary else None,
@@ -191,6 +205,7 @@ def _clone_settings(settings: DigestSettings) -> DigestSettings:
         model_chain=list(data.get("model_chain") or []),
         cursors=dict(data["cursors"]),
         recent_items={k: list(v) for k, v in data["recent_items"].items()},
+        global_recent_items=list(data.get("global_recent_items") or []),
         last_run_at=data["last_run_at"],
         last_run_status=data["last_run_status"],
         last_run_summary=data["last_run_summary"],
@@ -263,6 +278,7 @@ class DigestStore:
                 model_chain=raw.get("model_chain") if isinstance(raw.get("model_chain"), list) else [],
                 cursors=raw.get("cursors") if isinstance(raw.get("cursors"), dict) else {},
                 recent_items=raw.get("recent_items") if isinstance(raw.get("recent_items"), dict) else {},
+                global_recent_items=raw.get("global_recent_items") if isinstance(raw.get("global_recent_items"), list) else [],
                 last_run_at=raw.get("last_run_at"),
                 last_run_status=raw.get("last_run_status"),
                 last_run_summary=raw.get("last_run_summary"),
@@ -401,6 +417,16 @@ class DigestStore:
                 cleaned = [str(x).strip()[:240] for x in items if str(x).strip()]
                 if cleaned:
                     current.recent_items[key] = cleaned[-MAX_RECENT_ITEMS_PER_SOURCE:]
+
+            combined_global = list(current.global_recent_items)
+            seen_g = {x.lower() for x in combined_global}
+            for items in new_recent_items.values():
+                for x in items:
+                    s = str(x or "").strip()[:240]
+                    if s and s.lower() not in seen_g:
+                        seen_g.add(s.lower())
+                        combined_global.append(s)
+            current.global_recent_items = combined_global[-MAX_GLOBAL_RECENT_ITEMS:]
 
             ref_iso = (
                 now_utc.astimezone(timezone.utc).isoformat(timespec="seconds")

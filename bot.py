@@ -778,6 +778,10 @@ class DigestRunOutcome:
     total_public_sources: int = 0
     total_items: int = 0
     dropped_unverified: int = 0
+    empty_window_sources: int = 0
+    filtered_only_sources: int = 0
+    llm_skipped_sources: int = 0
+    skipped_ads_messages: int = 0
     model_used: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
@@ -869,6 +873,17 @@ def _format_digest_stats_lines(
             f"• В выпуске <b>{outcome.active_sources} из {outcome.total_public_sources}</b> источников "
             f"<i>(в остальных без значимых обновлений)</i>"
         )
+        breakdown_parts: List[str] = []
+        if outcome.empty_window_sources > 0:
+            breakdown_parts.append(f"без новых постов: {outcome.empty_window_sources}")
+        if outcome.filtered_only_sources > 0:
+            breakdown_parts.append(f"шум/реклама: {outcome.filtered_only_sources}")
+        if outcome.llm_skipped_sources > 0:
+            breakdown_parts.append(f"отсеяно ИИ: {outcome.llm_skipped_sources}")
+        if outcome.skipped_ads_messages > 0:
+            breakdown_parts.append(f"рекламных постов скрыто: {outcome.skipped_ads_messages}")
+        if breakdown_parts:
+            sources_line += f"\n  ↳ <i>{', '.join(breakdown_parts)}</i>"
     else:
         sources_line = f"• Источников в выпуске: <b>{outcome.active_sources}/{outcome.total_public_sources}</b>"
     return (
@@ -946,7 +961,9 @@ async def perform_digest_generation(
     bot: Bot,
     *,
     dry_run: bool = False,
+    anchor_to_latest: Optional[bool] = None,
     preview_chat_id: Optional[int] = None,
+    stage_callback: Optional[Callable[[str], Awaitable[None]]] = None,
     active_chat_store: Optional[ChatListStore] = None,
     active_digest_store: Optional[DigestStore] = None,
     active_schedule_store: Optional[ScheduleStore] = None,
@@ -994,6 +1011,7 @@ async def perform_digest_generation(
         digest_settings=dcfg,
         lookback_hours=lookback_hours,
         dry_run=dry_run,
+        anchor_to_latest=anchor_to_latest,
         now_utc=now_utc,
     )
 
@@ -1019,6 +1037,9 @@ async def perform_digest_generation(
             status="skipped",
             summary="новых сообщений нет",
             total_public_sources=prepared.total_public_sources,
+            empty_window_sources=prepared.empty_window_count,
+            filtered_only_sources=prepared.filtered_only_count,
+            skipped_ads_messages=prepared.total_skipped_ads,
         )
 
     owns_client = active_llm_client is None
@@ -1028,19 +1049,44 @@ async def perform_digest_generation(
         primary_model=model_chain[0],
         fallback_models=model_chain[1:],
     )
+    inter_delay = 13.0 if owns_client else 0.0
     dedup_clusters: Optional[List[Dict[str, Any]]] = None
+
+    async def _on_batch_stage(batch_num: int, total_batches: int) -> None:
+        if stage_callback is not None:
+            label = (
+                f"анализ Gemini (батч {batch_num}/{total_batches}, источников: {len(prepared.sources)})"
+                if total_batches > 1
+                else f"анализ Gemini (источников: {len(prepared.sources)})"
+            )
+            await stage_callback(label)
+
     try:
         gen = await client.generate_digest(
             prepared.sources,
             custom_instructions=dcfg.custom_instructions,
             max_messages=dcfg.max_messages,
-            inter_batch_delay_seconds=13.0 if owns_client else 0.0,
+            inter_batch_delay_seconds=inter_delay,
+            stage_callback=_on_batch_stage,
         )
         verified = verify_digest_sources(gen.raw_sources, prepared.sources)
         dedup_input = build_dedup_prompt_items(verified)
-        if len(dedup_input) >= 2 and len({str(x.get("source_key") or "") for x in dedup_input}) >= 2:
+        distinct_sources = len({str(x.get("source_key") or "") for x in dedup_input})
+        raw_items_chars = sum(len(str(x.get("text") or "")) + 40 for x in dedup_input)
+        needs_second_pass = len(dedup_input) >= 2 and (
+            distinct_sources >= 2
+            or raw_items_chars > max(1, int(dcfg.max_messages)) * 2800
+        )
+        if needs_second_pass:
+            if stage_callback is not None:
+                await stage_callback("финальная склейка дублей и вёрстка под лимит")
             try:
-                dedup_clusters, _dedup_model, d_in, d_out = await client.deduplicate_items(dedup_input)
+                dedup_clusters, _dedup_model, d_in, d_out = await client.deduplicate_items(
+                    dedup_input,
+                    max_messages=dcfg.max_messages,
+                    global_recent_items=dcfg.global_recent_items,
+                    inter_batch_delay_seconds=inter_delay,
+                )
                 gen.input_tokens += d_in
                 gen.output_tokens += d_out
                 gen.api_calls += 1
@@ -1070,6 +1116,7 @@ async def perform_digest_generation(
 
     dropped_unverified = sum(v.dropped_unverified_count for v in verified)
     active_verified = [v for v in verified if v.items]
+    llm_skipped_count = max(0, len(verified) - len(active_verified))
     total_items = sum(len(v.items) for v in active_verified)
 
     rendered_parts = render_digest_messages(
@@ -1232,6 +1279,10 @@ async def perform_digest_generation(
         total_public_sources=prepared.total_public_sources,
         total_items=total_items,
         dropped_unverified=dropped_unverified,
+        empty_window_sources=prepared.empty_window_count,
+        filtered_only_sources=prepared.filtered_only_count,
+        llm_skipped_sources=llm_skipped_count,
+        skipped_ads_messages=prepared.total_skipped_ads,
         model_used=gen.primary_model_label,
         input_tokens=gen.input_tokens,
         output_tokens=gen.output_tokens,
@@ -3859,6 +3910,7 @@ async def fsm_schedule_tz(message: Message, state: FSMContext) -> None:
 
 async def _sync_public_chats_local_only(
     *,
+    progress_callback: Optional[Callable[[int, int, str], Awaitable[None]]] = None,
     active_telethon: Optional[TelethonManager] = None,
     active_chat_store: Optional[ChatListStore] = None,
     active_digest_store: Optional[DigestStore] = None,
@@ -3884,13 +3936,19 @@ async def _sync_public_chats_local_only(
         return 0
 
     synced = 0
+    total_pub = len(public_chats)
 
     async def _loop() -> None:
         nonlocal synced
-        for item in public_chats:
+        for idx, item in enumerate(public_chats, start=1):
             uname = str(item.get("username") or "").strip().lower()
             if not uname:
                 continue
+            if progress_callback is not None:
+                try:
+                    await progress_callback(idx, total_pub, uname)
+                except Exception:
+                    pass
             try:
                 sync_kwargs_pub: Dict[str, Any] = {
                     "username": uname,
@@ -3928,17 +3986,39 @@ async def _run_digest_test_task(
         else "⏳ <b>Тестовый дайджест:</b> формирую сводку по уже скачанным архивам (без синхронизации)..."
     )
     status_msg = await send_safe_message(bot, chat_id, start_text)
+    last_edit_ts = 0.0
+
+    async def _on_sync_progress(idx: int, total: int, uname: str) -> None:
+        nonlocal last_edit_ts
+        now = time.monotonic()
+        if status_msg is None or (idx not in (1, total) and (now - last_edit_ts) < 2.5):
+            return
+        last_edit_ts = now
+        await _safe_edit_text(
+            status_msg,
+            f"⏳ <b>Тестовый дайджест:</b> докачка чатов [{idx}/{total}] — <code>@{html.escape(uname)}</code>...",
+        )
+
+    async def _on_digest_stage(stage_label: str) -> None:
+        if status_msg is not None:
+            await _safe_edit_text(
+                status_msg,
+                f"⏳ <b>Тестовый дайджест:</b> {html.escape(stage_label)}...",
+            )
+
     async with _sync_pipeline_lock:
         try:
             if sync_chats:
                 try:
-                    await _sync_public_chats_local_only()
+                    await _sync_public_chats_local_only(progress_callback=_on_sync_progress)
                 except Exception as exc:
                     logger.warning("Пропускаю Telethon-докачку перед тестом дайджеста: %s", exc)
             outcome = await perform_digest_generation(
                 bot,
                 dry_run=True,
+                anchor_to_latest=not sync_chats,
                 preview_chat_id=chat_id,
+                stage_callback=_on_digest_stage,
             )
             if outcome.status == "ok":
                 stats = _format_digest_stats_lines(outcome, fallback_model=cfg.DIGEST_MODEL)
@@ -3973,11 +4053,35 @@ async def _run_digest_publish_now_task(bot: Bot, chat_id: int) -> None:
         chat_id,
         "⏳ <b>Публикация дайджеста:</b> обновляю публичные чаты и формирую выпуск...",
     )
+    last_edit_ts = 0.0
+
+    async def _on_sync_progress(idx: int, total: int, uname: str) -> None:
+        nonlocal last_edit_ts
+        now = time.monotonic()
+        if status_msg is None or (idx not in (1, total) and (now - last_edit_ts) < 2.5):
+            return
+        last_edit_ts = now
+        await _safe_edit_text(
+            status_msg,
+            f"⏳ <b>Публикация дайджеста:</b> докачка чатов [{idx}/{total}] — <code>@{html.escape(uname)}</code>...",
+        )
+
+    async def _on_digest_stage(stage_label: str) -> None:
+        if status_msg is not None:
+            await _safe_edit_text(
+                status_msg,
+                f"⏳ <b>Публикация дайджеста:</b> {html.escape(stage_label)}...",
+            )
+
     async with _sync_pipeline_lock:
         try:
-            await _sync_public_chats_local_only()
+            await _sync_public_chats_local_only(progress_callback=_on_sync_progress)
             dcfg = digest_store.load()
-            outcome = await perform_digest_generation(bot, dry_run=False)
+            outcome = await perform_digest_generation(
+                bot,
+                dry_run=False,
+                stage_callback=_on_digest_stage,
+            )
             report_line = _format_digest_outcome_report_line(outcome, dcfg.target_channel_label())
             await send_safe_message(bot, chat_id, report_line)
         except Exception as exc:

@@ -144,6 +144,10 @@ class ChatListStore:
                 entry["chat_type"] = meta.get("type")
                 entry["total_messages"] = int(meta.get("total_messages") or 0)
                 entry["last_message_id"] = int(meta.get("last_message_id") or 0)
+                if meta.get("id") is not None:
+                    entry["chat_id"] = int(meta["id"])
+                if meta.get("access_hash") is not None:
+                    entry["access_hash"] = int(meta["access_hash"])
         return entry
 
     def _seed_entries(self) -> List[Dict[str, Any]]:
@@ -260,14 +264,33 @@ class ChatListStore:
                     if parsed_priv and not item.get("chat_id"):
                         item["chat_id"] = parsed_priv[1]
                 archive_path = self.archive_dir / f"{uname}.json"
-                if archive_path.exists() and item.get("total_messages") is None:
-                    meta = read_chat_archive_header(archive_path)
-                    if meta:
-                        item["title"] = meta.get("name") or item.get("title")
-                        item["chat_type"] = meta.get("type") or item.get("chat_type")
-                        item["total_messages"] = int(meta.get("total_messages") or 0)
-                        item["last_message_id"] = int(meta.get("last_message_id") or 0)
-                        changed = True
+                if archive_path.exists():
+                    try:
+                        arch_mtime = archive_path.stat().st_mtime_ns
+                    except OSError:
+                        arch_mtime = 0
+                    needs_header = (
+                        item.get("total_messages") is None
+                        or (
+                            (item.get("chat_id") is None or item.get("access_hash") is None)
+                            and item.get("_header_mtime_ns") != arch_mtime
+                        )
+                    )
+                    if needs_header:
+                        meta = read_chat_archive_header(archive_path)
+                        if meta:
+                            item["title"] = meta.get("name") or item.get("title")
+                            item["chat_type"] = meta.get("type") or item.get("chat_type")
+                            if item.get("total_messages") is None:
+                                item["total_messages"] = int(meta.get("total_messages") or 0)
+                            if not item.get("last_message_id"):
+                                item["last_message_id"] = int(meta.get("last_message_id") or 0)
+                            if meta.get("id") is not None and item.get("chat_id") is None:
+                                item["chat_id"] = int(meta["id"])
+                            if meta.get("access_hash") is not None and item.get("access_hash") is None:
+                                item["access_hash"] = int(meta["access_hash"])
+                            item["_header_mtime_ns"] = arch_mtime
+                            changed = True
                 chats.append(item)
 
             if changed:

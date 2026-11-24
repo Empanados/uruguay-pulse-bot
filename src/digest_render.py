@@ -477,9 +477,10 @@ def _render_category_block_lines(
             if iid:
                 id_to_pair[iid] = (src, item)
 
-    # 1. Применяем LLM-кластеры дублей (если переданы), проверяя валидность ID внутри этой рубрики
+    # 1. Применяем LLM-кластеры дублей/сжатия и список drop_ids (если переданы), проверяя валидность ID внутри этой рубрики
     merged_groups: List[Tuple[str, List[Tuple[VerifiedSourceDigest, List[Tuple[int, str]]]]]] = []
     consumed_ids: set[int] = set()
+    dropped_item_objs: set[int] = set()
 
     if dedup_clusters and id_to_pair:
         for cluster in dedup_clusters:
@@ -488,19 +489,35 @@ def _render_category_block_lines(
             raw_ids = cluster.get("item_ids")
             if not isinstance(raw_ids, list):
                 continue
+            if cluster.get("drop"):
+                for raw_id in raw_ids:
+                    iid = str(raw_id or "").strip().upper()
+                    pair = id_to_pair.get(iid)
+                    if pair is not None:
+                        dropped_item_objs.add(id(pair[1]))
+                continue
+
             picked: List[Tuple[VerifiedSourceDigest, VerifiedItem]] = []
             for raw_id in raw_ids:
                 iid = str(raw_id or "").strip().upper()
                 pair = id_to_pair.get(iid)
-                if pair is None or id(pair[1]) in consumed_ids:
+                if pair is None or id(pair[1]) in consumed_ids or id(pair[1]) in dropped_item_objs:
                     continue
                 picked.append(pair)
-            if len(picked) < 2:
+            if not picked:
+                continue
+            raw_merged = _clean_item_text(str(cluster.get("merged_text") or ""))
+            merged_text = _strip_redundant_category_prefix(raw_merged)
+            if len(picked) == 1:
+                if not merged_text:
+                    continue
+                consumed_ids.add(id(picked[0][1]))
+                merged_groups.append(
+                    (merged_text, [(picked[0][0], list(picked[0][1].citations))])
+                )
                 continue
             for _, it in picked:
                 consumed_ids.add(id(it))
-            raw_merged = _clean_item_text(str(cluster.get("merged_text") or ""))
-            merged_text = _strip_redundant_category_prefix(raw_merged)
             if not merged_text:
                 merged_text = max(
                     (_strip_redundant_category_prefix(it.text) for _, it in picked),
@@ -509,6 +526,15 @@ def _render_category_block_lines(
             merged_groups.append(
                 (merged_text, [(s, list(it.citations)) for s, it in picked])
             )
+
+        # Защита от полного опустошения рубрики через drop_ids: оставляем хотя бы первый пункт рубрики
+        if dropped_item_objs and not merged_groups:
+            remaining_count = sum(
+                1 for _, it in ordered if id(it) not in consumed_ids and id(it) not in dropped_item_objs
+            )
+            if remaining_count == 0 and ordered:
+                dropped_item_objs.discard(id(ordered[0][1]))
+        consumed_ids.update(dropped_item_objs)
 
     # 2. Все оставшиеся пункты доклеиваем точным/лексическим фоллбэком (если это дубль с другим источником)
     for src, item in ordered:
@@ -599,65 +625,91 @@ def render_digest_messages(
         for cat_key, _, _ in DIGEST_CATEGORIES:
             entries = by_category.get(cat_key)
             if entries:
-                raw_sections.append(
-                    _render_category_block_lines(
-                        cat_key,
-                        entries,
-                        dedup_clusters=dedup_clusters,
-                        id_by_item_obj=id_by_item_obj,
-                    )
+                sec_hdr, sec_bullets = _render_category_block_lines(
+                    cat_key,
+                    entries,
+                    dedup_clusters=dedup_clusters,
+                    id_by_item_obj=id_by_item_obj,
                 )
+                if sec_bullets:
+                    raw_sections.append((sec_hdr, list(sec_bullets)))
     else:
         for src in active_sources:
-            raw_sections.append(_render_source_block_lines(src))
+            sec_hdr, sec_bullets = _render_source_block_lines(src)
+            if sec_bullets:
+                raw_sections.append((sec_hdr, list(sec_bullets)))
 
-    for sec_header, bullet_lines in raw_sections:
-        full_block = "\n".join([sec_header, *bullet_lines])
-        if len(full_block) <= block_budget:
-            rendered_blocks.append(full_block)
-            continue
+    if not raw_sections:
+        return []
 
-        cur_header = sec_header
-        cur_lines = [cur_header]
-        cur_len = len(cur_header)
-        for bullet in bullet_lines:
-            addition = len(bullet) + 1
-            if len(cur_lines) > 1 and cur_len + addition > block_budget:
+    def _pack_sections_to_messages(sections: Sequence[Tuple[str, List[str]]]) -> List[str]:
+        rendered_blocks: List[str] = []
+        for sec_header, bullet_lines in sections:
+            if not bullet_lines:
+                continue
+            full_block = "\n".join([sec_header, *bullet_lines])
+            if len(full_block) <= block_budget:
+                rendered_blocks.append(full_block)
+                continue
+
+            cur_header = sec_header
+            cur_lines = [cur_header]
+            cur_len = len(cur_header)
+            for bullet in bullet_lines:
+                addition = len(bullet) + 1
+                if len(cur_lines) > 1 and cur_len + addition > block_budget:
+                    rendered_blocks.append("\n".join(cur_lines))
+                    cur_header = f"{sec_header} <i>(продолжение)</i>"
+                    cur_lines = [cur_header, bullet]
+                    cur_len = len(cur_header) + addition
+                else:
+                    cur_lines.append(bullet)
+                    cur_len += addition
+            if len(cur_lines) > 1:
                 rendered_blocks.append("\n".join(cur_lines))
-                cur_header = f"{sec_header} <i>(продолжение)</i>"
-                cur_lines = [cur_header, bullet]
-                cur_len = len(cur_header) + addition
+
+        packed: List[str] = []
+        current_parts: List[str] = [header_html]
+        current_len = len(header_html)
+
+        for block in rendered_blocks:
+            sep_len = 2  # "\n\n"
+            if len(current_parts) > 1 and current_len + sep_len + len(block) > max_len:
+                packed.append("\n\n".join(current_parts))
+                current_parts = [block]
+                current_len = len(block)
+            elif len(current_parts) == 1 and current_len + sep_len + len(block) > max_len:
+                packed.append("\n\n".join(current_parts))
+                current_parts = [block]
+                current_len = len(block)
             else:
-                cur_lines.append(bullet)
-                cur_len += addition
-        if len(cur_lines) > 1:
-            rendered_blocks.append("\n".join(cur_lines))
+                current_parts.append(block)
+                current_len += sep_len + len(block)
 
-    # Собираем сообщения, не разрывая блоки
-    messages: List[str] = []
-    current_parts: List[str] = [header_html]
-    current_len = len(header_html)
+        if current_parts:
+            packed.append("\n\n".join(current_parts))
+        return packed
 
-    for block in rendered_blocks:
-        sep_len = 2  # "\n\n"
-        if len(current_parts) > 1 and current_len + sep_len + len(block) > max_len:
-            messages.append("\n\n".join(current_parts))
-            current_parts = [block]
-            current_len = len(block)
-        elif len(current_parts) == 1 and current_len + sep_len + len(block) > max_len:
-            # Даже первый блок + шапка чуть больше max_len — отправляем шапку с первым блоком в пределах лимита
-            messages.append("\n\n".join(current_parts))
-            current_parts = [block]
-            current_len = len(block)
-        else:
-            current_parts.append(block)
-            current_len += sep_len + len(block)
+    messages = _pack_sections_to_messages(raw_sections)
 
-    if current_parts:
-        messages.append("\n\n".join(current_parts))
+    if max_messages is not None and int(max_messages) >= 1:
+        target_max_msg = int(max_messages)
+        # Если после LLM-склейки (или при её пропуске) объём всё ещё превышает max_messages,
+        # равномерно сокращаем лишние пункты в самых длинных рубриках, сохраняя все рубрики в выпуске.
+        while len(messages) > target_max_msg:
+            longest_idx = -1
+            longest_len = 1
+            for idx, (_, bullets) in enumerate(raw_sections):
+                if len(bullets) > longest_len:
+                    longest_len = len(bullets)
+                    longest_idx = idx
+            if longest_idx < 0:
+                break
+            raw_sections[longest_idx][1].pop()
+            messages = _pack_sections_to_messages(raw_sections)
 
-    if max_messages is not None and int(max_messages) >= 1 and len(messages) > int(max_messages):
-        messages = messages[: int(max_messages)]
+        if len(messages) > target_max_msg:
+            messages = messages[:target_max_msg]
 
     # Если вышло несколько частей, добавим аккуратную нумерацию продолжениям
     if len(messages) > 1:

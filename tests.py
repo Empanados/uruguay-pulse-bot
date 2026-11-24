@@ -4479,12 +4479,203 @@ class DigestChannelTests(unittest.TestCase):
                 active_sources=5,
                 total_public_sources=52,
                 total_items=10,
+                empty_window_sources=40,
+                filtered_only_sources=4,
+                llm_skipped_sources=3,
+                skipped_ads_messages=7,
                 model_used="gemini-4-hydrogen",
                 input_tokens=100,
                 output_tokens=50,
             )
             stats_html = bot._format_digest_stats_lines(outcome_quiet)
             self.assertIn("В выпуске <b>5 из 52</b> источников <i>(в остальных без значимых обновлений)</i>", stats_html)
+            self.assertIn("без новых постов: 40, шум/реклама: 4, отсеяно ИИ: 3, рекламных постов скрыто: 7", stats_html)
+
+            # 4. Режим «С синхронизацией» (anchor_to_latest=False) якорит окно от now_utc, а не от старого архива
+            save_chat_archive_atomic(
+                archive_path=archive_dir / "uy_news.json",
+                chat_id=101,
+                chat_title="Новости Уругвая",
+                chat_type="public_channel",
+                username="uy_news",
+                last_message_id=12,
+                access_hash=987654321,
+                messages=[
+                    {"id": 11, "date_unixtime": str(t_earlier_in_window), "text": "Утренняя новость 11ч назад"},
+                    {"id": 12, "date_unixtime": str(t_last_sync_msg), "text": "Новость 4 часа назад"},
+                ],
+            )
+            prep_live_window = prepare_public_digest_input(
+                chat_store=cs,
+                archive_dir=archive_dir,
+                digest_settings=dcfg,
+                lookback_hours=8,
+                dry_run=True,
+                anchor_to_latest=False,
+                now_utc=now_dt,
+            )
+            self.assertEqual(prep_live_window.window_end_ts, now_ts)
+            self.assertEqual([m.msg_id for m in prep_live_window.sources[0].messages], [12])
+
+            # 5. Гидратация chat_id и access_hash из шапки архива в ChatListStore
+            hydrated = cs.get_chat("uy_news")
+            self.assertIsNotNone(hydrated)
+            self.assertEqual(hydrated.get("chat_id"), 101)
+            self.assertEqual(hydrated.get("access_hash"), 987654321)
+
+    def test_second_pass_drop_ids_condensation_and_proportional_category_trim(self) -> None:
+        from src.digest_llm import GeminiDigestClient
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_render import build_dedup_prompt_items, render_digest_messages, verify_digest_sources
+        from src.digest_store import DigestStore
+
+        def _make_src(uname: str, title: str, base_id: int) -> PreparedSource:
+            return PreparedSource(
+                username=uname,
+                title=title,
+                chat_type="public_channel",
+                is_channel=True,
+                total_new_messages=5,
+                kept_messages=5,
+                max_msg_id=base_id + 5,
+                min_unixtime=1_795_340_000,
+                max_unixtime=1_795_368_800,
+                index_map={
+                    f"M{i}": IndexedMessage(
+                        f"M{i}",
+                        base_id + i,
+                        uname,
+                        f"https://t.me/{uname}/{base_id + i}",
+                        "Author",
+                        "2026-11-23 12:00",
+                        1_795_350_000,
+                        f"Msg {i}",
+                    )
+                    for i in range(1, 6)
+                },
+            )
+
+        s1 = _make_src("fin_uy", "Финансы Уругвая", 100)
+        s2 = _make_src("life_uy", "Жизнь в Уругвае", 200)
+        raw_payload = [
+            {
+                "source_key": "fin_uy",
+                "items": [
+                    {"text": "Банк Itaú обновил лимиты переводов до 10 000 USD.", "category": "finance", "source_ids": ["M1"]},
+                    {"text": "Второстепенная заметка про банкомат на углу.", "category": "finance", "source_ids": ["M2"]},
+                    {"text": "Концерт в парке Родо состоится 28 ноября в 19:00, вход свободный.", "category": "events", "source_ids": ["M3"]},
+                ],
+            },
+            {
+                "source_key": "life_uy",
+                "items": [
+                    {"text": "Сантехник в Поситос: ремонт труб и бойлеров, выезд в день обращения.", "category": "services", "source_ids": ["M1"]},
+                ],
+            },
+        ]
+        verified = verify_digest_sources(raw_payload, [s1, s2])
+        dedup_items = build_dedup_prompt_items(verified)
+        self.assertEqual(len(dedup_items), 4)
+
+        # Второй проход LLM: сжимает I1, удаляет второстепенный I2 через drop_ids, оставляя events и services
+        async def fake_dedup_trim(model: str, payload: dict) -> tuple[int, str]:
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "clusters": [
+                                                    {
+                                                        "item_ids": ["I1"],
+                                                        "merged_text": "**Itaú:** лимит переводов повышен до 10 000 USD.",
+                                                    }
+                                                ],
+                                                "drop_ids": ["I2"],
+                                            },
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 35},
+                }
+            )
+
+        client = GeminiDigestClient("fake-key", max_retries=0, request_fn=fake_dedup_trim)
+        client._deprioritized_models.add("gemini-4-hydrogen")
+        clusters, used_model, _, _ = asyncio.run(
+            client.deduplicate_items(
+                dedup_items,
+                max_messages=1,
+                global_recent_items=["Старая тема из прошлого выпуска"],
+            )
+        )
+        # Убеждаемся, что deprioritized_models сохранился между вызовами клиента
+        self.assertIn("gemini-4-hydrogen", client._deprioritized_models)
+
+        rendered = render_digest_messages(
+            verified,
+            total_public_sources=2,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            max_messages=1,
+            dedup_clusters=clusters,
+        )
+        self.assertEqual(len(rendered), 1)
+        self.assertIn("<b>Itaú:</b> лимит переводов повышен до 10 000 USD.", rendered[0])
+        self.assertNotIn("банкомат на углу", rendered[0])
+        self.assertIn("Концерт в парке Родо", rendered[0])
+        self.assertIn("Сантехник в Поситос", rendered[0])
+
+        # Пропорциональное сжатие в рендерере при переполнении max_messages=1 сохраняет все рубрики (включая Услуги)
+        many_finance = [
+            {"text": f"Финансовая новость номер {i} с подробностями и деталями ({'x' * 140}).", "category": "finance", "source_ids": [f"M{(i % 5) + 1}"]}
+            for i in range(1, 7)
+        ]
+        many_docs = [
+            {"text": f"Новость про документы номер {i} с деталями ({'y' * 140}).", "category": "docs_laws", "source_ids": [f"M{(i % 5) + 1}"]}
+            for i in range(1, 5)
+        ]
+        raw_overflow = [
+            {"source_key": "fin_uy", "items": many_finance},
+            {
+                "source_key": "life_uy",
+                "items": many_docs + [
+                    {"text": "Важный мастер по ремонту кондиционеров в Монтевидео.", "category": "services", "source_ids": ["M1"]},
+                ],
+            },
+        ]
+        ver_overflow = verify_digest_sources(raw_overflow, [s1, s2])
+        trimmed_posts = render_digest_messages(
+            ver_overflow,
+            total_public_sources=2,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            max_len=1400,
+            max_messages=1,
+        )
+        self.assertEqual(len(trimmed_posts), 1)
+        # Последняя рубрика «Услуги» не должна быть отрезана!
+        self.assertIn("Услуги", trimmed_posts[0])
+        self.assertIn("мастер по ремонту кондиционеров", trimmed_posts[0])
+
+        # Проверка сохранения global_recent_items в DigestStore
+        with tempfile.TemporaryDirectory() as tmp:
+            ds = DigestStore(Path(tmp) / "digest_settings.json")
+            committed = ds.commit_digest_run(
+                new_cursors={"fin_uy": 105},
+                new_recent_items={"fin_uy": ["Тема 1", "Тема 2"], "life_uy": ["Тема 2", "Тема 3"]},
+                status="ok",
+                summary="ok",
+            )
+            self.assertEqual(committed.global_recent_items, ["Тема 1", "Тема 2", "Тема 3"])
 
 
 if __name__ == "__main__":
