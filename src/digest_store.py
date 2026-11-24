@@ -74,6 +74,7 @@ class DigestSettings:
     recent_items: Dict[str, List[str]] = field(default_factory=dict)
     global_recent_items: List[str] = field(default_factory=list)
     last_run_at: Optional[str] = None
+    last_window_end_ts: Optional[int] = None
     last_run_status: Optional[str] = None
     last_run_summary: Optional[str] = None
     last_model_used: Optional[str] = None
@@ -170,6 +171,9 @@ class DigestSettings:
         raw_max_msg = _safe_int(self.max_messages, DEFAULT_DIGEST_MAX_MESSAGES)
         clean_max_messages = max(MIN_DIGEST_MAX_MESSAGES, min(MAX_DIGEST_MAX_MESSAGES, raw_max_msg))
 
+        raw_win_end = _safe_int(self.last_window_end_ts, 0)
+        clean_win_end = raw_win_end if raw_win_end > 0 else None
+
         return DigestSettings(
             enabled=bool(self.enabled and target_id is not None),
             target_channel_id=target_id,
@@ -183,6 +187,7 @@ class DigestSettings:
             recent_items=clean_recent,
             global_recent_items=clean_global_recent,
             last_run_at=str(self.last_run_at) if self.last_run_at else None,
+            last_window_end_ts=clean_win_end,
             last_run_status=str(self.last_run_status) if self.last_run_status else None,
             last_run_summary=str(self.last_run_summary) if self.last_run_summary else None,
             last_model_used=str(self.last_model_used) if self.last_model_used else None,
@@ -207,6 +212,7 @@ def _clone_settings(settings: DigestSettings) -> DigestSettings:
         recent_items={k: list(v) for k, v in data["recent_items"].items()},
         global_recent_items=list(data.get("global_recent_items") or []),
         last_run_at=data["last_run_at"],
+        last_window_end_ts=data.get("last_window_end_ts"),
         last_run_status=data["last_run_status"],
         last_run_summary=data["last_run_summary"],
         last_model_used=data["last_model_used"],
@@ -280,6 +286,7 @@ class DigestStore:
                 recent_items=raw.get("recent_items") if isinstance(raw.get("recent_items"), dict) else {},
                 global_recent_items=raw.get("global_recent_items") if isinstance(raw.get("global_recent_items"), list) else [],
                 last_run_at=raw.get("last_run_at"),
+                last_window_end_ts=_safe_int(raw.get("last_window_end_ts"), 0) or None,
                 last_run_status=raw.get("last_run_status"),
                 last_run_summary=raw.get("last_run_summary"),
                 last_model_used=raw.get("last_model_used"),
@@ -398,6 +405,7 @@ class DigestStore:
         model_used: str = "",
         input_tokens: int = 0,
         output_tokens: int = 0,
+        window_end_ts: Optional[int] = None,
         now_utc: Optional[datetime] = None,
     ) -> DigestSettings:
         with self._lock:
@@ -428,12 +436,12 @@ class DigestStore:
                         combined_global.append(s)
             current.global_recent_items = combined_global[-MAX_GLOBAL_RECENT_ITEMS:]
 
-            ref_iso = (
-                now_utc.astimezone(timezone.utc).isoformat(timespec="seconds")
-                if now_utc is not None
-                else _now_iso_utc()
-            )
-            current.last_run_at = ref_iso
+            ref_dt = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+            current.last_run_at = ref_dt.isoformat(timespec="seconds")
+            if window_end_ts is not None and int(window_end_ts) > 0:
+                current.last_window_end_ts = int(window_end_ts)
+            else:
+                current.last_window_end_ts = int(ref_dt.timestamp())
             current.last_run_status = status
             current.last_run_summary = summary
             if model_used:

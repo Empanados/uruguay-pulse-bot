@@ -308,7 +308,14 @@ def prepare_public_digest_input(
             else:
                 anchor_end_ts = sorted_ts[0]
 
-    cutoff_ts = anchor_end_ts - max(1, int(lookback_hours)) * 3600
+    prev_window_end = int(digest_settings.last_window_end_ts or 0)
+    has_seamless_prev = (
+        not should_anchor
+        and prev_window_end > 0
+        and prev_window_end < anchor_end_ts
+        and (anchor_end_ts - prev_window_end) <= 7 * 86400
+    )
+    cutoff_ts = prev_window_end if has_seamless_prev else (anchor_end_ts - max(1, int(lookback_hours)) * 3600)
 
     sources: List[PreparedSource] = []
     skipped_empty: List[str] = []
@@ -565,7 +572,7 @@ def prepare_public_digest_input(
             release_unused_memory()
 
     effective_start_ts = cutoff_ts
-    if used_cursor_mode_any and sources:
+    if not has_seamless_prev and used_cursor_mode_any and sources:
         actual_min = min((s.min_unixtime for s in sources if s.min_unixtime > 0), default=cutoff_ts)
         effective_start_ts = min(cutoff_ts, actual_min)
 

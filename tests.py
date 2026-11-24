@@ -4527,6 +4527,25 @@ class DigestChannelTests(unittest.TestCase):
             self.assertEqual(hydrated.get("chat_id"), 101)
             self.assertEqual(hydrated.get("access_hash"), 987654321)
 
+            # 6. Бесшовное общее окно по last_window_end_ts даже при внеплановом ручном запуске
+            t_prev_end = int(datetime(2026, 11, 24, 6, 1, tzinfo=timezone.utc).timestamp())
+            t_manual_now = datetime(2026, 11, 24, 14, 19, tzinfo=timezone.utc)
+            dcfg_seamless = DigestSettings(
+                enabled=True,
+                target_channel_id=-100999,
+                last_window_end_ts=t_prev_end,
+            )
+            prep_seamless = prepare_public_digest_input(
+                chat_store=cs,
+                archive_dir=archive_dir,
+                digest_settings=dcfg_seamless,
+                lookback_hours=8,
+                dry_run=False,
+                now_utc=t_manual_now,
+            )
+            self.assertEqual(prep_seamless.window_start_ts, t_prev_end)
+            self.assertEqual(prep_seamless.window_end_ts, int(t_manual_now.timestamp()))
+
     def test_second_pass_drop_ids_condensation_and_proportional_category_trim(self) -> None:
         from src.digest_llm import GeminiDigestClient
         from src.digest_prep import IndexedMessage, PreparedSource

@@ -1217,6 +1217,7 @@ async def perform_digest_generation(
                     model_used=gen.primary_model_label,
                     input_tokens=gen.input_tokens,
                     output_tokens=gen.output_tokens,
+                    window_end_ts=prepared.window_end_ts,
                     now_utc=now_utc,
                 )
             else:
@@ -1261,6 +1262,7 @@ async def perform_digest_generation(
             model_used=gen.primary_model_label,
             input_tokens=gen.input_tokens,
             output_tokens=gen.output_tokens,
+            window_end_ts=prepared.window_end_ts,
             now_utc=now_utc,
         )
         # Безопасно подрезаем уже переваренные дайджестом сообщения (с сохранением хвоста 48ч).
