@@ -4870,6 +4870,99 @@ class DigestChannelTests(unittest.TestCase):
             self.assertEqual(cfg.get_gemini_api_key(dry_run=False), "")
             self.assertEqual(cfg.get_gemini_api_key(dry_run=True), "dry-only-key")
 
+        # 5. На втором проходе после 503 модели с 429 НЕ опрашиваются повторно (фикс dep = deprioritized_models)
+        from src.digest_llm import GeminiDigestClient
+        from src.digest_prep import IndexedMessage, PreparedSource
+
+        calls_log: list[tuple[str, str]] = []
+        client_ref: list[GeminiDigestClient] = []
+
+        async def fake_429_503_req(model: str, payload: dict) -> tuple[int, str]:
+            active_key = client_ref[0].api_key
+            calls_log.append((active_key, model))
+            if model in ("gemini-4-hydrogen", "gemini-flash-latest"):
+                return 429, '{"error": {"message": "Quota exceeded"}}'
+            # Первая попытка на lite даёт 503, на втором проходе — 200 OK
+            if sum(1 for _, m in calls_log if m == "gemini-3.5-flash-lite") == 1:
+                return 503, '{"error": {"message": "High demand"}}'
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {"parts": [{"text": '{"sources": []}'}]},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+                }
+            )
+
+        c_retry = GeminiDigestClient(
+            "prod-key",
+            primary_model="gemini-4-hydrogen",
+            fallback_models=["gemini-flash-latest", "gemini-3.5-flash-lite"],
+            max_retries=0,
+            request_fn=fake_429_503_req,
+        )
+        c_retry._chain_retry_passes = 1
+        c_retry._chain_retry_delay = 0.0
+        client_ref.append(c_retry)
+
+        dummy_src = PreparedSource(
+            username="test_ch",
+            title="Test",
+            chat_type="public_channel",
+            is_channel=True,
+            total_new_messages=1,
+            kept_messages=1,
+            max_msg_id=1,
+            min_unixtime=100,
+            max_unixtime=200,
+            index_map={"M1": IndexedMessage("M1", 1, "test_ch", "https://t.me/test_ch/1", "A", "2026-11-24", 100, "Hi")},
+            formatted_block="test",
+            estimated_tokens=10,
+        )
+        asyncio.run(c_retry.generate_digest([dummy_src]))
+        # На проходе 2 вызвана ТОЛЬКО gemini-3.5-flash-lite (модели с 429 пропущены!)
+        self.assertEqual(
+            [m for _, m in calls_log],
+            ["gemini-4-hydrogen", "gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite"],
+        )
+
+        # 6. Односторонний резерв ключа для боевого запуска: если prod-key исчерпан (429), переключается на backup-key
+        key_calls: list[str] = []
+        c_key_fb_ref: list[GeminiDigestClient] = []
+
+        async def fake_key_fallback_req(model: str, payload: dict) -> tuple[int, str]:
+            cur_k = c_key_fb_ref[0].api_key
+            key_calls.append(cur_k)
+            if cur_k == "exhausted-prod-key":
+                return 429, '{"error": {"message": "Daily quota exceeded"}}'
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {"parts": [{"text": '{"sources": []}'}]},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+                }
+            )
+
+        c_key_fb = GeminiDigestClient(
+            "exhausted-prod-key",
+            fallback_api_key="reserve-key",
+            primary_model="gemini-4-hydrogen",
+            fallback_model="",
+            fallback_models=[],
+            max_retries=0,
+            request_fn=fake_key_fallback_req,
+        )
+        c_key_fb_ref.append(c_key_fb)
+        asyncio.run(c_key_fb.generate_digest([dummy_src]))
+        self.assertEqual(key_calls, ["exhausted-prod-key", "reserve-key"])
+
 
 if __name__ == "__main__":
     unittest.main()

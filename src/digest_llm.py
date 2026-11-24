@@ -326,6 +326,7 @@ class GeminiDigestClient:
         self,
         api_key: str,
         *,
+        fallback_api_key: str = "",
         primary_model: str = "gemini-4-hydrogen",
         fallback_model: str = "gemini-3.5-flash-lite",
         fallback_models: Optional[Sequence[str]] = None,
@@ -334,6 +335,8 @@ class GeminiDigestClient:
         request_fn: Optional[RequestFn] = None,
     ) -> None:
         self.api_key = (api_key or "").strip()
+        clean_fb_key = (fallback_api_key or "").strip()
+        self.fallback_api_key = clean_fb_key if (clean_fb_key and clean_fb_key != self.api_key) else ""
         raw_chain: List[str] = []
         if primary_model:
             raw_chain.append(primary_model.strip())
@@ -378,9 +381,12 @@ class GeminiDigestClient:
         return bool(self.api_key)
 
     def _scrub_secret(self, text: str) -> str:
-        if self.api_key and self.api_key in text:
-            return text.replace(self.api_key, "***")
-        return text
+        scrubbed = text
+        if self.api_key and self.api_key in scrubbed:
+            scrubbed = scrubbed.replace(self.api_key, "***")
+        if self.fallback_api_key and self.fallback_api_key in scrubbed:
+            scrubbed = scrubbed.replace(self.fallback_api_key, "***")
+        return scrubbed
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -619,9 +625,9 @@ class GeminiDigestClient:
             if m not in ordered:
                 ordered.append(m)
 
-        # Ставим модели, уже отдавшие 404/429 в текущем прогоне, в конец очереди (circuit breaker)
-        dep = deprioritized_models or set()
-        candidates = [m for m in ordered if m not in dep] + [m for m in ordered if m in dep]
+        # Исключаем модели, уже отдавшие 404/429 в текущем прогоне (circuit breaker), чтобы не тратить время на мёртвые квоты
+        dep = deprioritized_models if deprioritized_models is not None else set()
+        candidates = [m for m in ordered if m not in dep] or list(ordered)
 
         last_exc: Optional[DigestApiError] = None
         last_retryable_exc: Optional[DigestApiError] = None
@@ -656,8 +662,8 @@ class GeminiDigestClient:
                     if exc.status_code in RETRYABLE_STATUS_CODES:
                         saw_retryable_in_pass = True
                         last_retryable_exc = exc
-                    if deprioritized_models is not None and exc.status_code in (404, 429):
-                        deprioritized_models.add(model_name)
+                    if exc.status_code in (404, 429):
+                        dep.add(model_name)
                     can_fallback = (
                         has_next
                         and exc.allow_fallback
@@ -673,6 +679,24 @@ class GeminiDigestClient:
                             and has_retryable_candidates
                         ):
                             break
+                        if (
+                            self.fallback_api_key
+                            and exc.allow_fallback
+                            and (exc.status_code is None or exc.status_code in FALLBACK_TRIGGER_STATUS_CODES)
+                        ):
+                            logger.warning(
+                                "Основной API-ключ Gemini исчерпал квоту/недоступен (%s), переключаюсь на резервный ключ...",
+                                exc,
+                            )
+                            self.api_key = self.fallback_api_key
+                            self.fallback_api_key = ""
+                            dep.clear()
+                            return await self._call_with_fallback(
+                                payload,
+                                preferred_model=preferred_model,
+                                deprioritized_models=dep,
+                                is_map_stage=is_map_stage,
+                            )
                         report_exc = (
                             last_retryable_exc
                             if (last_retryable_exc is not None and exc.status_code == 404 and len(ordered) > 1)

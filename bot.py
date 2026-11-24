@@ -1055,8 +1055,10 @@ async def perform_digest_generation(
 
     owns_client = active_llm_client is None
     model_chain = acfg.get_digest_model_chain(dcfg.model_chain)
+    fallback_api_key = "" if dry_run else acfg.GEMINI_DRY_RUN_API_KEY
     client = active_llm_client or GeminiDigestClient(
         active_api_key,
+        fallback_api_key=fallback_api_key,
         primary_model=model_chain[0],
         fallback_models=model_chain[1:],
     )
@@ -4561,7 +4563,7 @@ async def cb_digest_models(callback: CallbackQuery, state: FSMContext) -> None:
         return
     available: Optional[List[Dict[str, str]]] = None
     fetch_err = ""
-    models_api_key = cfg.GEMINI_API_KEY or cfg.GEMINI_DRY_RUN_API_KEY
+    models_api_key = cfg.GEMINI_DRY_RUN_API_KEY or cfg.GEMINI_API_KEY
     if models_api_key:
         client = GeminiDigestClient(models_api_key, max_retries=0)
         try:
