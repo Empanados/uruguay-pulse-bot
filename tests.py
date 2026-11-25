@@ -3728,7 +3728,7 @@ class DigestChannelTests(unittest.TestCase):
                 estimated_tokens=tokens,
             )
 
-        # Два источника по 30000 токенов -> пакуются в 2 отдельных батча (лимит 45000)
+        # Два источника по 55000 токенов -> пакуются в 2 отдельных батча (лимит 90000)
         client = GeminiDigestClient(
             "AIzaSuperSecretKey999",
             primary_model="gemini-dead-404",
@@ -3736,7 +3736,9 @@ class DigestChannelTests(unittest.TestCase):
             max_retries=0,
             request_fn=fake_request,
         )
-        res = asyncio.run(client.generate_digest([_make_src("chan_a"), _make_src("chan_b")]))
+        res = asyncio.run(
+            client.generate_digest([_make_src("chan_a", tokens=55000), _make_src("chan_b", tokens=55000)])
+        )
         self.assertEqual(res.models_used, ["gemini-3.7-flash", "gemini-3.7-flash"])
         # gemini-dead-404 должен быть вызван ровно 1 раз (circuit breaker пропустит его на 2-м батче)
         dead_calls = [m for m, _ in calls if m == "gemini-dead-404"]
@@ -5128,6 +5130,218 @@ class DigestChannelTests(unittest.TestCase):
             self.assertTrue(outcome.ok)
             self.assertEqual(outcome.new_messages, 0)
             self.assertEqual(outcome.total_messages, 0)
+
+    def test_free_primary_paid_fallback_and_cost_optimizations(self) -> None:
+        from unittest.mock import patch
+        from src.chat_downloader import save_chat_archive_atomic
+        from src.digest_prep import pack_sources_into_batches, prepare_public_digest_input
+        from src.digest_store import DigestStore
+        from src.scheduler import ScheduleStore
+
+        # 1. Ключи: GEMINI_FREE_API_KEY идёт первым в live, GEMINI_API_KEY — только резервом, dry_run не трогает платный ключ
+        with patch.dict(
+            os.environ,
+            {
+                "GEMINI_FREE_API_KEY": "free-key-1",
+                "GEMINI_API_KEY": "paid-key-20usd",
+                "GEMINI_DRY_RUN_API_KEY": "dry-key-only",
+            },
+            clear=True,
+        ):
+            cfg_tiered = BotConfig.from_env(env_file=None)
+            self.assertEqual(cfg_tiered.get_gemini_api_key(dry_run=False), "free-key-1")
+            self.assertEqual(cfg_tiered.get_gemini_fallback_api_keys(dry_run=False), ["paid-key-20usd"])
+            self.assertEqual(cfg_tiered.get_gemini_api_key(dry_run=True), "dry-key-only")
+            self.assertEqual(cfg_tiered.get_gemini_fallback_api_keys(dry_run=True), [])
+
+        # 2. Дедупликация одинаковых кросспостов до отправки в Gemini + укрупнённые батчи (90k)
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="tok",
+                ALLOWED_USER_IDS=[111],
+                GEMINI_FREE_API_KEY="free-key-1",
+                GEMINI_API_KEY="paid-key-20usd",
+                STORAGE_DIR=storage,
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                DIGEST_CONFIG_PATH=storage / "digest_settings.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule_settings.json",
+            )
+            cfg_local.ensure_dirs()
+            cs = ChatListStore(storage / "chats_list.json", cfg_local.CHATS_ARCHIVE_DIR)
+            cs.add_chats(["chat_news", "chat_events"])
+            ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
+            ss = ScheduleStore(cfg_local.SCHEDULE_CONFIG_PATH)
+            dcfg = ds.load()
+            dcfg.enabled = True
+            dcfg.target_channel_id = -10012345
+            ds.save(dcfg)
+
+            crosspost_body = (
+                "Срочное объявление: в эту субботу в Поситос пройдёт большая ярмарка ремесленников "
+                "и фермерских продуктов с 10:00 до 19:00 на площади Томас Гоменсоро."
+            )
+            now_dt = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
+            recent_ts = str(int(now_dt.timestamp()) - 1800)
+            save_chat_archive_atomic(
+                archive_path=cfg_local.CHATS_ARCHIVE_DIR / "chat_news.json",
+                chat_id=101,
+                chat_title="Новости Уругвая",
+                chat_type="public_channel",
+                username="chat_news",
+                last_message_id=11,
+                messages=[
+                    {
+                        "id": 10,
+                        "type": "message",
+                        "date": "2026-11-25T11:30:00+00:00",
+                        "date_unixtime": recent_ts,
+                        "from": "Новости",
+                        "from_id": "channel101",
+                        "reply_to_message_id": None,
+                        "link": "https://t.me/chat_news/10",
+                        "text": crosspost_body,
+                    },
+                    {
+                        "id": 11,
+                        "type": "message",
+                        "date": "2026-11-25T11:35:00+00:00",
+                        "date_unixtime": recent_ts,
+                        "from": "Новости",
+                        "from_id": "channel101",
+                        "reply_to_message_id": None,
+                        "link": "https://t.me/chat_news/11",
+                        "text": "В Монтевидео открылась новая автобусная линия до аэропорта Карраско.",
+                    },
+                ],
+            )
+            save_chat_archive_atomic(
+                archive_path=cfg_local.CHATS_ARCHIVE_DIR / "chat_events.json",
+                chat_id=102,
+                chat_title="Афиша Монтевидео",
+                chat_type="public_channel",
+                username="chat_events",
+                last_message_id=21,
+                messages=[
+                    {
+                        "id": 20,
+                        "type": "message",
+                        "date": "2026-11-25T11:31:00+00:00",
+                        "date_unixtime": recent_ts,
+                        "from": "Афиша",
+                        "from_id": "channel102",
+                        "reply_to_message_id": None,
+                        "link": "https://t.me/chat_events/20",
+                        "text": crosspost_body,
+                    },
+                    {
+                        "id": 21,
+                        "type": "message",
+                        "date": "2026-11-25T11:40:00+00:00",
+                        "date_unixtime": recent_ts,
+                        "from": "Афиша",
+                        "from_id": "channel102",
+                        "reply_to_message_id": None,
+                        "link": "https://t.me/chat_events/21",
+                        "text": "В пятницу в Театре Солис состоится бесплатный концерт камерной музыки в 20:00.",
+                    },
+                ],
+            )
+
+            prep = prepare_public_digest_input(
+                chat_store=cs,
+                archive_dir=cfg_local.CHATS_ARCHIVE_DIR,
+                digest_settings=ds.load(),
+                lookback_hours=8,
+                now_utc=now_dt,
+            )
+            self.assertEqual(len(prep.sources), 2)
+            self.assertEqual(prep.sources[0].kept_messages, 2)
+            self.assertEqual(prep.sources[1].kept_messages, 1)  # дубликат-кросспост вырезан локально!
+            batches = pack_sources_into_batches(prep.sources)
+            self.assertEqual(len(batches), 1)
+
+            # 3. Умный пропуск 2-го прохода: разные рубрики + помещается в max_messages -> ровно 1 LLM-запрос
+            from src.digest_llm import GeminiDigestClient
+
+            llm_calls: list[dict] = []
+
+            async def fake_single_pass_llm(model: str, payload: dict) -> tuple[int, str]:
+                llm_calls.append(payload)
+                inner_json = json.dumps(
+                    {
+                        "sources": [
+                            {
+                                "source_key": "chat_news",
+                                "items": [
+                                    {
+                                        "category": "news",
+                                        "text": "Открылась новая автобусная линия до аэропорта Карраско.",
+                                        "source_ids": ["M2"],
+                                    }
+                                ],
+                            },
+                            {
+                                "source_key": "chat_events",
+                                "items": [
+                                    {
+                                        "category": "events",
+                                        "text": "В пятницу в 20:00 в Театре Солис пройдёт бесплатный концерт.",
+                                        "source_ids": ["M1"],
+                                    }
+                                ],
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+                return 200, json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {"parts": [{"text": inner_json}]},
+                            }
+                        ],
+                        "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 40},
+                    },
+                    ensure_ascii=False,
+                )
+
+            fake_client = GeminiDigestClient(
+                "free-key-1",
+                primary_model="gemini-4-hydrogen",
+                max_retries=0,
+                request_fn=fake_single_pass_llm,
+            )
+
+            class FakeSendBot:
+                def __init__(self) -> None:
+                    self.sent: list[str] = []
+
+                async def send_message(self, chat_id, text, **kwargs):
+                    self.sent.append(text)
+                    return SimpleNamespace(message_id=len(self.sent))
+
+            sb = FakeSendBot()
+            out = asyncio.run(
+                bot.perform_digest_generation(
+                    sb,
+                    dry_run=False,
+                    active_chat_store=cs,
+                    active_digest_store=ds,
+                    active_schedule_store=ss,
+                    active_cfg=cfg_local,
+                    active_llm_client=fake_client,
+                    now_utc=now_dt,
+                )
+            )
+            self.assertEqual(out.status, "ok")
+            self.assertEqual(len(llm_calls), 1)  # 2-й проход пропущен!
+            self.assertEqual(
+                llm_calls[0]["generationConfig"]["thinkingConfig"],
+                {"thinkingLevel": "minimal"},
+            )
 
 
 if __name__ == "__main__":

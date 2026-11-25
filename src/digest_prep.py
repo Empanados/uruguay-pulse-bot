@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -10,10 +11,20 @@ from src.digest_store import DigestSettings
 from src.memory_utils import release_unused_memory
 from src.notebook_export import render_entities_markdown
 
-MAX_MESSAGE_CHARS = 2200
+MAX_MESSAGE_CHARS = 1200
 MAX_CONTEXT_SNIPPET_CHARS = 180
-MAX_MESSAGES_PER_SOURCE = 450
+MAX_MESSAGES_PER_SOURCE = 250
+MIN_CROSSPOST_NORMALIZED_CHARS = 80
 _DELIMITER_ESCAPE_RE = re.compile(r"(===\s*ИСТОЧНИК|</?source_data[^>]*>)", re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _crosspost_fingerprint(text: str) -> str:
+    """Возвращает SHA-1 отпечаток нормализованного длинного поста для локального отсева кросспостов."""
+    norm = _WHITESPACE_RE.sub(" ", (text or "").strip().lower())
+    if len(norm) < MIN_CROSSPOST_NORMALIZED_CHARS:
+        return ""
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()
 
 
 def _sanitize_untrusted_text(text: str) -> str:
@@ -327,6 +338,7 @@ def prepare_public_digest_input(
     total_skipped_ads = 0
     total_skipped_noise = 0
     used_cursor_mode_any = False
+    seen_crosspost_hashes: Set[str] = set()
 
     for entry in all_entries:
         raw_uname = str(entry.get("username") or "").strip()
@@ -473,6 +485,12 @@ def prepare_public_digest_input(
             if not is_channel and mid not in replied_in_window and is_trivial_chat_noise(body):
                 skipped_noise += 1
                 continue
+            fp = _crosspost_fingerprint(body) if mid not in replied_in_window else ""
+            if fp:
+                if fp in seen_crosspost_hashes:
+                    skipped_noise += 1
+                    continue
+                seen_crosspost_hashes.add(fp)
             filtered_candidates.append((mid, msg_ts, msg, _truncate_text(body, MAX_MESSAGE_CHARS)))
 
         del window_raw
@@ -594,9 +612,9 @@ def prepare_public_digest_input(
 def pack_sources_into_batches(
     sources: Sequence[PreparedSource],
     *,
-    max_batch_tokens: int = 45_000,
-    large_source_threshold: int = 35_000,
-    max_sources_per_batch: int = 25,
+    max_batch_tokens: int = 90_000,
+    large_source_threshold: int = 75_000,
+    max_sources_per_batch: int = 40,
 ) -> List[List[PreparedSource]]:
     """
     Адаптивно упаковывает источники в батчи для Gemini API:

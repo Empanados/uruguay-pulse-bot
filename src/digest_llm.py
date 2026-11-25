@@ -327,6 +327,7 @@ class GeminiDigestClient:
         api_key: str,
         *,
         fallback_api_key: str = "",
+        fallback_api_keys: Optional[Sequence[str]] = None,
         primary_model: str = "gemini-4-hydrogen",
         fallback_model: str = "gemini-3.5-flash-lite",
         fallback_models: Optional[Sequence[str]] = None,
@@ -335,8 +336,15 @@ class GeminiDigestClient:
         request_fn: Optional[RequestFn] = None,
     ) -> None:
         self.api_key = (api_key or "").strip()
-        clean_fb_key = (fallback_api_key or "").strip()
-        self.fallback_api_key = clean_fb_key if (clean_fb_key and clean_fb_key != self.api_key) else ""
+        fb_list: List[str] = []
+        seen_keys: Set[str] = {self.api_key} if self.api_key else set()
+        for raw_k in [fallback_api_key, *(fallback_api_keys or ())]:
+            clean_k = (raw_k or "").strip()
+            if clean_k and clean_k not in seen_keys:
+                seen_keys.add(clean_k)
+                fb_list.append(clean_k)
+        self._fallback_api_keys: List[str] = fb_list
+        self._all_known_keys: List[str] = list(seen_keys)
         raw_chain: List[str] = []
         if primary_model:
             raw_chain.append(primary_model.strip())
@@ -380,12 +388,28 @@ class GeminiDigestClient:
     def has_api_key(self) -> bool:
         return bool(self.api_key)
 
+    @property
+    def fallback_api_key(self) -> str:
+        return self._fallback_api_keys[0] if self._fallback_api_keys else ""
+
+    @fallback_api_key.setter
+    def fallback_api_key(self, value: str) -> None:
+        clean = (value or "").strip()
+        if not clean:
+            self._fallback_api_keys = []
+            return
+        if clean != self.api_key and clean not in self._fallback_api_keys:
+            self._fallback_api_keys.insert(0, clean)
+        if clean not in self._all_known_keys:
+            self._all_known_keys.append(clean)
+
     def _scrub_secret(self, text: str) -> str:
         scrubbed = text
         if self.api_key and self.api_key in scrubbed:
             scrubbed = scrubbed.replace(self.api_key, "***")
-        if self.fallback_api_key and self.fallback_api_key in scrubbed:
-            scrubbed = scrubbed.replace(self.fallback_api_key, "***")
+        for key in self._all_known_keys:
+            if key and key in scrubbed:
+                scrubbed = scrubbed.replace(key, "***")
         return scrubbed
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
@@ -682,16 +706,15 @@ class GeminiDigestClient:
                         ):
                             break
                         if (
-                            self.fallback_api_key
+                            self._fallback_api_keys
                             and exc.allow_fallback
                             and (exc.status_code is None or exc.status_code in FALLBACK_TRIGGER_STATUS_CODES)
                         ):
                             logger.warning(
-                                "Основной API-ключ Gemini исчерпал квоту/недоступен (%s), переключаюсь на резервный ключ...",
+                                "Текущий API-ключ Gemini исчерпал квоту/недоступен (%s), переключаюсь на резервный ключ...",
                                 exc,
                             )
-                            self.api_key = self.fallback_api_key
-                            self.fallback_api_key = ""
+                            self.api_key = self._fallback_api_keys.pop(0)
                             dep.clear()
                             return await self._call_with_fallback(
                                 payload,
@@ -961,7 +984,7 @@ class GeminiDigestClient:
                 payload,
                 preferred_model=self.primary_model,
                 deprioritized_models=deprioritized_models,
-                is_map_stage=False,
+                is_map_stage=True,
             )
             result.models_used.append(used_model)
             result.input_tokens += in_t

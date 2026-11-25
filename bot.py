@@ -1064,10 +1064,10 @@ async def perform_digest_generation(
 
     owns_client = active_llm_client is None
     model_chain = acfg.get_digest_model_chain(dcfg.model_chain)
-    fallback_api_key = "" if dry_run else acfg.GEMINI_DRY_RUN_API_KEY
+    fallback_api_keys = acfg.get_gemini_fallback_api_keys(dry_run=dry_run)
     client = active_llm_client or GeminiDigestClient(
         active_api_key,
-        fallback_api_key=fallback_api_key,
+        fallback_api_keys=fallback_api_keys,
         primary_model=model_chain[0],
         fallback_models=model_chain[1:],
     )
@@ -1093,11 +1093,21 @@ async def perform_digest_generation(
         )
         verified = verify_digest_sources(gen.raw_sources, prepared.sources)
         dedup_input = build_dedup_prompt_items(verified)
-        distinct_sources = len({str(x.get("source_key") or "") for x in dedup_input})
+        cat_sources: Dict[str, Set[str]] = {}
+        for x in dedup_input:
+            cat = str(x.get("category") or "general").strip()
+            sk = str(x.get("source_key") or "").strip()
+            if sk:
+                cat_sources.setdefault(cat, set()).add(sk)
+        has_cross_source_same_cat = any(len(srcs) >= 2 for srcs in cat_sources.values())
         raw_items_chars = sum(len(str(x.get("text") or "")) + 40 for x in dedup_input)
+        safe_max_msgs = max(1, int(dcfg.max_messages))
+        volume_overflow = (
+            raw_items_chars > safe_max_msgs * 2800
+            or len(dedup_input) > safe_max_msgs * 10
+        )
         needs_second_pass = len(dedup_input) >= 2 and (
-            distinct_sources >= 2
-            or raw_items_chars > max(1, int(dcfg.max_messages)) * 2800
+            has_cross_source_same_cat or volume_overflow
         )
         if needs_second_pass:
             if stage_callback is not None:
@@ -4607,7 +4617,7 @@ async def cb_digest_models(callback: CallbackQuery, state: FSMContext) -> None:
         return
     available: Optional[List[Dict[str, str]]] = None
     fetch_err = ""
-    models_api_key = cfg.GEMINI_DRY_RUN_API_KEY or cfg.GEMINI_API_KEY
+    models_api_key = cfg.GEMINI_FREE_API_KEY or cfg.GEMINI_DRY_RUN_API_KEY or cfg.GEMINI_API_KEY
     if models_api_key:
         client = GeminiDigestClient(models_api_key, max_retries=0)
         try:

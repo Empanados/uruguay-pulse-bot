@@ -137,6 +137,8 @@ class BotConfig:
     )
 
     GEMINI_API_KEY: str = field(default="", repr=False)
+    GEMINI_FREE_API_KEY: str = field(default="", repr=False)
+    GEMINI_FALLBACK_API_KEY: str = field(default="", repr=False)
     GEMINI_DRY_RUN_API_KEY: str = field(default="", repr=False)
     DIGEST_MODEL: str = DEFAULT_DIGEST_MODEL
     DIGEST_FALLBACK_MODEL: str = DEFAULT_DIGEST_FALLBACK_MODEL
@@ -226,6 +228,14 @@ class BotConfig:
                 os.getenv("GEMINI_API_KEY", "").strip()
                 or os.getenv("GOOGLE_API_KEY", "").strip()
             ),
+            GEMINI_FREE_API_KEY=(
+                os.getenv("GEMINI_FREE_API_KEY", "").strip()
+                or os.getenv("GEMINI_API_KEY_FREE", "").strip()
+            ),
+            GEMINI_FALLBACK_API_KEY=(
+                os.getenv("GEMINI_FALLBACK_API_KEY", "").strip()
+                or os.getenv("GEMINI_PAID_API_KEY", "").strip()
+            ),
             GEMINI_DRY_RUN_API_KEY=(
                 os.getenv("GEMINI_DRY_RUN_API_KEY", "").strip()
                 or os.getenv("GEMINI_API_KEY_DRY_RUN", "").strip()
@@ -270,13 +280,37 @@ class BotConfig:
 
     def get_gemini_api_key(self, *, dry_run: bool = False) -> str:
         """
-        Возвращает API-ключ Gemini.
-        Если dry_run=True и задан GEMINI_DRY_RUN_API_KEY, используется он.
-        В противном случае используется основной GEMINI_API_KEY.
+        Возвращает основной API-ключ Gemini.
+        - В dry_run=True: GEMINI_DRY_RUN_API_KEY -> GEMINI_FREE_API_KEY -> GEMINI_API_KEY.
+        - В боевом режиме (dry_run=False): приоритет у GEMINI_FREE_API_KEY (Free Tier $0),
+          затем GEMINI_API_KEY.
         """
-        if dry_run and self.GEMINI_DRY_RUN_API_KEY:
-            return self.GEMINI_DRY_RUN_API_KEY
-        return self.GEMINI_API_KEY
+        if dry_run:
+            return self.GEMINI_DRY_RUN_API_KEY or self.GEMINI_FREE_API_KEY or self.GEMINI_API_KEY
+        return self.GEMINI_FREE_API_KEY or self.GEMINI_API_KEY
+
+    def get_gemini_fallback_api_keys(self, *, dry_run: bool = False) -> List[str]:
+        """
+        Возвращает упорядоченный список резервных API-ключей для текущего режима.
+        - В dry_run=True резервные ключи не используются (тест никогда не трогает боевой/платный ключ).
+        - В боевом режиме при заданном GEMINI_FREE_API_KEY резервом служат
+          GEMINI_FALLBACK_API_KEY и GEMINI_API_KEY (платный резерв на случай исчерпания Free Tier).
+        """
+        if dry_run:
+            return []
+        primary = self.get_gemini_api_key(dry_run=False)
+        if self.GEMINI_FREE_API_KEY:
+            raw_candidates = [self.GEMINI_FALLBACK_API_KEY, self.GEMINI_API_KEY]
+        else:
+            raw_candidates = [self.GEMINI_FALLBACK_API_KEY, self.GEMINI_DRY_RUN_API_KEY]
+        result: List[str] = []
+        seen = {primary} if primary else set()
+        for key in raw_candidates:
+            clean = (key or "").strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                result.append(clean)
+        return result
 
     def get_digest_model_chain(self, custom_chain: Optional[List[str]] = None) -> List[str]:
         candidates: List[str] = []

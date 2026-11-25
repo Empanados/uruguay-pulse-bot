@@ -115,7 +115,7 @@ def _format_bytes_human(num_bytes: int) -> str:
 
 
 def _format_digest_status_short(dcfg: DigestSettings, bot_cfg: BotConfig) -> str:
-    if not bot_cfg.GEMINI_API_KEY:
+    if not bot_cfg.get_gemini_api_key(dry_run=False):
         if bot_cfg.GEMINI_DRY_RUN_API_KEY:
             return "🟡 только тест-ключ"
         return "🔴 нет GEMINI_API_KEY"
@@ -763,8 +763,11 @@ def build_digest_panel_view(
     if len(model_chain) > 3:
         chain_preview += f" <i>(+{len(model_chain) - 3})</i>"
     dry_key_badge = " <i>(тесты: 🟢 отдельный ключ)</i>" if bot_cfg.GEMINI_DRY_RUN_API_KEY else ""
-    if bot_cfg.GEMINI_API_KEY:
-        api_line = f"🟢 подключён ({chain_preview}){dry_key_badge}"
+    live_key = bot_cfg.get_gemini_api_key(dry_run=False)
+    live_fallbacks = bot_cfg.get_gemini_fallback_api_keys(dry_run=False)
+    if live_key:
+        reserve_badge = " <i>(Free → резерв)</i>" if (bot_cfg.GEMINI_FREE_API_KEY and live_fallbacks) else ""
+        api_line = f"🟢 подключён ({chain_preview}){reserve_badge}{dry_key_badge}"
     elif bot_cfg.GEMINI_DRY_RUN_API_KEY:
         api_line = f"🟡 подключён только тестовый ключ ({chain_preview})"
     else:
