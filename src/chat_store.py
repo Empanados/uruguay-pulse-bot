@@ -12,10 +12,8 @@ from urllib.parse import urlparse
 from src.atomic_io import atomic_write_json
 from src.chat_downloader import (
     is_private_chat_key,
-    make_private_chat_key,
     normalize_username,
     parse_chats_config,
-    parse_private_chat_key,
     read_chat_archive_header,
 )
 
@@ -34,26 +32,22 @@ def is_private_chat_entry(entry: Dict[str, Any]) -> bool:
 
 def clean_chat_reference(raw: str) -> str:
     """
-    Нормализует ввод пользователя (@user, user, https://t.me/user/123, https://t.me/c/123456/7, priv_c_123456)
-    к canonical lowercase username или ключу приватного чата.
+    Нормализует ввод пользователя (@user, user, https://t.me/user/123) к canonical lowercase username.
+    Отклоняет приватные чаты, invite-ссылки (t.me/+..., joinchat/...) и ссылки вида t.me/c/....
     """
     value = raw.strip()
     if not value:
-        raise ValueError("Пустое имя чата. Укажите @username или ссылку вида https://t.me/username.")
+        raise ValueError("Пустое имя чата. Укажите публичный @username или ссылку вида https://t.me/username.")
 
-    if "joinchat/" in value.lower() or re.search(r"t\.me/\+", value, flags=re.IGNORECASE):
+    if (
+        "joinchat/" in value.lower()
+        or re.search(r"t\.me/\+", value, flags=re.IGNORECASE)
+        or is_private_chat_key(value)
+    ):
         raise ValueError(
-            "Приватные invite-ссылки (t.me/+...) не поддерживаются. "
-            "Для приватных чатов используйте кнопку «🔒 Приватный чат» (выбор из ваших диалогов) "
-            "или укажите публичный @username."
+            "Приватные чаты и invite-ссылки (t.me/+..., t.me/c/...) не поддерживаются. "
+            "Добавляйте только публичные чаты и каналы по @username или https://t.me/username."
         )
-
-    if is_private_chat_key(value):
-        low = value.lower()
-        parts = low.split("_")
-        if len(parts) == 3 and parts[2].isdigit():
-            return f"{parts[0]}_{parts[1]}_{int(parts[2])}"
-        return low
 
     if re.match(r"^https?://", value, flags=re.IGNORECASE) or "t.me/" in value.lower() or "telegram.me/" in value.lower() or "telegram.dog/" in value.lower():
         if not re.match(r"^https?://", value, flags=re.IGNORECASE):
@@ -66,7 +60,10 @@ def clean_chat_reference(raw: str) -> str:
             )
         parts = [p for p in parsed.path.split("/") if p]
         if len(parts) >= 2 and parts[0].lower() == "c" and parts[1].isdigit():
-            return f"priv_c_{int(parts[1])}"
+            raise ValueError(
+                "Ссылки на приватные каналы/чаты (t.me/c/...) не поддерживаются. "
+                "Укажите публичный @username или ссылку https://t.me/username."
+            )
         if parts and parts[0].lower() == "s":
             parts = parts[1:]
         if not parts:
@@ -250,19 +247,16 @@ class ChatListStore:
 
             for entry in data.get("chats", []):
                 item = dict(entry)
+                if item.get("is_private"):
+                    continue
                 raw_uname = str(item.get("username", "")).strip()
-                if not raw_uname:
+                if not raw_uname or is_private_chat_key(raw_uname):
                     continue
                 try:
                     uname = clean_chat_reference(raw_uname)
                 except ValueError:
                     continue
                 item["username"] = uname
-                if is_private_chat_key(uname) and not item.get("is_private"):
-                    item["is_private"] = True
-                    parsed_priv = parse_private_chat_key(uname)
-                    if parsed_priv and not item.get("chat_id"):
-                        item["chat_id"] = parsed_priv[1]
                 archive_path = self.archive_dir / f"{uname}.json"
                 if archive_path.exists():
                     try:
@@ -365,122 +359,6 @@ class ChatListStore:
                 data["chats"] = chats
                 self._save_raw(data)
             return added, already, errors
-
-    def filter_unadded_private_dialogs(
-        self, dialogs: Sequence[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        """
-        Отфильтровывает из списка приватных диалогов Telegram те, которые ещё НЕ добавлены в хранилище.
-        """
-        existing_chats = self.list_chats()
-        existing_keys = {str(c.get("username") or "").strip().lower() for c in existing_chats if c.get("username")}
-        existing_peer_ids = set()
-        for c in existing_chats:
-            uname = str(c.get("username") or "").strip().lower()
-            parsed = parse_private_chat_key(uname)
-            if parsed is not None:
-                existing_peer_ids.add(parsed)
-            elif c.get("is_private") and c.get("chat_id") is not None:
-                pt = str(c.get("peer_type") or "channel").lower()
-                kind = "c" if pt in ("c", "channel") else ("g" if pt in ("g", "chat") else "u")
-                existing_peer_ids.add((kind, abs(int(c["chat_id"]))))
-
-        result: List[Dict[str, Any]] = []
-        seen_keys = set()
-        for dlg in dialogs:
-            if not isinstance(dlg, dict):
-                continue
-            key = str(dlg.get("key") or dlg.get("username") or "").strip().lower()
-            if not key and dlg.get("chat_id") is not None:
-                key = make_private_chat_key(str(dlg.get("peer_type") or "channel"), int(dlg["chat_id"]))
-            if not key or key in seen_keys:
-                continue
-            parsed = parse_private_chat_key(key)
-            if key in existing_keys or (parsed is not None and parsed in existing_peer_ids):
-                continue
-            seen_keys.add(key)
-            item = dict(dlg)
-            item["key"] = key
-            result.append(item)
-        return result
-
-    def add_private_chats(
-        self, dialogs: Sequence[Dict[str, Any]]
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """
-        Добавляет выбранные приватные чаты (из Telethon dialogs) за одно чтение/запись.
-        Возвращает (added_entries, already_entries).
-        """
-        with self._lock:
-            data = self._load_raw()
-            chats = list(data.get("chats", []))
-            existing_keys = {
-                str(item.get("username", "")).strip().lower()
-                for item in chats
-                if item.get("username")
-            }
-
-            added: List[Dict[str, Any]] = []
-            already: List[Dict[str, Any]] = []
-            seen_in_batch = set()
-
-            for dlg in dialogs:
-                if not isinstance(dlg, dict):
-                    continue
-                key = str(dlg.get("key") or dlg.get("username") or "").strip().lower()
-                if not key and dlg.get("chat_id") is not None:
-                    key = make_private_chat_key(str(dlg.get("peer_type") or "channel"), int(dlg["chat_id"]))
-                if not is_private_chat_key(key):
-                    continue
-                if key in seen_in_batch:
-                    continue
-                seen_in_batch.add(key)
-                if key in existing_keys:
-                    already.append(dict(dlg, key=key))
-                    continue
-
-                parsed = parse_private_chat_key(key)
-                raw_id = int(dlg.get("chat_id") or (parsed[1] if parsed else 0))
-                peer_type = str(
-                    dlg.get("peer_type")
-                    or ({"c": "channel", "g": "chat", "u": "user"}.get(parsed[0], "channel") if parsed else "channel")
-                )
-                entry: Dict[str, Any] = {
-                    "username": key,
-                    "is_private": True,
-                    "chat_id": raw_id,
-                    "peer_type": peer_type,
-                    "access_hash": int(dlg["access_hash"]) if dlg.get("access_hash") is not None else None,
-                    "added_at": self._now_iso(),
-                    "title": str(dlg.get("title") or "").strip() or None,
-                    "chat_type": str(dlg.get("chat_type") or "").strip() or None,
-                    "last_sync_at": None,
-                    "total_messages": None,
-                    "last_message_id": 0,
-                    "archive_exported_last_id": 0,
-                    "live_doc_id": None,
-                    "live_doc_url": None,
-                    "live_doc_name": None,
-                    "live_doc_part": 0,
-                    "live_doc_last_id": 0,
-                }
-                archive_path = self.archive_dir / f"{key}.json"
-                if archive_path.exists():
-                    meta = read_chat_archive_header(archive_path)
-                    if meta:
-                        entry["title"] = entry["title"] or meta.get("name")
-                        entry["chat_type"] = entry["chat_type"] or meta.get("type")
-                        entry["total_messages"] = int(meta.get("total_messages") or 0)
-                        entry["last_message_id"] = int(meta.get("last_message_id") or 0)
-
-                chats.append(entry)
-                existing_keys.add(key)
-                added.append(entry)
-
-            if added:
-                data["chats"] = chats
-                self._save_raw(data)
-            return added, already
 
     def remove_chat(self, raw_input: str, delete_archive: bool = False) -> Tuple[str, bool]:
         """Удаляет чат из списка. Возвращает (username, removed)."""
@@ -605,8 +483,6 @@ class ChatListStore:
                     item["total_messages"] = sync_result.get("total_messages")
                     item["last_message_id"] = sync_result.get("last_message_id", 0)
                     item["last_sync_at"] = now
-                    if sync_result.get("is_private") or is_private_chat_key(norm):
-                        item["is_private"] = True
                     if sync_result.get("chat_id") is not None:
                         item["chat_id"] = int(sync_result["chat_id"])
                     if sync_result.get("access_hash") is not None:
@@ -622,8 +498,6 @@ class ChatListStore:
                 new_entry["last_sync_at"] = now
                 new_entry["total_messages"] = sync_result.get("total_messages")
                 new_entry["last_message_id"] = sync_result.get("last_message_id", 0)
-                if sync_result.get("is_private") or is_private_chat_key(norm):
-                    new_entry["is_private"] = True
                 if sync_result.get("chat_id") is not None:
                     new_entry["chat_id"] = int(sync_result["chat_id"])
                 if sync_result.get("access_hash") is not None:

@@ -8,7 +8,7 @@ import shutil
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.chat_downloader import is_private_chat_key, load_chat_archive, normalize_username, parse_private_chat_key
+from src.chat_downloader import load_chat_archive, normalize_username
 
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9_]+")
 
@@ -162,11 +162,7 @@ def _render_single_post(
     month_key, dt_str = _format_msg_datetime(msg)
     msg_id = msg.get("id", "?")
     author = str(msg.get("from") or "Неизвестный автор").replace("\n", " ").strip()
-    priv_parsed = parse_private_chat_key(username)
-    if priv_parsed is not None:
-        link = f"https://t.me/c/{priv_parsed[1]}/{msg_id}" if priv_parsed[0] == "c" else ""
-    else:
-        link = f"https://t.me/{username}/{msg_id}"
+    link = f"https://t.me/{username}/{msg_id}"
 
     lines = [f"### #{msg_id} · {dt_str} · {author}"]
     meta_bits: List[str] = []
@@ -225,13 +221,8 @@ def render_live_doc_header(
 ) -> str:
     """Формирует шапку для live Google Doc (первого или очередного тома при ротации)."""
     clean_username = str(username or "").lstrip("@").strip() or "chat"
-    is_priv = is_private_chat_key(clean_username)
-    clean_title = str(title or "").strip() or (clean_username if is_priv else f"@{clean_username}")
-    heading = (
-        f"# {clean_title} (приватный чат) — Live-лента для NotebookLM (Том {part_number})"
-        if is_priv
-        else f"# @{clean_username} ({clean_title}) — Live-лента для NotebookLM (Том {part_number})"
-    )
+    clean_title = str(title or "").strip() or f"@{clean_username}"
+    heading = f"# @{clean_username} ({clean_title}) — Live-лента для NotebookLM (Том {part_number})"
     header_lines = [
         heading,
         "",
@@ -312,17 +303,8 @@ def _build_document_header(
     msg_count: int,
     exported_at: str,
 ) -> str:
-    priv_parsed = parse_private_chat_key(username)
-    if priv_parsed is not None:
-        title_line = f"# {chat_title} (приватный чат)\n\n"
-        source_line = (
-            f"- **Источник:** https://t.me/c/{priv_parsed[1]} (приватный чат)\n"
-            if priv_parsed[0] == "c"
-            else "- **Источник:** Приватный чат Telegram\n"
-        )
-    else:
-        title_line = f"# {chat_title} (@{username})\n\n"
-        source_line = f"- **Источник:** https://t.me/{username}\n"
+    title_line = f"# {chat_title} (@{username})\n\n"
+    source_line = f"- **Источник:** https://t.me/{username}\n"
     return (
         f"{title_line}"
         f"{source_line}"

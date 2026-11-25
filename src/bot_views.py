@@ -8,8 +8,6 @@ from zoneinfo import ZoneInfo
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from src.chat_downloader import is_private_chat_key
-from src.chat_store import is_private_chat_entry
 from src.config import BotConfig
 from src.digest_store import DigestSettings
 from src.gdrive_client import GDriveLiveSyncResult, GDriveStatus, GDriveUploadResult
@@ -22,27 +20,9 @@ from src.scheduler import (
     format_schedule_line,
 )
 
-PRIVATE_PICKER_PAGE_SIZE = 8
 REMOVE_PAGE_SIZE = 10
 
 _GEMINI_VERSION_RE = re.compile(r"gemini-(?:omni-)?(\d+)(?:\.(\d+))?", re.IGNORECASE)
-_HOMOGLYPH_TRANS = str.maketrans(
-    {
-        "ё": "е",
-        "а": "a",
-        "в": "b",
-        "е": "e",
-        "к": "k",
-        "м": "m",
-        "н": "h",
-        "о": "o",
-        "р": "p",
-        "с": "c",
-        "т": "t",
-        "у": "y",
-        "х": "x",
-    }
-)
 
 
 @dataclass
@@ -72,38 +52,18 @@ def _truncate_btn_text(text: str, max_len: int = 34) -> str:
     return clean[: max_len - 1].rstrip() + "…"
 
 
-def _private_chat_icon(chat_type: Optional[str]) -> str:
-    ct = str(chat_type or "").lower()
-    if ct == "private_channel":
-        return "📢"
-    if ct in ("private_supergroup", "private_group", "group"):
-        return "👥"
-    if ct == "personal_chat":
-        return "💬"
-    return "🔒"
-
-
 def _format_chat_label(
     username: str,
     title: Optional[str] = None,
-    *,
-    is_private: Optional[bool] = None,
+    **_unused: Any,
 ) -> str:
-    """Возвращает человекочитаемое имя чата: '@username' для публичных и '🔒 Title' для приватных."""
+    """Возвращает человекочитаемое имя публичного чата ('@username')."""
     clean_u = str(username or "").lstrip("@").strip()
-    priv = is_private if is_private is not None else is_private_chat_key(clean_u)
-    if priv:
-        clean_title = str(title or "").strip()
-        return f"🔒 {clean_title}" if clean_title else f"🔒 {clean_u}"
     return f"@{clean_u}"
 
 
 def _format_chat_label_from_entry(entry: Dict[str, Any]) -> str:
-    return _format_chat_label(
-        str(entry.get("username") or ""),
-        title=entry.get("title"),
-        is_private=is_private_chat_entry(entry),
-    )
+    return _format_chat_label(str(entry.get("username") or ""), title=entry.get("title"))
 
 
 def _format_bytes_human(num_bytes: int) -> str:
@@ -183,34 +143,27 @@ def _format_chat_list_entry_line(idx: int, item: Dict[str, Any]) -> str:
         stats_part = f" ({int(total):,} сообщ.{date_note})".replace(",", " ")
     else:
         stats_part = " (ещё не выгружен)"
-    if is_private_chat_entry(item):
-        priv_label = title or uname
-        return f"{idx}. 🔒 {priv_label}{stats_part}"
     title_part = f" — {title}" if title else ""
     return f"{idx}. @{uname}{title_part}{stats_part}"
 
 
 def build_chat_list_view(
     chats: List[Dict[str, Any]],
-    kind: str,
+    kind: str = "public",
     *,
     page: int = 0,
     max_chars: int = 3500,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """
-    Строит экран со списком только публичных ('public') или только приватных ('private')
-    отслеживаемых источников, разделённым на заголовки 'Каналы' и 'Чаты' с пагинацией.
+    Строит экран со списком публичных отслеживаемых источников,
+    разделённым на заголовки 'Каналы' и 'Чаты' с пагинацией.
     """
-    is_private_view = str(kind).strip().lower() == "private"
-    subset = [c for c in chats if is_private_chat_entry(c) == is_private_view]
+    del kind
+    subset = list(chats)
     channels = [c for c in subset if _is_channel_entry(c)]
     group_chats = [c for c in subset if not _is_channel_entry(c)]
 
-    header_title = (
-        f"🔒 <b>Приватные чаты и каналы ({len(subset)})</b>"
-        if is_private_view
-        else f"🌐 <b>Публичные чаты и каналы ({len(subset)})</b>"
-    )
+    header_title = f"🌐 <b>Публичные чаты и каналы ({len(subset)})</b>"
 
     lines_with_sections: List[str] = [f"📢 <b>Каналы ({len(channels)}):</b>"]
     if channels:
@@ -252,27 +205,23 @@ def build_chat_list_view(
     kb_rows: List[List[InlineKeyboardButton]] = []
     if total_pages > 1:
         nav_row: List[InlineKeyboardButton] = []
-        kind_key = "private" if is_private_view else "public"
         if safe_page > 0:
             nav_row.append(
                 InlineKeyboardButton(
                     text="⬅️ Назад",
-                    callback_data=f"menu:list:{kind_key}:{safe_page - 1}",
+                    callback_data=f"menu:list:public:{safe_page - 1}",
                 )
             )
         if safe_page + 1 < total_pages:
             nav_row.append(
                 InlineKeyboardButton(
                     text="Вперёд ➡️",
-                    callback_data=f"menu:list:{kind_key}:{safe_page + 1}",
+                    callback_data=f"menu:list:public:{safe_page + 1}",
                 )
             )
         if nav_row:
             kb_rows.append(nav_row)
 
-    other_kind = "public" if is_private_view else "private"
-    other_label = "🌐 Публичные чаты и каналы" if is_private_view else "🔒 Приватные чаты и каналы"
-    kb_rows.append([InlineKeyboardButton(text=other_label, callback_data=f"menu:list:{other_kind}:0")])
     kb_rows.append(
         [
             InlineKeyboardButton(text="⬅️ К чатам", callback_data="menu:chats"),
@@ -283,29 +232,21 @@ def build_chat_list_view(
 
 
 def build_chats_menu_view(chats: List[Dict]) -> tuple[str, InlineKeyboardMarkup]:
-    """Строит отдельный экран управления отслеживаемыми чатами и каналами."""
-    pub_count = sum(1 for c in chats if not is_private_chat_entry(c))
-    priv_count = sum(1 for c in chats if is_private_chat_entry(c))
+    """Строит отдельный экран управления отслеживаемыми публичными чатами и каналами."""
     text = (
         "💬 <b>Управление чатами</b>\n\n"
-        f"Отслеживаемых источников: <b>{len(chats)}</b> "
-        f"(🌐 публичных: {pub_count}, 🔒 приватных: {priv_count})\n"
+        f"Отслеживаемых публичных источников: <b>{len(chats)}</b>\n"
         "Выберите действие:"
     )
     rows: List[List[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                text=f"🌐 Публичные ({pub_count})",
+                text=f"🌐 Список источников ({len(chats)})",
                 callback_data="menu:list:public:0",
-            ),
-            InlineKeyboardButton(
-                text=f"🔒 Приватные ({priv_count})",
-                callback_data="menu:list:private:0",
             ),
         ],
         [
-            InlineKeyboardButton(text="➕ Добавить публичный", callback_data="menu:add"),
-            InlineKeyboardButton(text="🔒 Добавить приватный", callback_data="menu:add_private"),
+            InlineKeyboardButton(text="➕ Добавить публичный чат", callback_data="menu:add"),
         ],
     ]
     if chats:
@@ -340,11 +281,10 @@ def build_chat_added_keyboard(
     *,
     added_username: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
-    """Клавиатура после добавления чата: предлагает добавить ещё чат или остановить первичную синхронизацию."""
+    """Клавиатура после добавления чата: предлагает добавить ещё публичный чат или остановить первичную синхронизацию."""
     rows: List[List[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton(text="➕ Добавить публичный", callback_data="menu:add"),
-            InlineKeyboardButton(text="🔒 Добавить приватный", callback_data="menu:add_private"),
+            InlineKeyboardButton(text="➕ Добавить публичный чат", callback_data="menu:add"),
         ]
     ]
     if added_username:
@@ -753,10 +693,8 @@ def build_digest_panel_view(
     public_sources = [
         c
         for c in chats
-        if not is_private_chat_entry(c)
-        and not dcfg.matches_target_channel(username=c.get("username"), chat_id=c.get("chat_id"))
+        if not dcfg.matches_target_channel(username=c.get("username"), chat_id=c.get("chat_id"))
     ]
-    private_count = sum(1 for c in chats if is_private_chat_entry(c))
 
     model_chain = bot_cfg.get_digest_model_chain(dcfg.model_chain)
     chain_preview = " → ".join(f"<code>{html.escape(m)}</code>" for m in model_chain[:3])
@@ -793,8 +731,7 @@ def build_digest_panel_view(
         f"• Канал: {ch_line}",
         f"• Gemini API: {api_line}",
         f"• Общее расписание: {sched_line}",
-        f"• Публичных источников: <b>{len(public_sources)}</b>"
-        + (f" <i>(приватных исключено: {private_count})</i>" if private_count else ""),
+        f"• Публичных источников: <b>{len(public_sources)}</b>",
         f"• Лимит объёма сводки: <b>до {dcfg.max_messages} сообщ.</b> <i>(~{dcfg.max_messages * 3600:,} симв.)</i>".replace(",", " "),
         f"• Фильтр рекламы: <b>{ads_line}</b>",
     ]
@@ -956,116 +893,6 @@ def build_download_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _normalize_search_text(text: str) -> str:
-    """Нормализует строку для нечёткого поиска: регистр, ё->е, омоглифы кириллица/латиница, невидимые символы."""
-    cleaned = str(text or "").replace("\ufe0f", "").replace("\u200d", "").casefold()
-    cleaned = " ".join(cleaned.split())
-    return cleaned.translate(_HOMOGLYPH_TRANS)
-
-
-def search_private_dialogs(dialogs: List[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
-    """
-    Ищет чаты по названию:
-    - без учёта регистра, ё/е и визуально одинаковых букв кириллицы/латиницы;
-    - игнорирует эмодзи и спецсимволы в обязательных токенах;
-    - сначала точное вхождение фразы, затем совпадение всех буквенно-цифровых слов, затем мягкое (>= 60%);
-    - приватные чаты идут перед публичными при равном уровне совпадения.
-    """
-    norm_q = _normalize_search_text(query)
-    if not norm_q:
-        return []
-    word_tokens = re.findall(r"[0-9a-zа-яё]+", norm_q)
-    if not word_tokens:
-        word_tokens = [t for t in norm_q.split() if t]
-
-    exact_matches: List[Dict[str, Any]] = []
-    all_token_matches: List[Dict[str, Any]] = []
-    fuzzy_matches: List[tuple[int, Dict[str, Any]]] = []
-
-    for dlg in dialogs:
-        if not isinstance(dlg, dict):
-            continue
-        title = _normalize_search_text(str(dlg.get("title") or ""))
-        if not title:
-            continue
-        if norm_q in title:
-            exact_matches.append(dlg)
-            continue
-        if word_tokens and all(tok in title for tok in word_tokens):
-            all_token_matches.append(dlg)
-            continue
-        if len(word_tokens) >= 3:
-            matched_cnt = sum(1 for tok in word_tokens if tok in title)
-            if matched_cnt >= 2 and (matched_cnt / len(word_tokens)) >= 0.6:
-                fuzzy_matches.append((matched_cnt, dlg))
-
-    fuzzy_matches.sort(key=lambda pair: (-pair[0], 0 if pair[1].get("is_private", True) else 1))
-    return (
-        sorted(exact_matches, key=lambda d: 0 if d.get("is_private", True) else 1)
-        + sorted(all_token_matches, key=lambda d: 0 if d.get("is_private", True) else 1)
-        + [d for _, d in fuzzy_matches]
-    )
-
-
-def build_private_search_results_keyboard(
-    matches: List[Dict[str, Any]],
-    *,
-    page: int = 0,
-    page_size: int = PRIVATE_PICKER_PAGE_SIZE,
-) -> InlineKeyboardMarkup:
-    total_pages = max(1, (len(matches) + page_size - 1) // page_size)
-    safe_page = max(0, min(page, total_pages - 1))
-    start = safe_page * page_size
-    page_items = matches[start : start + page_size]
-
-    rows: List[List[InlineKeyboardButton]] = []
-    for dlg in page_items:
-        key = str(dlg.get("key") or dlg.get("username") or "").lower()
-        title = str(dlg.get("title") or key)
-        if dlg.get("is_private", True):
-            icon = _private_chat_icon(dlg.get("chat_type"))
-            btn_text = f"{icon} {_truncate_btn_text(title, 36)}"
-        else:
-            uname = str(dlg.get("username") or "").lstrip("@")
-            label = f"{title} (@{uname})" if uname else title
-            btn_text = f"🌐 {_truncate_btn_text(label, 36)}"
-        rows.append([InlineKeyboardButton(text=btn_text, callback_data=f"pa_pick:{key}")])
-
-    if total_pages > 1:
-        nav_row: List[InlineKeyboardButton] = []
-        if safe_page > 0:
-            nav_row.append(InlineKeyboardButton(text="⬅️ Пред.", callback_data=f"pa_page:{safe_page - 1}"))
-        nav_row.append(InlineKeyboardButton(text=f"Стр. {safe_page + 1}/{total_pages}", callback_data="pa_noop"))
-        if safe_page + 1 < total_pages:
-            nav_row.append(InlineKeyboardButton(text="След. ➡️", callback_data=f"pa_page:{safe_page + 1}"))
-        rows.append(nav_row)
-
-    rows.append(
-        [
-            InlineKeyboardButton(text="🔍 Новый поиск", callback_data="menu:add_private"),
-            InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:refresh"),
-        ]
-    )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def _format_private_search_results_text(query: str, total_matches: int) -> str:
-    return (
-        f"🔒 <b>Найдено приватных чатов: {total_matches}</b>\n"
-        f"Запрос: <code>{html.escape(query)}</code>\n\n"
-        "Выберите нужный чат кнопкой ниже (или отправьте другое название для нового поиска):"
-    )
-
-
-def _filter_chats_for_remove(chats: List[Dict], chat_filter: str) -> List[Dict]:
-    flt = str(chat_filter or "all").lower()
-    if flt == "private":
-        return [c for c in chats if is_private_chat_entry(c)]
-    if flt == "public":
-        return [c for c in chats if not is_private_chat_entry(c)]
-    return list(chats)
-
-
 def build_remove_keyboard(
     chats: List[Dict],
     selected: Optional[Set[str]] = None,
@@ -1074,17 +901,9 @@ def build_remove_keyboard(
     page: int = 0,
     page_size: int = REMOVE_PAGE_SIZE,
 ) -> InlineKeyboardMarkup:
+    del chat_filter
     sel = {s.lower() for s in (selected or set())}
-    priv_cnt = sum(1 for c in chats if is_private_chat_entry(c))
-    pub_cnt = len(chats) - priv_cnt
-
-    flt = str(chat_filter or "all").lower()
-    if flt not in ("all", "private", "public"):
-        flt = "all"
-    if (flt == "private" and priv_cnt == 0) or (flt == "public" and pub_cnt == 0):
-        flt = "all"
-
-    filtered = _filter_chats_for_remove(chats, flt)
+    filtered = list(chats)
     total_pages = max(1, (len(filtered) + page_size - 1) // page_size)
     safe_page = max(0, min(page, total_pages - 1))
     start = safe_page * page_size
@@ -1092,27 +911,10 @@ def build_remove_keyboard(
 
     rows: List[List[InlineKeyboardButton]] = []
 
-    if priv_cnt > 0 and pub_cnt > 0:
-        def _rtab(label: str, key: str) -> InlineKeyboardButton:
-            prefix = "• " if flt == key else ""
-            return InlineKeyboardButton(text=f"{prefix}{label}", callback_data=f"rm_flt:{key}")
-
-        rows.append(
-            [
-                _rtab(f"Все ({len(chats)})", "all"),
-                _rtab(f"🔒 Приватные ({priv_cnt})", "private"),
-                _rtab(f"🌐 Публичные ({pub_cnt})", "public"),
-            ]
-        )
-
     for item in page_items:
         uname = item["username"]
         mark = "☑️" if uname.lower() in sel else "⬜️"
-        if is_private_chat_entry(item):
-            title = str(item.get("title") or uname)
-            btn_label = f"{mark} 🔒 {_truncate_btn_text(title, 34)}"
-        else:
-            btn_label = f"{mark} @{uname}"
+        btn_label = f"{mark} @{uname}"
         rows.append([InlineKeyboardButton(text=btn_label, callback_data=f"rm_tog:{uname}")])
 
     if total_pages > 1:
@@ -1148,21 +950,11 @@ def _format_remove_prompt(
     chats_count: int,
     selected: Set[str],
     note: str = "",
-    *,
-    chat_filter: str = "all",
-    private_count: int = 0,
+    **_unused: Any,
 ) -> str:
     prefix = f"{note}\n\n" if note else ""
-    flt_note = ""
-    if private_count > 0 and private_count < chats_count:
-        flt_label = {
-            "all": "все чаты",
-            "private": "только приватные 🔒",
-            "public": "только публичные 🌐",
-        }.get(chat_filter, "все чаты")
-        flt_note = f"\n<i>Фильтр: {flt_label}.</i>"
     return (
-        f"{prefix}🗑 <b>Удаление чатов</b> (выбрано: {len(selected)} из {chats_count}){flt_note}\n"
+        f"{prefix}🗑 <b>Удаление чатов</b> (выбрано: {len(selected)} из {chats_count})\n"
         "Отметьте нужные чаты и нажмите <b>🗑 Удалить выбранные</b>.\n"
         "Также можно удалить списком: <code>/remove @chat1 @chat2</code>"
     )
@@ -1265,13 +1057,12 @@ def _build_error_action_keyboard(error_type: str) -> Optional[InlineKeyboardMark
 
 def format_chat_sync_report(outcome: ChatSyncOutcome) -> str:
     uname_safe = html.escape(outcome.username)
-    is_priv = is_private_chat_key(outcome.username)
-    label_safe = html.escape(_format_chat_label(outcome.username, outcome.title, is_private=is_priv))
+    label_safe = html.escape(_format_chat_label(outcome.username, outcome.title))
     if not outcome.ok:
         return f"❌ Не удалось выгрузить <b>{label_safe}</b>:\n{html.escape(outcome.error)}"
 
     title_safe = html.escape(outcome.title or f"@{outcome.username}")
-    header_ref = f"<b>{label_safe}</b>" if is_priv else f"<b>@{uname_safe}</b> ({title_safe})"
+    header_ref = f"<b>@{uname_safe}</b> ({title_safe})"
 
     if outcome.initial_setup_done and outcome.drive_result is not None and outcome.live_result is not None:
         res = outcome.drive_result

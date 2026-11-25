@@ -7,12 +7,12 @@ import logging
 from pathlib import Path
 import re
 import time
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple
 
 import segno
 
 from src.atomic_io import atomic_write_text as _atomic_write_text
-from src.chat_downloader import make_private_chat_key, sync_single_chat
+from src.chat_downloader import _detect_chat_type, resolve_chat_entity, sync_single_chat
 from src.config import BotConfig
 
 logger = logging.getLogger(__name__)
@@ -350,25 +350,27 @@ class TelethonManager:
                 except Exception:
                     pass
 
-    async def list_private_dialogs(
+    async def verify_public_chats(
         self,
-        limit: Optional[int] = None,
-        *,
-        include_public: bool = False,
-    ) -> List[Dict[str, Any]]:
+        usernames: Sequence[str],
+    ) -> Tuple[List[str], List[Tuple[str, str]]]:
         """
-        Возвращает список приватных чатов подключённого Telegram-аккаунта (без публичного @username):
-        приватные каналы, приватные супергруппы/форумы, обычные группы и личные диалоги (без ботов).
-        Если include_public=True, дополнительно включает публичные каналы/группы из диалогов (is_private=False).
+        Проверяет через подключённую сессию Telegram, что каждый переданный @username
+        реально существует и является публичным каналом или публичным чатом (супергруппой),
+        а не приватным чатом, личным аккаунтом или ботом.
+        Возвращает (verified_usernames, rejected[(username, reason)]).
         """
         self._require_credentials()
         session_str, _ = self.get_session_string()
         if not session_str:
             raise TelethonNotAuthorizedError(
-                "Telegram-аккаунт не авторизован. Выполните вход через /auth."
+                "Telegram-аккаунт для выгрузки не авторизован. Выполните вход через /auth."
             )
         if self._op_lock.locked():
             raise RuntimeError("Сейчас выполняется другая операция с Telegram-сессией, подождите...")
+
+        verified: List[str] = []
+        rejected: List[Tuple[str, str]] = []
 
         async with self._op_lock:
             client = self._build_client(session_str)
@@ -379,147 +381,55 @@ class TelethonManager:
                         "Сессия Telegram недействительна. Выполните повторный вход через /auth."
                     )
 
-                dialogs_out: List[Dict[str, Any]] = []
-                seen_keys = set()
-                total_scanned = 0
-
-                async def _collect_dialog(dialog: Any) -> None:
-                    nonlocal total_scanned
-                    total_scanned += 1
-                    entity = getattr(dialog, "entity", None)
-                    if entity is None:
-                        return
-                    ent_id = getattr(entity, "id", None)
-                    if ent_id is None:
-                        return
-                    cls_name = type(entity).__name__
-
-                    if cls_name == "Channel":
-                        if getattr(entity, "left", False):
-                            return
-                        raw_uname = getattr(entity, "username", None)
-                        if not raw_uname:
-                            active_usernames = [
-                                u for u in (getattr(entity, "usernames", None) or [])
-                                if getattr(u, "active", True) and getattr(u, "username", None)
-                            ]
-                            if active_usernames:
-                                raw_uname = getattr(active_usernames[0], "username", None)
-
-                        title = str(
-                            getattr(entity, "title", None)
-                            or getattr(dialog, "name", None)
-                            or f"Channel {ent_id}"
-                        ).strip()
-
-                        if raw_uname:
-                            if not include_public:
-                                return
-                            uname_clean = str(raw_uname).lstrip("@").strip().lower()
-                            pub_key = f"pub_{uname_clean}"
-                            if pub_key in seen_keys:
-                                return
-                            seen_keys.add(pub_key)
-                            dialogs_out.append(
-                                {
-                                    "key": pub_key,
-                                    "username": uname_clean,
-                                    "chat_id": int(ent_id),
-                                    "peer_type": "channel",
-                                    "title": title,
-                                    "chat_type": (
-                                        "public_supergroup"
-                                        if getattr(entity, "megagroup", False)
-                                        else "public_channel"
-                                    ),
-                                    "is_private": False,
-                                }
-                            )
-                            return
-
-                        peer_type = "channel"
-                        chat_type = (
-                            "private_supergroup"
-                            if getattr(entity, "megagroup", False)
-                            else "private_channel"
-                        )
-                    elif cls_name == "Chat":
-                        if (
-                            getattr(entity, "deactivated", False)
-                            or getattr(entity, "migrated_to", None) is not None
-                            or getattr(entity, "left", False)
-                            or getattr(entity, "kicked", False)
-                        ):
-                            return
-                        peer_type = "chat"
-                        chat_type = "private_group"
-                        title = str(
-                            getattr(entity, "title", None)
-                            or getattr(dialog, "name", None)
-                            or f"Group {ent_id}"
-                        ).strip()
-                    elif cls_name == "User":
-                        if (
-                            getattr(entity, "bot", False)
-                            or getattr(entity, "deleted", False)
-                            or getattr(entity, "support", False)
-                        ):
-                            return
-                        peer_type = "user"
-                        chat_type = "personal_chat"
-                        if getattr(entity, "is_self", False):
-                            title = "Избранное (Saved Messages)"
+                for raw_uname in usernames:
+                    uname = str(raw_uname or "").lstrip("@").strip().lower()
+                    if not uname:
+                        continue
+                    try:
+                        entity = await resolve_chat_entity(client, uname)
+                    except Exception as exc:
+                        ename = type(exc).__name__
+                        if ename in ("UsernameNotOccupiedError", "UsernameInvalidError"):
+                            rejected.append((uname, "публичный чат или канал с таким @username не найден в Telegram"))
+                        elif ename in ("ChannelPrivateError", "ChatAdminRequiredError"):
+                            rejected.append((uname, "чат/канал приватный или доступ к нему закрыт"))
+                        elif ename == "FloodWaitError":
+                            sec = getattr(exc, "seconds", 60)
+                            rejected.append((uname, f"Telegram ограничил частоту проверок (повторите через {sec} сек.)"))
                         else:
-                            full_name = " ".join(
-                                p
-                                for p in (
-                                    getattr(entity, "first_name", None),
-                                    getattr(entity, "last_name", None),
-                                )
-                                if p
-                            ).strip()
-                            uname = getattr(entity, "username", None)
-                            title = full_name or (f"@{uname}" if uname else f"User {ent_id}")
-                    else:
-                        return
+                            rejected.append((uname, f"не удалось проверить публичность ({exc})"))
+                        continue
 
-                    key = make_private_chat_key(peer_type, int(ent_id))
-                    if key in seen_keys:
-                        return
-                    seen_keys.add(key)
+                    cls_name = type(entity).__name__
+                    chat_type = _detect_chat_type(entity)
+                    if cls_name == "User" or chat_type == "personal_chat":
+                        rejected.append((uname, "это личный аккаунт или бот, а не публичный чат/канал"))
+                        continue
+                    if cls_name == "Chat" or chat_type == "private_group":
+                        rejected.append((uname, "это приватная группа без публичного @username"))
+                        continue
 
-                    access_hash = getattr(entity, "access_hash", None)
-                    dialogs_out.append(
-                        {
-                            "key": key,
-                            "chat_id": int(ent_id),
-                            "peer_type": peer_type,
-                            "access_hash": int(access_hash) if access_hash is not None else None,
-                            "title": title,
-                            "chat_type": chat_type,
-                            "is_private": True,
-                        }
-                    )
+                    raw_public = getattr(entity, "username", None)
+                    if not raw_public:
+                        active_unames = [
+                            u
+                            for u in (getattr(entity, "usernames", None) or [])
+                            if getattr(u, "active", True) and getattr(u, "username", None)
+                        ]
+                        if active_unames:
+                            raw_public = getattr(active_unames[0], "username", None)
+                    if not raw_public or not str(raw_public).strip():
+                        rejected.append((uname, "чат/канал приватный (отсутствует публичный @username)"))
+                        continue
 
-                if hasattr(client, "iter_dialogs"):
-                    async for dialog in client.iter_dialogs(limit=limit):
-                        await _collect_dialog(dialog)
-                elif hasattr(client, "get_dialogs"):
-                    for dialog in (await client.get_dialogs(limit=limit)) or []:
-                        await _collect_dialog(dialog)
-
-                logger.info(
-                    "list_private_dialogs: просмотрено диалогов=%s, отобрано=%s (include_public=%s)",
-                    total_scanned,
-                    len(dialogs_out),
-                    include_public,
-                )
-                return dialogs_out
+                    verified.append(uname)
             finally:
                 try:
                     await client.disconnect()
                 except Exception:
                     pass
+
+        return verified, rejected
 
     async def cancel_pending_auth(self, user_id: int) -> None:
         pending = self._pending.pop(user_id, None)

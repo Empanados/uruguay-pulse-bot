@@ -552,7 +552,7 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 ]
                 text = bot.build_main_menu_text(chats, mgr)
                 self.assertIn("Последняя общая синхронизация", text)
-                self.assertIn("публичных: 1", text)
+                self.assertIn("Отслеживаемые публичные источники:</b> 1", text)
                 self.assertNotIn("@uruguays", text)
 
                 pub_text, pub_kb = bot.build_chat_list_view(chats, "public")
@@ -594,9 +594,9 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 chats_cbs = [btn.callback_data for row in chats_kb.inline_keyboard for btn in row]
                 self.assertIn("Управление чатами", chats_text)
                 self.assertIn("menu:list:public:0", chats_cbs)
-                self.assertIn("menu:list:private:0", chats_cbs)
+                self.assertNotIn("menu:list:private:0", chats_cbs)
                 self.assertIn("menu:add", chats_cbs)
-                self.assertIn("menu:add_private", chats_cbs)
+                self.assertNotIn("menu:add_private", chats_cbs)
                 self.assertIn("menu:remove", chats_cbs)
                 self.assertIn("menu:refresh", chats_cbs)
 
@@ -2004,7 +2004,7 @@ class MultiChatAddRemoveTests(unittest.TestCase):
             self.assertEqual([c["username"] for c in store.list_chats()], ["existing_chat", "new_one", "new_two"])
             self.assertTrue(any("Добавлены чаты (2)" in m for m in sent_messages))
             self.assertTrue(any("Уже были в списке" in m and "@existing_chat" in m for m in sent_messages))
-            self.assertTrue(any("Пропущены некорректные" in m for m in sent_messages))
+            self.assertTrue(any("Пропущены (1)" in m for m in sent_messages))
             self.assertEqual(
                 batch_sync_calls,
                 [([555], "📥 Первичная выгрузка (2 новых чатов)", 555, ["new_one", "new_two"])],
@@ -2346,86 +2346,79 @@ class ResourceOptimizationTests(unittest.TestCase):
             release_unused_memory()
 
 
-class PrivateChatsTests(unittest.TestCase):
-    def test_private_chat_keys_and_tme_c_normalization(self) -> None:
-        from src.chat_downloader import is_private_chat_key, make_private_chat_key, parse_private_chat_key
-
-        self.assertEqual(make_private_chat_key("channel", 1987654321), "priv_c_1987654321")
-        self.assertEqual(make_private_chat_key("chat", 555111), "priv_g_555111")
-        self.assertEqual(make_private_chat_key("user", 777888), "priv_u_777888")
+class PublicOnlyAndVerificationTests(unittest.TestCase):
+    def test_private_chat_inputs_rejected_and_legacy_ignored(self) -> None:
+        from src.chat_downloader import is_private_chat_key, normalize_username, resolve_chat_entity
+        from src.chat_store import ChatListStore
 
         self.assertTrue(is_private_chat_key("priv_c_1987654321"))
         self.assertFalse(is_private_chat_key("public_chat"))
-        self.assertEqual(parse_private_chat_key("priv_c_1987654321"), ("c", 1987654321))
-        self.assertEqual(clean_chat_reference("https://t.me/c/1987654321/42"), "priv_c_1987654321")
-        self.assertEqual(clean_chat_reference("priv_g_555111"), "priv_g_555111")
 
-    def test_list_private_dialogs_filtering_and_sync_via_dialog_fallback(self) -> None:
+        for bad_ref in (
+            "https://t.me/c/1987654321/42",
+            "t.me/c/123456/7",
+            "priv_c_1987654321",
+            "priv_g_555111",
+            "priv_u_777888",
+            "https://t.me/+AbCdEfGhIjK",
+            "https://t.me/joinchat/AbCdEfGhIjK",
+        ):
+            with self.assertRaises(ValueError, msg=f"clean_chat_reference must reject {bad_ref}"):
+                clean_chat_reference(bad_ref)
+            with self.assertRaises(ValueError, msg=f"normalize_username must reject {bad_ref}"):
+                normalize_username(bad_ref)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            arch_dir = storage / "chats"
+            arch_dir.mkdir(parents=True)
+            list_path = storage / "chats_list.json"
+            list_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "chats": [
+                            {"username": "uy_news", "title": "Новости"},
+                            {"username": "priv_c_777", "title": "Старый приватный", "is_private": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store = ChatListStore(list_path, arch_dir)
+            self.assertEqual([c["username"] for c in store.list_chats()], ["uy_news"])
+            added, already, errors = store.add_chats(["priv_c_999", "https://t.me/c/12345/6", "@uy_chat"])
+            self.assertEqual(added, ["uy_chat"])
+            self.assertEqual(already, [])
+            self.assertEqual(len(errors), 2)
+
+            with self.assertRaises(ValueError):
+                asyncio.run(resolve_chat_entity(SimpleNamespace(), "priv_c_777"))
+
+    def test_verify_public_chats_and_finish_add_chat_blocks_private_users_and_missing(self) -> None:
+        from telethon.errors import ChannelPrivateError, UsernameNotOccupiedError
+
         class Chat:
-            def __init__(self, id: int, title: str, deactivated: bool = False, migrated_to=None) -> None:
+            def __init__(self, id: int, title: str) -> None:
                 self.id = id
                 self.title = title
-                self.deactivated = deactivated
-                self.migrated_to = migrated_to
 
         class User:
-            def __init__(
-                self,
-                id: int,
-                first_name: str,
-                last_name: str = "",
-                bot: bool = False,
-                deleted: bool = False,
-                access_hash: int = 9001,
-            ) -> None:
+            def __init__(self, id: int, first_name: str, username: str, bot: bool = False) -> None:
                 self.id = id
                 self.first_name = first_name
-                self.last_name = last_name
+                self.username = username
                 self.bot = bot
-                self.deleted = deleted
-                self.support = False
-                self.is_self = False
-                self.username = None
-                self.access_hash = access_hash
 
-        class FakeDialog:
-            def __init__(self, entity) -> None:
-                self.entity = entity
-                self.name = getattr(entity, "title", None) or getattr(entity, "first_name", "")
+        entities = {
+            "uy_news": Channel(id=200200, username="uy_news", title="Public News", broadcast=True),
+            "uy_chat": Channel(id=200201, username="uy_chat", title="Public Group", megagroup=True),
+            "helper_bot": User(id=400600, first_name="HelperBot", username="helper_bot", bot=True),
+            "basic_grp": Chat(id=300300, title="Private Basic Group"),
+            "hidden_chan": Channel(id=200999, username=None, title="Hidden Channel", broadcast=True),
+        }
 
-        priv_chan = Channel(id=200100, username=None, title="Секретный клуб", megagroup=True)
-        priv_chan.access_hash = 44556677
-        pub_chan = Channel(id=200200, username="public_news", title="Public News", broadcast=True)
-        basic_grp = Chat(id=300300, title="Семейный чат")
-        migrated_grp = Chat(id=300400, title="Старая группа", deactivated=True)
-        friend = User(id=400500, first_name="Иван", last_name="Петров", access_hash=112233)
-        some_bot = User(id=400600, first_name="HelperBot", bot=True)
-
-        all_dialogs = [
-            FakeDialog(priv_chan),
-            FakeDialog(pub_chan),
-            FakeDialog(basic_grp),
-            FakeDialog(migrated_grp),
-            FakeDialog(friend),
-            FakeDialog(some_bot),
-        ]
-
-        priv_messages = [
-            SimpleNamespace(
-                id=10,
-                message="Привет в приватном чате!",
-                entities=[],
-                date=datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc),
-                sender=friend,
-                sender_id=friend.id,
-                post_author=None,
-                reply_to=None,
-                action=None,
-                media=None,
-            )
-        ]
-
-        class PrivateDialogClient:
+        class VerifyClient:
             def __init__(self, session_str: str) -> None:
                 self.session_str = session_str
 
@@ -2438,18 +2431,15 @@ class PrivateChatsTests(unittest.TestCase):
             async def is_user_authorized(self) -> bool:
                 return True
 
-            async def get_entity(self, peer):
-                # Имитируем чистую StringSession без entity cache — прямой вызов падает
-                raise ValueError(f"Could not find input entity for {peer}")
-
-            async def iter_dialogs(self, limit=None):
-                for d in all_dialogs:
-                    yield d
-
-            async def iter_messages(self, entity, min_id=0, reverse=True, limit=None):
-                for m in priv_messages:
-                    if m.id > min_id:
-                        yield m
+            async def get_entity(self, target: str):
+                key = str(target).lstrip("@").lower()
+                if key == "missing_chat":
+                    raise UsernameNotOccupiedError(request=None)
+                if key == "closed_chan":
+                    raise ChannelPrivateError(request=None)
+                if key in entities:
+                    return entities[key]
+                raise UsernameNotOccupiedError(request=None)
 
         with tempfile.TemporaryDirectory() as tmp:
             storage = Path(tmp) / "storage"
@@ -2463,188 +2453,107 @@ class PrivateChatsTests(unittest.TestCase):
                 TELETHON_SESSION_FILE=storage / "telethon_session.txt",
             )
             cfg_local.ensure_dirs()
-            mgr = TelethonManager(cfg_local, client_factory=PrivateDialogClient)
+            mgr = TelethonManager(cfg_local, client_factory=VerifyClient)
             mgr.save_session_string("valid_session")
 
+            verified, rejected = asyncio.run(
+                mgr.verify_public_chats(
+                    ["uy_news", "uy_chat", "helper_bot", "basic_grp", "hidden_chan", "missing_chat", "closed_chan"]
+                )
+            )
+            self.assertEqual(verified, ["uy_news", "uy_chat"])
+            rej_map = dict(rejected)
+            self.assertIn("helper_bot", rej_map)
+            self.assertIn("basic_grp", rej_map)
+            self.assertIn("hidden_chan", rej_map)
+            self.assertIn("missing_chat", rej_map)
+            self.assertIn("closed_chan", rej_map)
+
+            # _finish_add_chat принимает только проверенные публичные и отклоняет всё остальное
             store = ChatListStore(storage / "chats_list.json", cfg_local.CHATS_ARCHIVE_DIR)
-
-            # 1. list_private_dialogs возвращает только приватные (без pub_chan, migrated_grp, some_bot)
-            dialogs = asyncio.run(mgr.list_private_dialogs())
-            keys = [d["key"] for d in dialogs]
-            self.assertEqual(keys, ["priv_c_200100", "priv_g_300300", "priv_u_400500"])
-
-            # 2. Добавляем priv_c_200100 и проверяем, что filter_unadded_private_dialogs его скрывает
-            added, already = store.add_private_chats([dialogs[0]])
-            self.assertEqual(len(added), 1)
-            self.assertEqual(already, [])
-            self.assertTrue(added[0]["is_private"])
-            self.assertEqual(added[0]["title"], "Секретный клуб")
-
-            unadded = store.filter_unadded_private_dialogs(dialogs)
-            self.assertEqual([d["key"] for d in unadded], ["priv_g_300300", "priv_u_400500"])
-
-            # 3. Синхронизация приватного чата через fallback iter_dialogs() и проверка ссылки t.me/c/
-            res = asyncio.run(mgr.sync_chat("priv_c_200100", cfg_local.CHATS_ARCHIVE_DIR))
-            self.assertEqual(res["username"], "priv_c_200100")
-            self.assertEqual(res["title"], "Секретный клуб")
-            self.assertTrue(res["is_private"])
-            self.assertEqual(res["new_messages"], 1)
-
-            archive_data = json.loads(Path(res["file"]).read_text(encoding="utf-8"))
-            self.assertEqual(archive_data["messages"][0]["link"], "https://t.me/c/200100/10")
-
-            # 4. Экспорт в Markdown для NotebookLM корректно оформляет приватный чат
-            exp = export_notebooklm_markdown(
-                archive_path=Path(res["file"]),
-                export_dir=cfg_local.EXPORTS_DIR,
-                username="priv_c_200100",
-                chat_title="Секретный клуб",
+            gm = SimpleNamespace(
+                has_credentials=lambda: False,
+                has_authorized_token=lambda: False,
+                get_cached_status=lambda: SimpleNamespace(configured=False, authorized=False),
             )
-            md_text = exp.files[0].read_text(encoding="utf-8")
-            self.assertIn("# Секретный клуб (приватный чат)", md_text)
-            self.assertIn("https://t.me/c/200100/10", md_text)
-            self.assertNotIn("@priv_c_200100", md_text)
+            sent: list[str] = []
 
-            # 5. Удаление приватного чата и его архива
-            removed_key, was_removed = store.remove_chat("priv_c_200100", delete_archive=True)
-            self.assertTrue(was_removed)
-            self.assertEqual(removed_key, "priv_c_200100")
-            self.assertFalse(Path(res["file"]).exists())
-            # После удаления чат снова появляется среди недобавленных
-            unadded_after = store.filter_unadded_private_dialogs(dialogs)
-            self.assertEqual([d["key"] for d in unadded_after], ["priv_c_200100", "priv_g_300300", "priv_u_400500"])
+            async def fake_send(bot_obj, chat_id, text, **kw):
+                sent.append(text)
+                return SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=len(sent))
 
-    def test_private_search_pick_duplicate_error_and_remove_keyboards(self) -> None:
-        dialogs = [
-            {"key": "priv_c_1", "title": "Закрытая группа Python", "chat_type": "private_supergroup"},
-            {"key": "priv_c_2", "title": "Закрытый канал Новости", "chat_type": "private_channel"},
-            {"key": "priv_u_3", "title": "Алексей Python Dev", "chat_type": "personal_chat"},
-        ]
-
-        # 1. Поиск по названию (без учёта регистра, подстрока, мультислово, омоглифы и эмодзи)
-        dialogs_with_homoglyph = dialogs + [
-            {"key": "priv_c_99", "title": "Свои в Уругвае on/off-line club", "chat_type": "private_supergroup", "is_private": True},
-            {"key": "pub_svoi_uy", "username": "svoi_uy", "title": "Свои в Уругвае 🇺🇾", "chat_type": "public_supergroup", "is_private": False},
-        ]
-        matches = bot.search_private_dialogs(dialogs, "python")
-        self.assertEqual([d["key"] for d in matches], ["priv_c_1", "priv_u_3"])
-        matches_multi = bot.search_private_dialogs(dialogs, "закрыт новости")
-        self.assertEqual([d["key"] for d in matches_multi], ["priv_c_2"])
-        matches_homoglyph = bot.search_private_dialogs(
-            dialogs_with_homoglyph, "Свои в Уругвае 🇺🇾 оn/off-line club"
-        )
-        self.assertEqual([d["key"] for d in matches_homoglyph], ["priv_c_99"])
-        self.assertEqual(bot.search_private_dialogs(dialogs, "несуществующий"), [])
-
-        # 2. Клавиатура результатов поиска
-        kb = bot.build_private_search_results_keyboard(matches, page=0)
-        flat = [(btn.text, btn.callback_data) for row in kb.inline_keyboard for btn in row]
-        self.assertIn(("👥 Закрытая группа Python", "pa_pick:priv_c_1"), flat)
-        self.assertIn(("💬 Алексей Python Dev", "pa_pick:priv_u_3"), flat)
-        self.assertIn(("🔍 Новый поиск", "menu:add_private"), flat)
-
-        # 3. Выбор уже добавленного чата выдаёт ошибку (alert)
-        with tempfile.TemporaryDirectory() as tmp:
-            storage = Path(tmp) / "storage"
-            cfg_local = BotConfig(
-                TELEGRAM_BOT_TOKEN="tok",
-                ALLOWED_USER_IDS=[111],
-                STORAGE_DIR=storage,
-                CHATS_ARCHIVE_DIR=storage / "chats",
-            )
-            cfg_local.ensure_dirs()
-            local_store = ChatListStore(storage / "chats_list.json", cfg_local.CHATS_ARCHIVE_DIR)
-            local_store.add_private_chats([dialogs[0]])  # priv_c_1 уже добавлен
-
-            class FakeState:
-                def __init__(self, initial):
-                    self._data = dict(initial)
-                    self.cleared = False
-
-                async def get_data(self):
-                    return dict(self._data)
-
+            class DummyState:
                 async def clear(self):
-                    self.cleared = True
-                    self._data.clear()
+                    pass
 
-            answers = []
+            with patch.object(bot, "send_safe_message", side_effect=fake_send):
+                ok = asyncio.run(
+                    bot._finish_add_chat(
+                        SimpleNamespace(),
+                        111,
+                        "@uy_news @helper_bot https://t.me/c/12345/1 @uy_chat",
+                        DummyState(),
+                        active_telethon=mgr,
+                        active_gdrive=gm,
+                        active_chat_store=store,
+                        active_cfg=cfg_local,
+                    )
+                )
+            self.assertTrue(ok)
+            self.assertEqual([c["username"] for c in store.list_chats()], ["uy_news", "uy_chat"])
+            self.assertTrue(any("Пропущены (2)" in m for m in sent))
 
-            class FakeCallback:
-                def __init__(self, data: str):
-                    self.data = data
-                    self.from_user = SimpleNamespace(id=111)
-                    self.message = None
+            # Если переданы только приватные/несуществующие ссылки -> False
+            sent.clear()
+            with patch.object(bot, "send_safe_message", side_effect=fake_send):
+                bad_ok = asyncio.run(
+                    bot._finish_add_chat(
+                        SimpleNamespace(),
+                        111,
+                        "https://t.me/c/12345/1 @missing_chat @helper_bot",
+                        DummyState(),
+                        active_telethon=mgr,
+                        active_gdrive=gm,
+                        active_chat_store=store,
+                        active_cfg=cfg_local,
+                    )
+                )
+            self.assertFalse(bad_ok)
+            self.assertTrue(any("Не удалось добавить ни одного публичного чата" in m for m in sent))
 
-                async def answer(self, text: str = "", show_alert: bool = False):
-                    answers.append((text, show_alert))
-
-            orig_store = bot.chat_store
-            orig_cfg = bot.cfg
-            try:
-                bot.chat_store = local_store
-                bot.cfg = cfg_local
-                st = FakeState({"pa_matches": matches, "pa_query": "python"})
-
-                # Попытка выбрать уже добавленный priv_c_1 -> ошибка
-                asyncio.run(bot.cb_private_pick(FakeCallback("pa_pick:priv_c_1"), st))
-                self.assertEqual(len(answers), 1)
-                self.assertTrue(answers[0][1])  # show_alert=True
-                self.assertIn("уже добавлен", answers[0][0].lower())
-                self.assertFalse(st.cleared)
-
-                # Выбор нового priv_u_3 -> успешно добавлен
-                asyncio.run(bot.cb_private_pick(FakeCallback("pa_pick:priv_u_3"), st))
-                self.assertEqual(len(answers), 2)
-                self.assertFalse(answers[1][1])
-                self.assertTrue(st.cleared)
-                self.assertIsNotNone(local_store.get_chat("priv_u_3"))
-            finally:
-                bot.chat_store = orig_store
-                bot.cfg = orig_cfg
-
-        # 4. Клавиатура удаления для смешанного списка (публичные + приватные)
-        mixed_chats = [
-            {"username": "alpha", "title": "Alpha Public", "is_private": False},
-            {"username": "priv_c_1", "title": "Закрытая группа Python", "is_private": True},
+    def test_public_only_ui_has_no_private_buttons_or_filters(self) -> None:
+        chats = [
+            {"username": "alpha", "title": "Alpha Public", "chat_type": "public_channel"},
+            {"username": "beta", "title": "Beta Chat", "chat_type": "public_supergroup"},
         ]
-        rm_kb = bot.build_remove_keyboard(mixed_chats, selected={"priv_c_1"}, chat_filter="all")
-        rm_flat = [(btn.text, btn.callback_data) for row in rm_kb.inline_keyboard for btn in row]
-        self.assertIn(("⬜️ @alpha", "rm_tog:alpha"), rm_flat)
-        self.assertIn(("☑️ 🔒 Закрытая группа Python", "rm_tog:priv_c_1"), rm_flat)
-        self.assertIn(("🔒 Приватные (1)", "rm_flt:private"), rm_flat)
-        self.assertIn(("🌐 Публичные (1)", "rm_flt:public"), rm_flat)
+        rm_kb = bot.build_remove_keyboard(chats, selected={"alpha"})
+        rm_cbs = [btn.callback_data for row in rm_kb.inline_keyboard for btn in row]
+        self.assertIn("rm_tog:alpha", rm_cbs)
+        self.assertIn("rm_tog:beta", rm_cbs)
+        self.assertFalse(any(cb and cb.startswith("rm_flt:") for cb in rm_cbs))
 
-        rm_priv = bot.build_remove_keyboard(mixed_chats, selected=set(), chat_filter="private")
-        rm_priv_cbs = [btn.callback_data for row in rm_priv.inline_keyboard for btn in row]
-        self.assertIn("rm_tog:priv_c_1", rm_priv_cbs)
-        self.assertNotIn("rm_tog:alpha", rm_priv_cbs)
-
-        main_kb = bot.build_main_menu_keyboard(mixed_chats)
-        main_cbs = [btn.callback_data for row in main_kb.inline_keyboard for btn in row]
-        self.assertIn("menu:chats", main_cbs)
-        _, chats_kb = bot.build_chats_menu_view(mixed_chats)
+        _, chats_kb = bot.build_chats_menu_view(chats)
         chats_cbs = [btn.callback_data for row in chats_kb.inline_keyboard for btn in row]
-        self.assertIn("menu:add_private", chats_cbs)
+        self.assertIn("menu:add", chats_cbs)
+        self.assertIn("menu:list:public:0", chats_cbs)
+        self.assertNotIn("menu:add_private", chats_cbs)
+        self.assertNotIn("menu:list:private:0", chats_cbs)
 
         with tempfile.TemporaryDirectory() as tmp:
             storage = Path(tmp) / "storage"
             cfg_local = BotConfig(TELEGRAM_BOT_TOKEN="tok", STORAGE_DIR=storage)
             mgr = TelethonManager(cfg_local)
             gd = GoogleDriveManager(cfg_local)
-            menu_text = bot.build_main_menu_text(mixed_chats, mgr, gdrive=gd)
-            self.assertIn("публичных: 1, 🔒 приватных: 1", menu_text)
-            self.assertNotIn("@alpha", menu_text)
-            self.assertNotIn("@priv_c_1", menu_text)
+            menu_text = bot.build_main_menu_text(chats, mgr, gdrive=gd)
+            self.assertIn("публичные источники", menu_text.lower())
+            self.assertNotIn("приватных", menu_text.lower())
 
-            priv_text, priv_kb = bot.build_chat_list_view(mixed_chats, "private")
-            self.assertIn("Каналы", priv_text)
-            self.assertIn("Чаты", priv_text)
-            self.assertIn("🔒 Закрытая группа Python", priv_text)
-            self.assertNotIn("@priv_c_1", priv_text)
-            self.assertNotIn("@alpha", priv_text)
-            priv_cbs = [btn.callback_data for row in priv_kb.inline_keyboard for btn in row]
-            self.assertIn("menu:list:public:0", priv_cbs)
+            pub_text, pub_kb = bot.build_chat_list_view(chats, "public")
+            self.assertIn("Каналы", pub_text)
+            self.assertIn("Чаты", pub_text)
+            self.assertIn("@alpha", pub_text)
+            pub_cbs = [btn.callback_data for row in pub_kb.inline_keyboard for btn in row]
+            self.assertNotIn("menu:list:private:0", pub_cbs)
 
 
 class DigestChannelTests(unittest.TestCase):
@@ -2711,17 +2620,21 @@ class DigestChannelTests(unittest.TestCase):
 
             cs = ChatListStore(storage / "chats_list.json", archive_dir, seed)
             cs.add_chats(["@uy_news", "@uy_chat", "@uy_pulse"])
-            cs.add_private_chats(
-                [
+            # Подмешиваем устаревший приватный чат в mock-обёртку, чтобы проверить защиту digest_prep
+            orig_list_chats = cs.list_chats
+
+            def _list_with_legacy_priv():
+                return orig_list_chats() + [
                     {
-                        "key": "priv_c_777",
+                        "username": "priv_c_777",
                         "chat_id": 777,
-                        "peer_type": "channel",
+                        "is_private": True,
                         "title": "Приватный чат",
                         "chat_type": "private_supergroup",
                     }
                 ]
-            )
+
+            cs.list_chats = _list_with_legacy_priv
 
             # Канал: 1 нормальная новость + 1 реклама
             save_chat_archive_atomic(
@@ -3455,7 +3368,7 @@ class DigestChannelTests(unittest.TestCase):
             ]
             long_menu = bot.build_main_menu_text(many_chats, bot.telethon_mgr, sched_store=store)
             self.assertLessEqual(len(long_menu), 1500)
-            self.assertIn("Отслеживаемые источники:</b> 80", long_menu)
+            self.assertIn("Отслеживаемые публичные источники:</b> 80", long_menu)
             self.assertIn("22.11.2026", long_menu)
             self.assertNotIn("uruguay_channel_01", long_menu)
 
@@ -3871,10 +3784,11 @@ class DigestChannelTests(unittest.TestCase):
         from src.chat_store import clean_chat_reference
         from src.notebook_export import export_notebooklm_markdown
 
-        # 1. Поддельные домены и ведущие нули
+        # 1. Поддельные домены и приватные ключи отклоняются
         with self.assertRaises(ValueError):
             clean_chat_reference("https://evil-t.me/uruguays")
-        self.assertEqual(clean_chat_reference("priv_c_00012345"), "priv_c_12345")
+        with self.assertRaises(ValueError):
+            clean_chat_reference("priv_c_00012345")
 
         # 2. Path traversal отклоняется в sync_single_chat и export_notebooklm_markdown
         with tempfile.TemporaryDirectory() as tmp:
@@ -4734,11 +4648,10 @@ class DigestChannelTests(unittest.TestCase):
         button_texts = [btn.text for btn in all_buttons]
         callbacks = [btn.callback_data for btn in all_buttons]
 
-        self.assertIn("➕ Добавить публичный", button_texts)
-        self.assertIn("🔒 Добавить приватный", button_texts)
+        self.assertIn("➕ Добавить публичный чат", button_texts)
         self.assertIn("🛑 Остановить синхронизацию", button_texts)
         self.assertIn("menu:add", callbacks)
-        self.assertIn("menu:add_private", callbacks)
+        self.assertNotIn("menu:add_private", callbacks)
         self.assertIn("sync_stop:new_chat", callbacks)
 
         # 2. Проверяем delete_chat_artifacts на GoogleDriveManager

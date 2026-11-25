@@ -297,11 +297,11 @@ def prepare_public_digest_input(
             raw_uname = str(entry.get("username") or "").strip()
             if not raw_uname:
                 continue
+            if is_private_chat_entry(entry) or is_private_chat_key(raw_uname):
+                continue
             try:
                 uname = clean_chat_reference(raw_uname)
             except ValueError:
-                continue
-            if is_private_chat_entry(entry) or is_private_chat_key(uname):
                 continue
             if digest_settings.matches_target_channel(username=uname, chat_id=entry.get("chat_id")):
                 continue
@@ -344,12 +344,12 @@ def prepare_public_digest_input(
         raw_uname = str(entry.get("username") or "").strip()
         if not raw_uname:
             continue
+        if is_private_chat_entry(entry) or is_private_chat_key(raw_uname):
+            skipped_private += 1
+            continue
         try:
             uname = clean_chat_reference(raw_uname)
         except ValueError:
-            continue
-        if is_private_chat_entry(entry) or is_private_chat_key(uname):
-            skipped_private += 1
             continue
         if digest_settings.matches_target_channel(username=uname, chat_id=entry.get("chat_id")):
             continue
