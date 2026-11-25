@@ -5011,6 +5011,124 @@ class DigestChannelTests(unittest.TestCase):
         asyncio.run(c_fast.generate_digest([dummy_src]))
         self.assertEqual(fast_calls, ["gemini-4-hydrogen", "gemini-3.5-flash-lite"])
 
+    def test_sync_single_chat_skips_full_load_when_no_new_messages(self) -> None:
+        from unittest import mock
+        from src.chat_downloader import save_chat_archive_atomic, sync_single_chat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "chats"
+            archive_path = out_dir / "quietchat.json"
+            save_chat_archive_atomic(
+                archive_path=archive_path,
+                chat_id=12345,
+                chat_title="Quiet Chat",
+                chat_type="public_channel",
+                username="quietchat",
+                last_message_id=500,
+                messages=[
+                    {
+                        "id": 500,
+                        "type": "message",
+                        "date": "2026-11-24T12:00:00+00:00",
+                        "date_unixtime": "1795521600",
+                        "from": "Quiet Chat",
+                        "from_id": "channel12345",
+                        "reply_to_message_id": None,
+                        "link": "https://t.me/quietchat/500",
+                        "text": "Старое сообщение",
+                    }
+                ],
+                pruned_up_to_id=400,
+                pruned_messages_count=40,
+            )
+
+            class EmptyIterClient:
+                async def get_entity(self, target):
+                    Channel = type("Channel", (), {})
+                    ent = Channel()
+                    ent.id = 12345
+                    ent.title = "Quiet Chat"
+                    ent.username = "quietchat"
+                    ent.megagroup = False
+                    ent.access_hash = 999
+                    return ent
+
+                async def iter_messages(self, entity, **kwargs):
+                    if False:
+                        yield None
+
+            with mock.patch("src.chat_downloader.load_chat_archive", side_effect=AssertionError("must not load full JSON")):
+                res = asyncio.run(
+                    sync_single_chat(
+                        client=EmptyIterClient(),
+                        username="quietchat",
+                        out_dir=out_dir,
+                    )
+                )
+            self.assertEqual(res["new_messages"], 0)
+            self.assertEqual(res["total_messages"], 41)
+            self.assertEqual(res["last_message_id"], 500)
+
+    def test_pipeline_fast_skips_empty_synced_chat(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="tok",
+                ALLOWED_USER_IDS=[111],
+                STORAGE_DIR=storage,
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+            )
+            cfg_local.ensure_dirs()
+            cs = ChatListStore(storage / "chats_list.json", cfg_local.CHATS_ARCHIVE_DIR)
+            cs.add_chat("emptychan")
+            archive_file = cfg_local.CHATS_ARCHIVE_DIR / "emptychan.json"
+            cs.update_chat_stats(
+                "emptychan",
+                {
+                    "title": "Empty Chan",
+                    "type": "public_channel",
+                    "total_messages": 0,
+                    "last_message_id": 0,
+                },
+            )
+
+            class FakeTM:
+                async def sync_chat(self, **kwargs):
+                    return {
+                        "username": "emptychan",
+                        "title": "Empty Chan",
+                        "type": "public_channel",
+                        "file": str(archive_file),
+                        "new_messages": 0,
+                        "scanned": 0,
+                        "total_messages": 0,
+                        "last_message_id": 0,
+                    }
+
+            class FakeGM:
+                def has_credentials(self) -> bool:
+                    return True
+
+                def has_authorized_token(self) -> bool:
+                    return True
+
+            with mock.patch("bot.export_notebooklm_markdown", side_effect=AssertionError("must not export empty chat")):
+                outcome = asyncio.run(
+                    bot._sync_one_chat_pipeline(
+                        "emptychan",
+                        active_telethon=FakeTM(),
+                        active_gdrive=FakeGM(),
+                        active_chat_store=cs,
+                        active_cfg=cfg_local,
+                    )
+                )
+            self.assertTrue(outcome.ok)
+            self.assertEqual(outcome.new_messages, 0)
+            self.assertEqual(outcome.total_messages, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

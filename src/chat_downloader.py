@@ -871,9 +871,21 @@ async def sync_single_chat(
     if not archive_path.is_relative_to(out_dir.resolve()):
         raise ValueError(f"Недопустимый путь архива для чата: {username!r}")
     archive_existed = archive_path.exists()
-    archive_meta, existing_messages, seen_ids, min_id = await asyncio.to_thread(
-        load_chat_archive, archive_path
-    )
+    if archive_existed:
+        archive_meta = await asyncio.to_thread(read_chat_archive_header, archive_path)
+        existing_messages: Optional[List[Dict[str, Any]]] = None
+        seen_ids: Optional[Set[int]] = None
+        min_id = max(
+            int(archive_meta.get("last_message_id") or 0),
+            int(archive_meta.get("pruned_up_to_id") or 0),
+        )
+        recorded_total_messages = int(archive_meta.get("total_messages") or 0)
+    else:
+        archive_meta = {}
+        existing_messages = []
+        seen_ids = set()
+        min_id = 0
+        recorded_total_messages = 0
     pruned_up_to_id = int(archive_meta.get("pruned_up_to_id") or 0)
     pruned_messages_count = int(archive_meta.get("pruned_messages_count") or 0)
     raw_topics = archive_meta.get("topics")
@@ -883,6 +895,25 @@ async def sync_single_chat(
         else {}
     )
     topics_dirty = False
+
+    async def _ensure_archive_loaded() -> None:
+        nonlocal archive_meta, existing_messages, seen_ids, pruned_up_to_id, pruned_messages_count
+        if existing_messages is not None and seen_ids is not None:
+            return
+        loaded_meta, loaded_msgs, loaded_seen, _ = await asyncio.to_thread(
+            load_chat_archive, archive_path
+        )
+        if loaded_meta:
+            archive_meta = loaded_meta
+            pruned_up_to_id = int(loaded_meta.get("pruned_up_to_id") or 0)
+            pruned_messages_count = int(loaded_meta.get("pruned_messages_count") or 0)
+            loaded_topics = loaded_meta.get("topics")
+            if isinstance(loaded_topics, dict):
+                for k, v in loaded_topics.items():
+                    if v and str(k) not in topics_map:
+                        topics_map[str(k)] = str(v)
+        existing_messages = loaded_msgs
+        seen_ids = loaded_seen
 
     is_private = is_private_chat_key(normalized_target)
     effective_chat_id = chat_id if chat_id is not None else (int(archive_meta.get("id") or 0) or None)
@@ -917,7 +948,12 @@ async def sync_single_chat(
     if resolved_access_hash is None and effective_access_hash is not None:
         resolved_access_hash = effective_access_hash
 
-    mode_label = f"дозагрузка (min_id > {min_id})" if min_id > 0 else "полная первичная выгрузка"
+    if min_id > 0:
+        mode_label = f"дозагрузка (min_id > {min_id})"
+    elif archive_existed:
+        mode_label = "дозагрузка (пустой архив)"
+    else:
+        mode_label = "полная первичная выгрузка"
     log_ref = f"🔒 {chat_title} [{canonical_username}]" if is_private else f"@{canonical_username} ({chat_title})"
     logger.info(f"📥 {log_ref}: {mode_label}...")
 
@@ -928,6 +964,8 @@ async def sync_single_chat(
     last_flush_ts = time.monotonic()
 
     async def _flush_archive() -> None:
+        await _ensure_archive_loaded()
+        assert existing_messages is not None
         await asyncio.to_thread(
             save_chat_archive_atomic,
             archive_path,
@@ -969,16 +1007,19 @@ async def sync_single_chat(
                     chat_id=chat_id,
                     topics=topics_map,
                 )
-                if serialized is not None and msg_id not in seen_ids:
-                    seen_ids.add(msg_id)
-                    existing_messages.append(serialized)
-                    new_count += 1
+                if serialized is not None:
+                    await _ensure_archive_loaded()
+                    assert seen_ids is not None and existing_messages is not None
+                    if msg_id not in seen_ids:
+                        seen_ids.add(msg_id)
+                        existing_messages.append(serialized)
+                        new_count += 1
 
                 if checkpoint_every > 0 and scanned_count % checkpoint_every == 0 and highest_seen_id > last_flushed_id:
                     now_mono = time.monotonic()
                     should_flush_disk = (
                         checkpoint_every < 500
-                        or len(existing_messages) < 5000
+                        or (existing_messages is not None and len(existing_messages) < 5000)
                         or (now_mono - last_flush_ts) >= 30.0
                     )
                     if should_flush_disk:
@@ -1020,6 +1061,8 @@ async def sync_single_chat(
     if metadata_changed:
         await _flush_archive()
     if also_md:
+        await _ensure_archive_loaded()
+        assert existing_messages is not None
         await asyncio.to_thread(
             export_markdown_copy,
             out_dir / f"{file_slug}.md",
@@ -1028,7 +1071,11 @@ async def sync_single_chat(
             existing_messages,
         )
 
-    total_messages = pruned_messages_count + len(existing_messages)
+    total_messages = (
+        pruned_messages_count + len(existing_messages)
+        if existing_messages is not None
+        else recorded_total_messages
+    )
     result: Dict[str, Any] = {
         "username": canonical_username,
         "chat_id": chat_id,

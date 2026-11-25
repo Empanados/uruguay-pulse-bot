@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import sys
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
 
@@ -132,6 +133,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%H:%M:%S",
+    stream=sys.stdout,
 )
 logging.getLogger("telethon").setLevel(logging.WARNING)
 logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
@@ -1044,6 +1046,13 @@ async def perform_digest_generation(
                 f"(публичных источников: {prepared.total_public_sources}).\n"
                 "Если чаты ещё не синхронизированы, сначала нажмите <b>🔄 Синхронизировать все</b>.",
             )
+        logger.info(
+            "📰 Дайджест пропущен (%s): новых сообщений нет (источников: %d, пустых: %d, шум/реклама: %d)",
+            "dry-run" if dry_run else "live",
+            prepared.total_public_sources,
+            prepared.empty_window_count,
+            prepared.filtered_only_count,
+        )
         return DigestRunOutcome(
             status="skipped",
             summary="новых сообщений нет",
@@ -1171,6 +1180,14 @@ async def perform_digest_generation(
                 f"ℹ️ <b>Тестовый дайджест:</b> {html.escape(summary_note)} "
                 f"(проанализировано источников: {len(prepared.sources)}, модель: <code>{html.escape(gen.primary_model_label)}</code>).",
             )
+        logger.info(
+            "📰 Дайджест пропущен (%s): %s | модель=%s | токены=in:%d/out:%d",
+            "dry-run" if dry_run else "live",
+            summary_note,
+            gen.primary_model_label,
+            gen.input_tokens,
+            gen.output_tokens,
+        )
         return DigestRunOutcome(
             status="skipped",
             summary=summary_note,
@@ -1287,6 +1304,14 @@ async def perform_digest_generation(
                     active_cfg=acfg,
                 )
 
+    logger.info(
+        "📰 Дайджест (%s): %s | модель=%s | токены=in:%d/out:%d",
+        "dry-run" if dry_run else "live",
+        summary_short,
+        gen.primary_model_label,
+        gen.input_tokens,
+        gen.output_tokens,
+    )
     return DigestRunOutcome(
         status="ok",
         summary=summary_short,
@@ -1396,6 +1421,22 @@ async def _sync_one_chat_pipeline(
                     live_doc_url=live_doc_url,
                     live_doc_name=live_doc_name,
                 )
+        elif (
+            new_msgs == 0
+            and int(sync_res.get("total_messages") or 0) == 0
+            and existed_before
+            and pre_entry is not None
+            and pre_entry.get("last_sync_at")
+        ):
+            fast_title = str(sync_res.get("title") or chat_entry.get("title") or f"@{username}")
+            return ChatSyncOutcome(
+                ok=True,
+                username=username,
+                title=fast_title,
+                new_messages=0,
+                total_messages=0,
+                total_words=0,
+            )
 
         archive_data, raw_messages, _, archive_last_id = await asyncio.to_thread(
             load_chat_archive, archive_path
@@ -1917,6 +1958,7 @@ async def perform_batch_sync(
         digest_line = _format_digest_outcome_report_line(digest_outcome, digest_target_label)
         summary_html = f"{summary_html}\n\n{digest_line}"
         short_summary = f"{short_summary}; дайджест: {digest_outcome.status}"
+    logger.info("✅ %s завершена: status=%s | %s", trigger_label, status, short_summary)
     full_report = f"{summary_html}\n\n{new_files_html}" if new_files_html else summary_html
     for cid in targets:
         if new_files_html and len(full_report) > 3900:
