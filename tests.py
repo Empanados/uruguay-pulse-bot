@@ -5255,6 +5255,13 @@ class DigestChannelTests(unittest.TestCase):
                 llm_calls[0]["generationConfig"]["thinkingConfig"],
                 {"thinkingLevel": "minimal"},
             )
+            self.assertEqual(out.api_tier_note, "🟢 бесплатный проект ($0)")
+            report_line = bot._format_digest_outcome_report_line(out, "@uruguay_pulse")
+            self.assertIn("Проект API: <b>🟢 бесплатный проект ($0)</b>", report_line)
+
+            out.api_tier_note = "💳 платный резерв (бесплатный был перегружен/лимит)"
+            paid_report = bot._format_digest_outcome_report_line(out, "@uruguay_pulse")
+            self.assertIn("Проект API: <b>💳 платный резерв (бесплатный был перегружен/лимит)</b>", paid_report)
 
 
 if __name__ == "__main__":

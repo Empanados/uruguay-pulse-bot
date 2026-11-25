@@ -780,6 +780,7 @@ class DigestRunOutcome:
     model_used: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
+    api_tier_note: str = ""
     rendered_messages: List[str] = field(default_factory=list)
     error: str = ""
 
@@ -861,6 +862,11 @@ def _format_digest_stats_lines(
         if tok_total > 0 or outcome.model_used or fallback_model
         else ""
     )
+    tier_line = (
+        f"\n• Проект API: <b>{html.escape(outcome.api_tier_note)}</b>"
+        if outcome.api_tier_note
+        else ""
+    )
     quiet_count = max(0, int(outcome.total_public_sources) - int(outcome.active_sources))
     if quiet_count > 0:
         sources_line = (
@@ -882,7 +888,7 @@ def _format_digest_stats_lines(
         sources_line = f"• Источников в выпуске: <b>{outcome.active_sources}/{outcome.total_public_sources}</b>"
     return (
         f"{sources_line}\n"
-        f"• Тезисов: <b>{outcome.total_items}</b>{dropped_note}{model_line}{tok_line}"
+        f"• Тезисов: <b>{outcome.total_items}</b>{dropped_note}{model_line}{tok_line}{tier_line}"
     )
 
 
@@ -1138,6 +1144,16 @@ async def perform_digest_generation(
     active_verified = [v for v in verified if v.items]
     llm_skipped_count = max(0, len(verified) - len(active_verified))
     total_items = sum(len(v.items) for v in active_verified)
+    used_primary_key = bool(getattr(client, "used_primary_key", False))
+    used_fallback_key = bool(getattr(client, "used_fallback_key", False))
+    if used_fallback_key and used_primary_key:
+        api_tier_note = "🟡 бесплатный + платный резерв"
+    elif used_fallback_key:
+        api_tier_note = "💳 платный резерв (бесплатный был перегружен/лимит)"
+    elif acfg.GEMINI_FREE_API_KEY or acfg.GEMINI_DRY_RUN_API_KEY or fallback_api_keys or dry_run:
+        api_tier_note = "🟢 бесплатный проект ($0)"
+    else:
+        api_tier_note = ""
 
     rendered_parts = render_digest_messages(
         verified,
@@ -1178,12 +1194,13 @@ async def perform_digest_generation(
                 f"(проанализировано источников: {len(prepared.sources)}, модель: <code>{html.escape(gen.primary_model_label)}</code>).",
             )
         logger.info(
-            "📰 Дайджест пропущен (%s): %s | модель=%s | токены=in:%d/out:%d",
+            "📰 Дайджест пропущен (%s): %s | модель=%s | токены=in:%d/out:%d | проект=%s",
             "dry-run" if dry_run else "live",
             summary_note,
             gen.primary_model_label,
             gen.input_tokens,
             gen.output_tokens,
+            api_tier_note or "default",
         )
         return DigestRunOutcome(
             status="skipped",
@@ -1193,6 +1210,7 @@ async def perform_digest_generation(
             model_used=gen.primary_model_label,
             input_tokens=gen.input_tokens,
             output_tokens=gen.output_tokens,
+            api_tier_note=api_tier_note,
         )
 
     dest_chat_id = preview_chat_id if dry_run else dcfg.target_channel_id
@@ -1254,6 +1272,7 @@ async def perform_digest_generation(
             model_used=gen.primary_model_label,
             input_tokens=gen.input_tokens,
             output_tokens=gen.output_tokens,
+            api_tier_note=api_tier_note,
             rendered_messages=rendered_parts,
             error=err_msg,
         )
@@ -1302,12 +1321,13 @@ async def perform_digest_generation(
                 )
 
     logger.info(
-        "📰 Дайджест (%s): %s | модель=%s | токены=in:%d/out:%d",
+        "📰 Дайджест (%s): %s | модель=%s | токены=in:%d/out:%d | проект=%s",
         "dry-run" if dry_run else "live",
         summary_short,
         gen.primary_model_label,
         gen.input_tokens,
         gen.output_tokens,
+        api_tier_note or "default",
     )
     return DigestRunOutcome(
         status="ok",
@@ -1324,6 +1344,7 @@ async def perform_digest_generation(
         model_used=gen.primary_model_label,
         input_tokens=gen.input_tokens,
         output_tokens=gen.output_tokens,
+        api_tier_note=api_tier_note,
         rendered_messages=rendered_parts,
     )
 

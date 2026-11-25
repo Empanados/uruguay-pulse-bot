@@ -345,6 +345,9 @@ class GeminiDigestClient:
                 fb_list.append(clean_k)
         self._fallback_api_keys: List[str] = fb_list
         self._all_known_keys: List[str] = list(seen_keys)
+        self._initial_api_key: str = self.api_key
+        self.used_primary_key: bool = False
+        self.used_fallback_key: bool = False
         raw_chain: List[str] = []
         if primary_model:
             raw_chain.append(primary_model.strip())
@@ -682,6 +685,10 @@ class GeminiDigestClient:
                         is_last_candidate=not has_next,
                         is_map_stage=is_map_stage,
                     )
+                    if self.api_key == self._initial_api_key:
+                        self.used_primary_key = True
+                    else:
+                        self.used_fallback_key = True
                     return parsed, model_name, in_tok, out_tok
                 except DigestApiError as exc:
                     last_exc = exc
