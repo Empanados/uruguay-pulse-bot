@@ -4021,10 +4021,25 @@ class DigestChannelTests(unittest.TestCase):
         self.assertLess(idx_evt, idx_srv)
         # Дубль про Itaú встречается ровно 1 раз, но с обеими ссылками (из канала и из чата)
         self.assertEqual(out.count("Комиссия за SWIFT снижена до 15 USD."), 1)
-        self.assertIn('href="https://t.me/uruguays/10"', out)
-        self.assertIn('href="https://t.me/uruguays_chat/48"', out)
-        self.assertIn('href="https://t.me/uruguays_chat/49"', out)
-        self.assertIn('href="https://t.me/uruguays_chat/50"', out)
+        self.assertIn('<a href="https://t.me/uruguays/10">[1]</a>', out)
+        self.assertIn('<a href="https://t.me/uruguays_chat/48">[2]</a>', out)
+        self.assertIn('<a href="https://t.me/uruguays_chat/49">[3]</a>', out)
+        self.assertIn('<a href="https://t.me/uruguays_chat/50">[4]</a>', out)
+
+        # Сквозная нумерация также работает и при группировке по источникам (group_by_topic=False)
+        posts_by_src = render_digest_messages(
+            verified,
+            total_public_sources=2,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            timezone_name="America/Montevideo",
+            group_by_topic=False,
+        )
+        self.assertEqual(len(posts_by_src), 1)
+        self.assertIn('<a href="https://t.me/uruguays/10">[1]</a>', posts_by_src[0])
+        self.assertIn('<a href="https://t.me/uruguays_chat/48">[2]</a>', posts_by_src[0])
+        self.assertIn('<a href="https://t.me/uruguays_chat/49">[3]</a>', posts_by_src[0])
+        self.assertIn('<a href="https://t.me/uruguays_chat/50">[4]</a>', posts_by_src[0])
 
 
         # 4. Дублирующие префиксы рубрик («Документы и законы:», «**Услуги:**») удаляются,
@@ -4605,6 +4620,10 @@ class DigestChannelTests(unittest.TestCase):
         # Последняя рубрика «Услуги» не должна быть отрезана!
         self.assertIn("Услуги", trimmed_posts[0])
         self.assertIn("мастер по ремонту кондиционеров", trimmed_posts[0])
+        # После сокращения под max_messages=1 нумерация ссылок в сообщении остаётся сквозной без пропусков
+        cite_nums = [int(n) for n in re.findall(r'<a href="https://t\.me/[^"]+">\[(\d+)\]</a>', trimmed_posts[0])]
+        self.assertEqual(cite_nums, list(range(1, len(cite_nums) + 1)))
+        self.assertGreaterEqual(len(cite_nums), 3)
 
         # Проверка сохранения global_recent_items в DigestStore
         with tempfile.TemporaryDirectory() as tmp:

@@ -280,7 +280,34 @@ def _format_window_header(
     return "\n".join(lines)
 
 
-def _render_source_block_lines(src: VerifiedSourceDigest) -> Tuple[str, List[str]]:
+@dataclass
+class _RenderedBullet:
+    body_html: str
+    ref_groups: List[Tuple[Optional[str], List[str]]]
+
+    def render(self, start_cite_num: int) -> Tuple[str, int]:
+        cite_num = start_cite_num
+        if not self.ref_groups:
+            return f"• {self.body_html}", cite_num
+        parts: List[str] = []
+        for src_title_escaped, urls in self.ref_groups:
+            links: List[str] = []
+            for url_escaped in urls:
+                links.append(f'<a href="{url_escaped}">[{cite_num}]</a>')
+                cite_num += 1
+            if not links:
+                continue
+            links_str = " ".join(links)
+            if src_title_escaped is not None:
+                parts.append(f"<i>{src_title_escaped}</i> {links_str}")
+            else:
+                parts.append(links_str)
+        if not parts:
+            return f"• {self.body_html}", cite_num
+        return f"• {self.body_html} — {'; '.join(parts)}", cite_num
+
+
+def _render_source_block_lines(src: VerifiedSourceDigest) -> Tuple[str, List[_RenderedBullet]]:
     icon = "📢" if src.is_channel else "💬"
     count_word = (
         _plural_ru(src.total_new_messages, "пост", "поста", "постов")
@@ -291,16 +318,12 @@ def _render_source_block_lines(src: VerifiedSourceDigest) -> Tuple[str, List[str
     title_safe = html.escape(src.title)
     header = f'{icon} <b><a href="{chan_url}">{title_safe}</a></b> <i>({src.total_new_messages} {count_word})</i>'
 
-    bullet_lines: List[str] = []
-    cite_num = 1
+    bullets: List[_RenderedBullet] = []
     for item in src.items:
-        links: List[str] = []
-        for _, url in item.citations:
-            links.append(f'<a href="{html.escape(url)}">[{cite_num}]</a>')
-            cite_num += 1
+        urls = [html.escape(url) for _, url in item.citations]
         body_html = _format_item_html(item.text)
-        bullet_lines.append(f"• {body_html} — {' '.join(links)}")
-    return header, bullet_lines
+        bullets.append(_RenderedBullet(body_html=body_html, ref_groups=[(None, urls)] if urls else []))
+    return header, bullets
 
 
 def _strip_redundant_category_prefix(text: str) -> str:
@@ -456,7 +479,7 @@ def _render_category_block_lines(
     *,
     dedup_clusters: Optional[Sequence[Dict[str, Any]]] = None,
     id_by_item_obj: Optional[Dict[int, str]] = None,
-) -> Tuple[str, List[str]]:
+) -> Tuple[str, List[_RenderedBullet]]:
     emoji, cat_title = _CATEGORY_META.get(category_key, ("📌", "Другое важное"))
     header = f"{emoji} <b>{html.escape(cat_title)}</b>"
 
@@ -561,21 +584,17 @@ def _render_category_block_lines(
         else:
             merged_groups.append((cleaned_text, [(src, list(item.citations))]))
 
-    bullet_lines: List[str] = []
-    cite_num = 1
+    bullets: List[_RenderedBullet] = []
     for item_text, raw_src_cites in merged_groups:
         src_cites = _merge_source_citations(raw_src_cites)
         body_html = _format_item_html(item_text)
-        source_refs: List[str] = []
+        ref_groups: List[Tuple[Optional[str], List[str]]] = []
         for src_title, citations in src_cites:
-            links: List[str] = []
-            for _, url in citations:
-                links.append(f'<a href="{html.escape(url)}">[{cite_num}]</a>')
-                cite_num += 1
-            if links:
-                source_refs.append(f"<i>{html.escape(src_title)}</i> {' '.join(links)}")
-        bullet_lines.append(f"• {body_html} — {'; '.join(source_refs)}")
-    return header, bullet_lines
+            urls = [html.escape(url) for _, url in citations]
+            if urls:
+                ref_groups.append((html.escape(src_title), urls))
+        bullets.append(_RenderedBullet(body_html=body_html, ref_groups=ref_groups))
+    return header, bullets
 
 
 def render_digest_messages(
@@ -612,10 +631,9 @@ def render_digest_messages(
     )
 
     # Готовим атомарные блоки (по рубрикам или по каналам); учитываем длину шапки, чтобы не плодить «пустую» первую часть
-    rendered_blocks: List[str] = []
     block_budget = max(400, max_len - len(header_html) - 2)
 
-    raw_sections: List[Tuple[str, List[str]]] = []
+    raw_sections: List[Tuple[str, List[_RenderedBullet]]] = []
     if group_by_topic:
         ordered_all = _iter_ordered_category_items(active_sources)
         id_by_item_obj = {id(it): f"I{idx}" for idx, (_, _, it) in enumerate(ordered_all, start=1)}
@@ -642,52 +660,75 @@ def render_digest_messages(
     if not raw_sections:
         return []
 
-    def _pack_sections_to_messages(sections: Sequence[Tuple[str, List[str]]]) -> List[str]:
-        rendered_blocks: List[str] = []
-        for sec_header, bullet_lines in sections:
-            if not bullet_lines:
+    def _pack_sections_to_messages(sections: Sequence[Tuple[str, List[_RenderedBullet]]]) -> List[str]:
+        # Верхняя оценка длины каждого буллита при сквозной нумерации 1..N (при перенумерации с 1 в сообщении длина <=)
+        est_cite = 1
+        chunked_blocks: List[Tuple[str, List[_RenderedBullet], int]] = []
+        for sec_header, bullets in sections:
+            if not bullets:
                 continue
-            full_block = "\n".join([sec_header, *bullet_lines])
-            if len(full_block) <= block_budget:
-                rendered_blocks.append(full_block)
+            bullet_lens: List[int] = []
+            for b in bullets:
+                rendered_b, est_cite = b.render(est_cite)
+                bullet_lens.append(len(rendered_b))
+
+            full_len = len(sec_header) + sum(1 + bl for bl in bullet_lens)
+            if full_len <= block_budget:
+                chunked_blocks.append((sec_header, list(bullets), full_len))
                 continue
 
             cur_header = sec_header
-            cur_lines = [cur_header]
+            cur_bullets: List[_RenderedBullet] = []
             cur_len = len(cur_header)
-            for bullet in bullet_lines:
-                addition = len(bullet) + 1
-                if len(cur_lines) > 1 and cur_len + addition > block_budget:
-                    rendered_blocks.append("\n".join(cur_lines))
+            for b, b_len in zip(bullets, bullet_lens):
+                addition = b_len + 1
+                if cur_bullets and cur_len + addition > block_budget:
+                    chunked_blocks.append((cur_header, cur_bullets, cur_len))
                     cur_header = f"{sec_header} <i>(продолжение)</i>"
-                    cur_lines = [cur_header, bullet]
+                    cur_bullets = [b]
                     cur_len = len(cur_header) + addition
                 else:
-                    cur_lines.append(bullet)
+                    cur_bullets.append(b)
                     cur_len += addition
-            if len(cur_lines) > 1:
-                rendered_blocks.append("\n".join(cur_lines))
+            if cur_bullets:
+                chunked_blocks.append((cur_header, cur_bullets, cur_len))
 
-        packed: List[str] = []
-        current_parts: List[str] = [header_html]
+        packed_groups: List[List[Tuple[str, List[_RenderedBullet]]]] = []
+        current_parts: List[Tuple[str, List[_RenderedBullet]]] = [(header_html, [])]
         current_len = len(header_html)
 
-        for block in rendered_blocks:
+        for blk_hdr, blk_bullets, blk_len in chunked_blocks:
             sep_len = 2  # "\n\n"
-            if len(current_parts) > 1 and current_len + sep_len + len(block) > max_len:
-                packed.append("\n\n".join(current_parts))
-                current_parts = [block]
-                current_len = len(block)
-            elif len(current_parts) == 1 and current_len + sep_len + len(block) > max_len:
-                packed.append("\n\n".join(current_parts))
-                current_parts = [block]
-                current_len = len(block)
+            if len(current_parts) > 1 and current_len + sep_len + blk_len > max_len:
+                packed_groups.append(current_parts)
+                current_parts = [(blk_hdr, blk_bullets)]
+                current_len = blk_len
+            elif len(current_parts) == 1 and current_len + sep_len + blk_len > max_len:
+                packed_groups.append(current_parts)
+                current_parts = [(blk_hdr, blk_bullets)]
+                current_len = blk_len
             else:
-                current_parts.append(block)
-                current_len += sep_len + len(block)
+                current_parts.append((blk_hdr, blk_bullets))
+                current_len += sep_len + blk_len
 
         if current_parts:
-            packed.append("\n\n".join(current_parts))
+            packed_groups.append(current_parts)
+
+        # Сквозная нумерация ссылок [1], [2], ... на всё сообщение целиком
+        packed: List[str] = []
+        for group in packed_groups:
+            msg_cite = 1
+            rendered_parts: List[str] = []
+            for blk_hdr, blk_bullets in group:
+                if not blk_bullets:
+                    rendered_parts.append(blk_hdr)
+                    continue
+                lines = [blk_hdr]
+                for b in blk_bullets:
+                    line, msg_cite = b.render(msg_cite)
+                    lines.append(line)
+                rendered_parts.append("\n".join(lines))
+            packed.append("\n\n".join(rendered_parts))
         return packed
 
     messages = _pack_sections_to_messages(raw_sections)
