@@ -11,16 +11,52 @@ from urllib.parse import quote
 
 import aiohttp
 
-from src.config import is_valid_gemini_model_id
+from src.config import (
+    DEFAULT_ANTHROPIC_API_BASE,
+    DEFAULT_ANTHROPIC_MODEL,
+    DEFAULT_GEMINI_API_BASE,
+    DEFAULT_OPENAI_API_BASE,
+    DEFAULT_OPENAI_MODEL,
+    is_valid_llm_model_id,
+)
 from src.digest_prep import PreparedSource, estimate_tokens, pack_sources_into_batches
 
 logger = logging.getLogger(__name__)
 
-GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_API_BASE = DEFAULT_GEMINI_API_BASE
 RETRYABLE_STATUS_CODES = {408, 500, 502, 503, 504}
 FALLBACK_TRIGGER_STATUS_CODES = {404, 408, 429, 500, 502, 503, 504}
 MAP_REDUCE_TOKEN_THRESHOLD = 85_000
 MAP_CHUNK_TARGET_TOKENS = 40_000
+
+
+def _gemini_schema_to_json_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Преобразует Gemini responseSchema (UPPERCASE типы) в стандартный strict JSON Schema."""
+    if not isinstance(schema, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    raw_type = str(schema.get("type") or "").strip().lower()
+    nullable = bool(schema.get("nullable"))
+    if raw_type:
+        out["type"] = [raw_type, "null"] if nullable else raw_type
+    if "enum" in schema and isinstance(schema["enum"], list):
+        out["enum"] = list(schema["enum"])
+    if raw_type == "object":
+        raw_props = schema.get("properties")
+        props: Dict[str, Any] = {}
+        if isinstance(raw_props, dict):
+            for k, v in raw_props.items():
+                props[str(k)] = _gemini_schema_to_json_schema(v)
+        out["properties"] = props
+        out["additionalProperties"] = False
+        # OpenAI strict json_schema требует перечислять все свойства в required (опциональные имеют type [..., "null"])
+        if props:
+            out["required"] = list(props.keys())
+        elif isinstance(schema.get("required"), list):
+            out["required"] = list(schema["required"])
+    elif raw_type == "array" and isinstance(schema.get("items"), dict):
+        out["items"] = _gemini_schema_to_json_schema(schema["items"])
+    return out
 
 
 class DigestNotConfiguredError(RuntimeError):
@@ -296,6 +332,58 @@ def _extract_text_and_usage(data: Dict[str, Any]) -> Tuple[str, int, int]:
     return joined, in_tok, out_tok
 
 
+def _extract_openai_text_and_usage(data: Dict[str, Any]) -> Tuple[str, int, int]:
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise DigestApiError("LLM API не вернул choices в ответе.")
+    ch0 = choices[0] if isinstance(choices[0], dict) else {}
+    finish_reason = str(ch0.get("finish_reason") or "").lower()
+    if finish_reason == "content_filter":
+        raise DigestApiError("LLM API остановил генерацию (finish_reason=content_filter).", allow_fallback=False)
+    msg = ch0.get("message") if isinstance(ch0.get("message"), dict) else {}
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str):
+        joined = raw_content.strip()
+    elif isinstance(raw_content, list):
+        chunks = [
+            str(part.get("text"))
+            for part in raw_content
+            if isinstance(part, dict) and part.get("text") is not None
+        ]
+        joined = "".join(chunks).strip()
+    else:
+        joined = ""
+    if not joined:
+        if finish_reason == "length":
+            raise DigestApiError("Ответ LLM API исчерпал лимит токенов (finish_reason=length) до вывода JSON.")
+        raise DigestApiError("LLM API вернул пустой ответ.")
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    return joined, in_tok, out_tok
+
+
+def _extract_anthropic_text_and_usage(data: Dict[str, Any]) -> Tuple[str, int, int]:
+    content = data.get("content")
+    if not isinstance(content, list) or not content:
+        raise DigestApiError("Anthropic API вернул пустой content.")
+    chunks = [
+        str(block.get("text"))
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text") is not None
+    ]
+    joined = "".join(chunks).strip()
+    if not joined:
+        stop_reason = str(data.get("stop_reason") or "").lower()
+        if stop_reason == "max_tokens":
+            raise DigestApiError("Ответ Anthropic API исчерпал лимит токенов (stop_reason=max_tokens).")
+        raise DigestApiError("Anthropic API вернул пустой текстовый ответ.")
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    in_tok = int(usage.get("input_tokens") or 0)
+    out_tok = int(usage.get("output_tokens") or 0)
+    return joined, in_tok, out_tok
+
+
 def _build_model_generation_config(
     model: str,
     base_gen_cfg: Dict[str, Any],
@@ -320,7 +408,7 @@ RequestFn = Callable[[str, Dict[str, Any]], Awaitable[Tuple[int, str]]]
 
 
 class GeminiDigestClient:
-    """Лёгкий async REST-клиент Gemini Developer API (на базе aiohttp, без сторонних SDK)."""
+    """Лёгкий async REST-клиент для Gemini, OpenAI-совместимых API и Anthropic (на базе aiohttp)."""
 
     def __init__(
         self,
@@ -328,13 +416,43 @@ class GeminiDigestClient:
         *,
         fallback_api_key: str = "",
         fallback_api_keys: Optional[Sequence[str]] = None,
-        primary_model: str = "gemini-4-hydrogen",
-        fallback_model: str = "gemini-3.5-flash-lite",
+        primary_model: Optional[str] = None,
+        fallback_model: Optional[str] = None,
         fallback_models: Optional[Sequence[str]] = None,
+        provider: str = "gemini",
+        api_base: str = "",
+        auth_header: str = "",
+        auth_prefix: Optional[str] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        allow_empty_api_key: bool = False,
         timeout_seconds: float = 90.0,
         max_retries: int = 2,
         request_fn: Optional[RequestFn] = None,
     ) -> None:
+        prov_norm = (provider or "gemini").strip().lower()
+        if prov_norm not in ("gemini", "openai", "anthropic"):
+            prov_norm = "openai"
+        self.provider: str = prov_norm
+        if prov_norm == "gemini":
+            default_base = DEFAULT_GEMINI_API_BASE
+            default_primary = "gemini-4-hydrogen"
+            default_fb = "gemini-3.5-flash-lite"
+        elif prov_norm == "anthropic":
+            default_base = DEFAULT_ANTHROPIC_API_BASE
+            default_primary = DEFAULT_ANTHROPIC_MODEL
+            default_fb = ""
+        else:
+            default_base = DEFAULT_OPENAI_API_BASE
+            default_primary = DEFAULT_OPENAI_MODEL
+            default_fb = ""
+
+        clean_base = (api_base or "").strip().rstrip("/")
+        self.api_base: str = clean_base or default_base
+        self.auth_header: str = (auth_header or "").strip()
+        self.auth_prefix: Optional[str] = auth_prefix
+        self.extra_headers: Dict[str, str] = dict(extra_headers or {})
+        self.allow_empty_api_key: bool = bool(allow_empty_api_key)
+
         self.api_key = (api_key or "").strip()
         fb_list: List[str] = []
         seen_keys: Set[str] = {self.api_key} if self.api_key else set()
@@ -348,39 +466,54 @@ class GeminiDigestClient:
         self._initial_api_key: str = self.api_key
         self.used_primary_key: bool = False
         self.used_fallback_key: bool = False
+
+        eff_primary = default_primary if primary_model is None else primary_model
+        eff_fallback = default_fb if fallback_model is None else fallback_model
+
         raw_chain: List[str] = []
-        if primary_model:
-            raw_chain.append(primary_model.strip())
+        if eff_primary:
+            raw_chain.append(eff_primary.strip())
         if fallback_models:
             raw_chain.extend(str(m).strip() for m in fallback_models if str(m or "").strip())
-        elif fallback_model:
-            raw_chain.append(fallback_model.strip())
+        elif eff_fallback:
+            raw_chain.append(eff_fallback.strip())
 
         seen = set()
         self.model_chain: List[str] = []
         for m in raw_chain:
-            if m and is_valid_gemini_model_id(m) and m not in seen:
+            if m and is_valid_llm_model_id(m) and m not in seen:
                 seen.add(m)
                 self.model_chain.append(m)
         if not self.model_chain:
-            self.model_chain = [
-                "gemini-4-hydrogen",
-                "gemini-flash-latest",
-                "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite",
-            ]
+            if self.provider == "gemini":
+                self.model_chain = [
+                    "gemini-4-hydrogen",
+                    "gemini-flash-latest",
+                    "gemini-3.5-flash-lite",
+                    "gemini-3.1-flash-lite",
+                ]
+            else:
+                self.model_chain = [default_primary]
 
         self.primary_model = self.model_chain[0]
-        lite_cand = next((m for m in self.model_chain[1:] if "lite" in m.lower()), "")
+        lite_cand = next((m for m in self.model_chain[1:] if "lite" in m.lower() or "mini" in m.lower()), "")
         self.fallback_model = lite_cand or (self.model_chain[-1] if len(self.model_chain) > 1 else "")
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max(0, int(max_retries))
         self._request_fn = request_fn
         self._chain_retry_passes = 2 if request_fn is None else 0
-        self._chain_retry_delay = 12.0 if request_fn is None else 0.0
+        self._chain_retry_delay = (12.0 if self.provider == "gemini" else 3.0) if request_fn is None else 0.0
         self._session: Optional[aiohttp.ClientSession] = None
         self._last_call_ts: float = 0.0
         self._deprioritized_models: Set[str] = set()
+
+    @property
+    def provider_label(self) -> str:
+        if self.provider == "gemini":
+            return "Gemini API"
+        if self.provider == "anthropic":
+            return "Anthropic API"
+        return "LLM API"
 
     async def __aenter__(self) -> "GeminiDigestClient":
         return self
@@ -389,7 +522,7 @@ class GeminiDigestClient:
         await self.close()
 
     def has_api_key(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.api_key) or self.allow_empty_api_key
 
     @property
     def fallback_api_key(self) -> str:
@@ -413,7 +546,63 @@ class GeminiDigestClient:
         for key in self._all_known_keys:
             if key and key in scrubbed:
                 scrubbed = scrubbed.replace(key, "***")
+        for val in self.extra_headers.values():
+            if val and len(val) >= 6 and val in scrubbed:
+                scrubbed = scrubbed.replace(val, "***")
         return scrubbed
+
+    def _build_auth_headers(self, *, include_content_type: bool = True) -> Dict[str, str]:
+        headers: Dict[str, str] = {}
+        if include_content_type:
+            headers["Content-Type"] = "application/json"
+        if self.api_key:
+            if self.auth_header:
+                prefix = self.auth_prefix if self.auth_prefix is not None else (
+                    "Bearer " if self.auth_header.lower() == "authorization" else ""
+                )
+                headers[self.auth_header] = f"{prefix}{self.api_key}"
+            elif self.provider == "gemini":
+                headers["x-goog-api-key"] = self.api_key
+            elif self.provider == "anthropic":
+                headers["x-api-key"] = self.api_key
+                headers.setdefault("anthropic-version", "2023-06-01")
+            else:
+                prefix = self.auth_prefix if self.auth_prefix is not None else "Bearer "
+                headers["Authorization"] = f"{prefix}{self.api_key}"
+        elif self.provider == "anthropic":
+            headers.setdefault("anthropic-version", "2023-06-01")
+        for k, v in self.extra_headers.items():
+            if k and v:
+                headers[k] = v
+        return headers
+
+    def _build_generate_url(self, model: str) -> str:
+        if self.provider == "gemini":
+            if self.api_base.endswith(":generateContent"):
+                return self.api_base
+            safe_model = quote(model, safe="")
+            return f"{self.api_base}/{safe_model}:generateContent"
+        if self.provider == "anthropic":
+            if self.api_base.endswith("/messages"):
+                return self.api_base
+            return f"{self.api_base}/messages"
+        if self.api_base.endswith("/chat/completions") or self.api_base.endswith("/completions"):
+            return self.api_base
+        return f"{self.api_base}/chat/completions"
+
+    def _build_models_url(self) -> str:
+        if self.provider == "gemini":
+            if self.api_base.endswith(":generateContent"):
+                return self.api_base.rsplit("/", 1)[0]
+            return self.api_base
+        base = self.api_base
+        for suffix in ("/chat/completions", "/completions", "/messages"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+        if base.endswith("/models"):
+            return base
+        return f"{base}/models"
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -436,22 +625,22 @@ class GeminiDigestClient:
         model: str,
         payload: Dict[str, Any],
     ) -> Tuple[int, str, Optional[float]]:
-        if not self.api_key:
+        if not self.has_api_key():
+            if self.provider == "gemini":
+                raise DigestNotConfiguredError(
+                    "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY). Добавьте ключ Google AI Studio в переменные окружения."
+                )
             raise DigestNotConfiguredError(
-                "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY). Добавьте ключ Google AI Studio в переменные окружения."
+                "Не задан LLM_API_KEY. Добавьте API-ключ нейросети в переменные окружения сервера."
             )
-        if not is_valid_gemini_model_id(model):
-            raise DigestApiError(f"Некорректный идентификатор модели Gemini: {model!r}", allow_fallback=True)
+        if not is_valid_llm_model_id(model):
+            raise DigestApiError(f"Некорректный идентификатор модели: {model!r}", allow_fallback=True)
         if self._request_fn is not None:
             status, body = await self._request_fn(model, payload)
             return status, body, None
 
-        safe_model = quote(model, safe="")
-        url = f"{GEMINI_API_BASE}/{safe_model}:generateContent"
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": self.api_key,
-        }
+        url = self._build_generate_url(model)
+        headers = self._build_auth_headers(include_content_type=True)
         session = await self._ensure_session()
         async with session.post(url, headers=headers, json=payload) as resp:
             body_text = await resp.text()
@@ -475,22 +664,28 @@ class GeminiDigestClient:
         is_map_stage: bool = False,
     ) -> Tuple[Dict[str, Any], int, int]:
         req_payload = dict(payload)
-        if isinstance(payload.get("generationConfig"), dict):
-            req_payload["generationConfig"] = _build_model_generation_config(
-                model,
-                payload["generationConfig"],
-                is_map_stage=is_map_stage,
-            )
+        if self.provider == "gemini":
+            if isinstance(payload.get("generationConfig"), dict):
+                req_payload["generationConfig"] = _build_model_generation_config(
+                    model,
+                    payload["generationConfig"],
+                    is_map_stage=is_map_stage,
+                )
+        else:
+            req_payload["model"] = model
 
         last_exc: Optional[Exception] = None
         stripped_optional_cfg = False
+        openai_rf_stage = 0
+        swapped_max_tokens = False
+        clamped_anthropic_tokens = False
         attempt = 0
         while attempt <= self.max_retries:
             try:
                 status, raw_body, retry_after = await self._post_generate_content(model, req_payload)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 err_desc = self._scrub_secret(str(exc) or type(exc).__name__)
-                last_exc = DigestApiError(f"Сетевая ошибка Gemini API ({model}): {err_desc}")
+                last_exc = DigestApiError(f"Сетевая ошибка {self.provider_label} ({model}): {err_desc}")
                 if attempt < self.max_retries:
                     await asyncio.sleep(1.5 * (2**attempt) + random.uniform(0.0, 0.4))
                     attempt += 1
@@ -502,7 +697,12 @@ class GeminiDigestClient:
                     data = json.loads(raw_body)
                 except json.JSONDecodeError as exc:
                     raise DigestApiError(f"Некорректный JSON-ответ HTTP 200 ({model}): {exc}") from exc
-                text, in_tok, out_tok = _extract_text_and_usage(data)
+                if self.provider == "openai":
+                    text, in_tok, out_tok = _extract_openai_text_and_usage(data)
+                elif self.provider == "anthropic":
+                    text, in_tok, out_tok = _extract_anthropic_text_and_usage(data)
+                else:
+                    text, in_tok, out_tok = _extract_text_and_usage(data)
                 parsed = _parse_json_response(text)
                 return parsed, in_tok, out_tok
 
@@ -514,17 +714,13 @@ class GeminiDigestClient:
             except Exception:
                 pass
 
-            # Если конкретная модель/алиас отвергла опциональный thinkingConfig или temperature —
-            # пробуем один раз без них, не роняя генерацию дайджеста.
             low_err = err_detail.lower()
             if (
-                status == 400
+                self.provider == "gemini"
+                and status == 400
                 and not stripped_optional_cfg
                 and isinstance(req_payload.get("generationConfig"), dict)
-                and (
-                    "thinking" in low_err
-                    or "temperature" in low_err
-                )
+                and ("thinking" in low_err or "temperature" in low_err)
             ):
                 gen_copy = dict(req_payload["generationConfig"])
                 changed = False
@@ -539,8 +735,44 @@ class GeminiDigestClient:
                     req_payload = dict(req_payload, generationConfig=gen_copy)
                     continue
 
+            if self.provider == "openai" and status == 400:
+                adapted = False
+                if (
+                    ("response_format" in low_err or "json_schema" in low_err or "json_object" in low_err or "schema" in low_err)
+                    and "response_format" in req_payload
+                    and openai_rf_stage < 2
+                ):
+                    if openai_rf_stage == 0:
+                        req_payload["response_format"] = {"type": "json_object"}
+                        openai_rf_stage = 1
+                    else:
+                        req_payload.pop("response_format", None)
+                        openai_rf_stage = 2
+                    adapted = True
+                elif "max_completion_tokens" in low_err and "max_tokens" in req_payload and not swapped_max_tokens:
+                    req_payload["max_completion_tokens"] = req_payload.pop("max_tokens")
+                    swapped_max_tokens = True
+                    adapted = True
+                elif "temperature" in low_err and "temperature" in req_payload:
+                    req_payload.pop("temperature", None)
+                    adapted = True
+                if adapted:
+                    continue
+
+            if self.provider == "anthropic" and status == 400:
+                adapted = False
+                if "max_tokens" in low_err and not clamped_anthropic_tokens and int(req_payload.get("max_tokens") or 0) > 4096:
+                    req_payload["max_tokens"] = 4096
+                    clamped_anthropic_tokens = True
+                    adapted = True
+                elif "temperature" in low_err and "temperature" in req_payload:
+                    req_payload.pop("temperature", None)
+                    adapted = True
+                if adapted:
+                    continue
+
             last_exc = DigestApiError(
-                f"Gemini API ({model}) вернул HTTP {status}: {err_detail}",
+                f"{self.provider_label} ({model}) вернул HTTP {status}: {err_detail}",
                 status_code=status,
                 retry_after=retry_after,
             )
@@ -548,8 +780,6 @@ class GeminiDigestClient:
                 status in RETRYABLE_STATUS_CODES
                 or (status == 429 and is_last_candidate)
             )
-            # При 503 на модели с резервом сразу переключаемся на следующую модель в цепочке (fast-failover),
-            # не тратя минуты на повторные попытки в перегруженную модель.
             effective_max_retries = 0 if (status == 503 and not is_last_candidate) else self.max_retries
             if should_retry and attempt < effective_max_retries:
                 if status == 503 and retry_after is None:
@@ -567,76 +797,137 @@ class GeminiDigestClient:
         raise last_exc
 
     async def list_available_models(self) -> List[Dict[str, str]]:
-        """Запрашивает у Gemini API актуальный список доступных моделей генерации текста (с пагинацией)."""
-        if not self.api_key:
-            raise DigestNotConfiguredError(
-                "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY)."
-            )
+        """Запрашивает у подключённого LLM API список доступных текстовых моделей."""
+        if not self.has_api_key():
+            if self.provider == "gemini":
+                raise DigestNotConfiguredError(
+                    "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY)."
+                )
+            raise DigestNotConfiguredError("Не задан LLM_API_KEY.")
+
         session = await self._ensure_session()
-        url = GEMINI_API_BASE
-        headers = {"x-goog-api-key": self.api_key}
-        items: List[Dict[str, str]] = []
-        seen_ids: Set[str] = set()
-        page_token: Optional[str] = None
+        url = self._build_models_url()
+        headers = self._build_auth_headers(include_content_type=False)
+
+        if self.provider == "gemini":
+            items: List[Dict[str, str]] = []
+            seen_ids: Set[str] = set()
+            page_token: Optional[str] = None
+            excluded_tokens = (
+                "embedding",
+                "-tts",
+                "image",
+                "nano-banana",
+                "transcribe",
+                "decision",
+                "-live",
+                "veo",
+                "robotics",
+                "computer-use",
+                "deep-research",
+            )
+
+            for _ in range(5):
+                params: Dict[str, str] = {"pageSize": "100"}
+                if page_token:
+                    params["pageToken"] = page_token
+                try:
+                    async with session.get(url, headers=headers, params=params) as resp:
+                        raw_body = await resp.text()
+                        if resp.status != 200:
+                            raise DigestApiError(
+                                f"Не удалось получить список моделей Gemini (HTTP {resp.status}): "
+                                f"{self._scrub_secret(raw_body[:200])}",
+                                status_code=resp.status,
+                            )
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    err_desc = self._scrub_secret(str(exc) or type(exc).__name__)
+                    raise DigestApiError(f"Сетевая ошибка при получении списка моделей Gemini: {err_desc}") from exc
+
+                try:
+                    data = json.loads(raw_body)
+                except json.JSONDecodeError as exc:
+                    raise DigestApiError(f"Некорректный JSON списка моделей: {exc}") from exc
+
+                for raw in data.get("models") or []:
+                    if not isinstance(raw, dict):
+                        continue
+                    methods = raw.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    full_name = str(raw.get("name") or "").strip()
+                    model_id = full_name.removeprefix("models/").strip()
+                    low = model_id.lower()
+                    if not low.startswith("gemini-") or model_id in seen_ids:
+                        continue
+                    if any(skip in low for skip in excluded_tokens):
+                        continue
+                    seen_ids.add(model_id)
+                    items.append(
+                        {
+                            "id": model_id,
+                            "display_name": str(raw.get("displayName") or model_id).strip(),
+                        }
+                    )
+                page_token = str(data.get("nextPageToken") or "").strip() or None
+                if not page_token:
+                    break
+            return items
+
+        try:
+            async with session.get(url, headers=headers) as resp:
+                raw_body = await resp.text()
+                if resp.status != 200:
+                    raise DigestApiError(
+                        f"Не удалось получить список моделей {self.provider_label} (HTTP {resp.status}): "
+                        f"{self._scrub_secret(raw_body[:200])}",
+                        status_code=resp.status,
+                    )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            err_desc = self._scrub_secret(str(exc) or type(exc).__name__)
+            raise DigestApiError(f"Сетевая ошибка при получении списка моделей {self.provider_label}: {err_desc}") from exc
+
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise DigestApiError(f"Некорректный JSON списка моделей: {exc}") from exc
+
+        raw_list = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(raw_list, list) and isinstance(data, dict):
+            raw_list = data.get("models")
+        if not isinstance(raw_list, list):
+            return []
+
         excluded_tokens = (
             "embedding",
-            "-tts",
-            "image",
-            "nano-banana",
+            "whisper",
+            "dall-e",
+            "moderation",
+            "tts",
             "transcribe",
-            "decision",
-            "-live",
-            "veo",
-            "robotics",
-            "computer-use",
-            "deep-research",
+            "realtime",
+            "sora",
+            "rerank",
         )
-
-        for _ in range(5):
-            params: Dict[str, str] = {"pageSize": "100"}
-            if page_token:
-                params["pageToken"] = page_token
-            try:
-                async with session.get(url, headers=headers, params=params) as resp:
-                    raw_body = await resp.text()
-                    if resp.status != 200:
-                        raise DigestApiError(
-                            f"Не удалось получить список моделей Gemini (HTTP {resp.status}): "
-                            f"{self._scrub_secret(raw_body[:200])}",
-                            status_code=resp.status,
-                        )
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                err_desc = self._scrub_secret(str(exc) or type(exc).__name__)
-                raise DigestApiError(f"Сетевая ошибка при получении списка моделей Gemini: {err_desc}") from exc
-
-            try:
-                data = json.loads(raw_body)
-            except json.JSONDecodeError as exc:
-                raise DigestApiError(f"Некорректный JSON списка моделей: {exc}") from exc
-
-            for raw in data.get("models") or []:
-                if not isinstance(raw, dict):
-                    continue
-                methods = raw.get("supportedGenerationMethods") or []
-                if "generateContent" not in methods:
-                    continue
-                full_name = str(raw.get("name") or "").strip()
-                model_id = full_name.removeprefix("models/").strip()
-                low = model_id.lower()
-                if not low.startswith("gemini-") or model_id in seen_ids:
-                    continue
-                if any(skip in low for skip in excluded_tokens):
-                    continue
-                seen_ids.add(model_id)
-                items.append(
-                    {
-                        "id": model_id,
-                        "display_name": str(raw.get("displayName") or model_id).strip(),
-                    }
-                )
-            page_token = str(data.get("nextPageToken") or "").strip() or None
-            if not page_token:
-                break
+        items = []
+        seen_ids = set()
+        for raw in raw_list:
+            if not isinstance(raw, dict):
+                continue
+            model_id = str(raw.get("id") or raw.get("name") or "").strip()
+            if not model_id or not is_valid_llm_model_id(model_id) or model_id in seen_ids:
+                continue
+            low = model_id.lower()
+            if any(skip in low for skip in excluded_tokens):
+                continue
+            seen_ids.add(model_id)
+            items.append(
+                {
+                    "id": model_id,
+                    "display_name": str(raw.get("display_name") or raw.get("name") or model_id).strip(),
+                }
+            )
+        items.sort(key=lambda x: x["id"].lower())
         return items
 
     async def _call_with_fallback(
@@ -764,6 +1055,44 @@ class GeminiDigestClient:
         temperature: float = 0.15,
         max_output_tokens: int = 16384,
     ) -> Dict[str, Any]:
+        if self.provider == "openai":
+            json_schema = _gemini_schema_to_json_schema(schema)
+            sys_with_schema = (
+                f"{system_instruction}\n\n"
+                "Верни СТРОГО валидный JSON-объект без пояснений, соответствующий JSON Schema:\n"
+                + json.dumps(json_schema, ensure_ascii=False)
+            )
+            return {
+                "model": self.primary_model,
+                "messages": [
+                    {"role": "system", "content": sys_with_schema},
+                    {"role": "user", "content": user_text},
+                ],
+                "temperature": temperature,
+                "max_tokens": max_output_tokens,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "digest_response",
+                        "strict": True,
+                        "schema": json_schema,
+                    },
+                },
+            }
+        if self.provider == "anthropic":
+            json_schema = _gemini_schema_to_json_schema(schema)
+            sys_with_schema = (
+                f"{system_instruction}\n\n"
+                "Верни СТРОГО валидный JSON-объект без пояснений, соответствующий JSON Schema:\n"
+                + json.dumps(json_schema, ensure_ascii=False)
+            )
+            return {
+                "model": self.primary_model,
+                "max_tokens": min(8192, max(1024, int(max_output_tokens))),
+                "temperature": temperature,
+                "system": sys_with_schema,
+                "messages": [{"role": "user", "content": user_text}],
+            }
         return {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "contents": [{"role": "user", "parts": [{"text": user_text}]}],
@@ -1113,3 +1442,6 @@ class GeminiDigestClient:
             if clean_drops:
                 out_clusters.append({"item_ids": clean_drops, "merged_text": "", "drop": True})
         return out_clusters, used_model, in_t, out_t
+
+
+LLMDigestClient = GeminiDigestClient

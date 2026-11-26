@@ -957,6 +957,50 @@ async def _send_digest_part_with_retry(
             raise
 
 
+def _build_llm_client(
+    acfg: BotConfig,
+    *,
+    dry_run: bool = False,
+    model_chain: Optional[Sequence[str]] = None,
+    max_retries: int = 2,
+) -> GeminiDigestClient:
+    chain = list(model_chain) if model_chain else acfg.get_digest_model_chain()
+    active_api_key = acfg.get_llm_api_key(dry_run=dry_run)
+    fallback_api_keys = acfg.get_llm_fallback_api_keys(dry_run=dry_run)
+    return GeminiDigestClient(
+        active_api_key,
+        fallback_api_keys=fallback_api_keys,
+        primary_model=chain[0],
+        fallback_models=chain[1:],
+        provider=acfg.LLM_PROVIDER,
+        api_base=acfg.LLM_API_URL,
+        auth_header=acfg.LLM_AUTH_HEADER,
+        auth_prefix=acfg.LLM_AUTH_PREFIX,
+        extra_headers=acfg.LLM_EXTRA_HEADERS,
+        allow_empty_api_key=acfg.LLM_ALLOW_EMPTY_API_KEY,
+        max_retries=max_retries,
+    )
+
+
+def _missing_llm_key_message(acfg: BotConfig, *, dry_run: bool = False) -> str:
+    if acfg.is_gemini_provider():
+        return (
+            "Не задан GEMINI_DRY_RUN_API_KEY (или GEMINI_API_KEY). "
+            "Добавьте ключ Google AI Studio в переменные окружения."
+            if dry_run
+            else (
+                "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY). "
+                "Добавьте ключ Google AI Studio в переменные окружения."
+            )
+        )
+    return (
+        "Не задан LLM_DRY_RUN_API_KEY (или LLM_API_KEY). "
+        "Добавьте URL и ключ API нейросети в переменные окружения."
+        if dry_run
+        else "Не задан LLM_API_KEY. Добавьте URL и ключ API нейросети в переменные окружения."
+    )
+
+
 async def perform_digest_generation(
     bot: Bot,
     *,
@@ -983,22 +1027,14 @@ async def perform_digest_generation(
     dcfg = ds.load()
     scfg = ss.load()
 
-    active_api_key = acfg.get_gemini_api_key(dry_run=dry_run)
-    if active_llm_client is None and not active_api_key:
-        err = (
-            "Не задан GEMINI_DRY_RUN_API_KEY (или GEMINI_API_KEY). "
-            "Добавьте ключ Google AI Studio в переменные окружения."
-            if dry_run
-            else (
-                "Не задан GEMINI_API_KEY (или GOOGLE_API_KEY). "
-                "Добавьте ключ Google AI Studio в переменные окружения."
-            )
-        )
+    if active_llm_client is None and not acfg.has_llm_credentials(dry_run=dry_run):
+        err = _missing_llm_key_message(acfg, dry_run=dry_run)
+        short_err = "нет GEMINI_API_KEY" if acfg.is_gemini_provider() else "нет LLM_API_KEY"
         if not dry_run:
-            ds.record_run_result(status="error", summary="нет GEMINI_API_KEY", now_utc=now_utc)
+            ds.record_run_result(status="error", summary=short_err, now_utc=now_utc)
         if dry_run and preview_chat_id is not None:
             await send_safe_message(bot, preview_chat_id, f"❌ {html.escape(err)}")
-        return DigestRunOutcome(status="error", summary="нет GEMINI_API_KEY", error=err)
+        return DigestRunOutcome(status="error", summary=short_err, error=err)
 
     if not dry_run and dcfg.target_channel_id is None:
         err = "Целевой канал для дайджеста не подключён. Настройте его через /digest."
@@ -1057,22 +1093,19 @@ async def perform_digest_generation(
 
     owns_client = active_llm_client is None
     model_chain = acfg.get_digest_model_chain(dcfg.model_chain)
-    fallback_api_keys = acfg.get_gemini_fallback_api_keys(dry_run=dry_run)
-    client = active_llm_client or GeminiDigestClient(
-        active_api_key,
-        fallback_api_keys=fallback_api_keys,
-        primary_model=model_chain[0],
-        fallback_models=model_chain[1:],
-    )
-    inter_delay = 13.0 if owns_client else 0.0
+    fallback_api_keys = acfg.get_llm_fallback_api_keys(dry_run=dry_run)
+    client = active_llm_client or _build_llm_client(acfg, dry_run=dry_run, model_chain=model_chain)
+    inter_delay = acfg.LLM_INTER_BATCH_DELAY if owns_client else 0.0
     dedup_clusters: Optional[List[Dict[str, Any]]] = None
+
+    engine_stage_name = "Gemini" if acfg.is_gemini_provider() else acfg.get_llm_provider_label()
 
     async def _on_batch_stage(batch_num: int, total_batches: int) -> None:
         if stage_callback is not None:
             label = (
-                f"анализ Gemini (батч {batch_num}/{total_batches}, источников: {len(prepared.sources)})"
+                f"анализ {engine_stage_name} (батч {batch_num}/{total_batches}, источников: {len(prepared.sources)})"
                 if total_batches > 1
-                else f"анализ Gemini (источников: {len(prepared.sources)})"
+                else f"анализ {engine_stage_name} (источников: {len(prepared.sources)})"
             )
             await stage_callback(label)
 
@@ -1146,14 +1179,22 @@ async def perform_digest_generation(
     total_items = sum(len(v.items) for v in active_verified)
     used_primary_key = bool(getattr(client, "used_primary_key", False))
     used_fallback_key = bool(getattr(client, "used_fallback_key", False))
-    if used_fallback_key and used_primary_key:
-        api_tier_note = "🟡 бесплатный + платный резерв"
-    elif used_fallback_key:
-        api_tier_note = "💳 платный резерв (бесплатный был перегружен/лимит)"
-    elif acfg.GEMINI_FREE_API_KEY or acfg.GEMINI_DRY_RUN_API_KEY or fallback_api_keys or dry_run:
-        api_tier_note = "🟢 бесплатный проект ($0)"
+    if acfg.is_gemini_provider():
+        if used_fallback_key and used_primary_key:
+            api_tier_note = "🟡 бесплатный + платный резерв"
+        elif used_fallback_key:
+            api_tier_note = "💳 платный резерв (бесплатный был перегружен/лимит)"
+        elif acfg.GEMINI_FREE_API_KEY or acfg.GEMINI_DRY_RUN_API_KEY or fallback_api_keys or dry_run:
+            api_tier_note = "🟢 бесплатный проект ($0)"
+        else:
+            api_tier_note = ""
     else:
-        api_tier_note = ""
+        if used_fallback_key and used_primary_key:
+            api_tier_note = "🟡 основной + резервный ключ"
+        elif used_fallback_key:
+            api_tier_note = "🔄 резервный ключ"
+        else:
+            api_tier_note = ""
 
     rendered_parts = render_digest_messages(
         verified,
@@ -4153,10 +4194,10 @@ async def cb_digest_test(callback: CallbackQuery) -> None:
     if not callback.message:
         await _safe_callback_answer(callback)
         return
-    if not cfg.get_gemini_api_key(dry_run=True):
+    if not cfg.has_llm_credentials(dry_run=True):
         await _safe_callback_answer(
             callback,
-            "Сначала добавьте GEMINI_API_KEY (или GEMINI_DRY_RUN_API_KEY) в переменные окружения.",
+            _missing_llm_key_message(cfg, dry_run=True),
             show_alert=True,
         )
         return
@@ -4173,10 +4214,10 @@ async def cb_digest_test_run(callback: CallbackQuery) -> None:
     if not callback.message:
         await _safe_callback_answer(callback)
         return
-    if not cfg.get_gemini_api_key(dry_run=True):
+    if not cfg.has_llm_credentials(dry_run=True):
         await _safe_callback_answer(
             callback,
-            "Сначала добавьте GEMINI_API_KEY (или GEMINI_DRY_RUN_API_KEY) в переменные окружения.",
+            _missing_llm_key_message(cfg, dry_run=True),
             show_alert=True,
         )
         return
@@ -4208,8 +4249,8 @@ async def cb_digest_publish_now(callback: CallbackQuery) -> None:
     if dcfg.target_channel_id is None:
         await _safe_callback_answer(callback, "Сначала подключите целевой канал.", show_alert=True)
         return
-    if not cfg.GEMINI_API_KEY:
-        await _safe_callback_answer(callback, "Сначала добавьте GEMINI_API_KEY в переменные окружения.", show_alert=True)
+    if not cfg.has_llm_credentials(dry_run=False):
+        await _safe_callback_answer(callback, _missing_llm_key_message(cfg, dry_run=False), show_alert=True)
         return
     task = _try_launch_background_sync(
         lambda: _run_digest_publish_now_task(callback.message.bot, callback.message.chat.id),
@@ -4327,18 +4368,19 @@ async def cb_digest_models(callback: CallbackQuery, state: FSMContext) -> None:
         return
     available: Optional[List[Dict[str, str]]] = None
     fetch_err = ""
-    models_api_key = cfg.GEMINI_FREE_API_KEY or cfg.GEMINI_DRY_RUN_API_KEY or cfg.GEMINI_API_KEY
-    if models_api_key:
-        client = GeminiDigestClient(models_api_key, max_retries=0)
+    if cfg.has_llm_credentials(dry_run=False) or cfg.has_llm_credentials(dry_run=True):
+        use_dry = not cfg.has_llm_credentials(dry_run=False)
+        client = _build_llm_client(cfg, dry_run=use_dry, max_retries=0)
         try:
-            available = _sort_gemini_models(await client.list_available_models())
+            raw_models = await client.list_available_models()
+            available = _sort_gemini_models(raw_models) if cfg.is_gemini_provider() else raw_models
             await state.update_data(digest_available_models=[m["id"] for m in available[:10]])
         except Exception as exc:
             fetch_err = str(exc)
         finally:
             await client.close()
     else:
-        fetch_err = "GEMINI_API_KEY не задан"
+        fetch_err = "GEMINI_API_KEY не задан" if cfg.is_gemini_provider() else "LLM_API_KEY не задан"
 
     if callback.message:
         text, kb = build_digest_models_view(
@@ -4397,15 +4439,29 @@ async def cb_digest_model_custom(callback: CallbackQuery, state: FSMContext) -> 
         return
     await state.set_state(BotStates.waiting_digest_models)
     if callback.message:
+        if cfg.is_gemini_provider():
+            prompt_msg = (
+                "🤖 Отправьте название модели Gemini или цепочку резервирования через запятую.\n\n"
+                "Примеры:\n"
+                "• <code>gemini-3.7-flash, gemini-3.5-flash-lite</code>\n"
+                "• <code>gemini-flash-latest</code>\n\n"
+                "Для возврата к стандартной цепочке отправьте <code>auto</code>.\n"
+                "Для отмены: /cancel"
+            )
+        else:
+            prompt_msg = (
+                f"🤖 Отправьте название модели ({html.escape(cfg.get_llm_provider_label())}) "
+                "или цепочку резервирования через запятую.\n\n"
+                "Примеры:\n"
+                "• <code>gpt-4o-mini, gpt-4o</code>\n"
+                "• <code>openai/gpt-4o-mini, anthropic/claude-3.5-sonnet</code>\n\n"
+                "Для возврата к стандартной цепочке отправьте <code>auto</code>.\n"
+                "Для отмены: /cancel"
+            )
         await send_safe_message(
             callback.message.bot,
             callback.message.chat.id,
-            "🤖 Отправьте название модели Gemini или цепочку резервирования через запятую.\n\n"
-            "Примеры:\n"
-            "• <code>gemini-3.7-flash, gemini-3.5-flash-lite</code>\n"
-            "• <code>gemini-flash-latest</code>\n\n"
-            "Для возврата к стандартной цепочке отправьте <code>auto</code>.\n"
-            "Для отмены: /cancel",
+            prompt_msg,
         )
     await callback.answer()
 

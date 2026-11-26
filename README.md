@@ -45,8 +45,9 @@ Telegram-бот и CLI-утилита на базе **aiogram 3 + Telethon** д�
 - `BOT_TIMEZONE` — IANA-часовой пояс расписания по умолчанию (по умолчанию `America/Montevideo`)
 - `STORAGE_DIR` — папка персистентного хранилища (локально `storage`, на Railway Volume `/app/storage`)
 - `TG_SESSION_STRING` — опционально, готовая строка сессии Telethon (альтернатива входу через `/auth`)
-- `GEMINI_API_KEY` (или `GOOGLE_API_KEY`) — ключ Google AI Studio для генерации дайджестов в `/digest`
-- `DIGEST_MODEL` / `DIGEST_FALLBACK_MODEL` — основная (`gemini-flash-latest`) и резервная (`gemini-3.5-flash-lite`) модели Gemini API
+- `GEMINI_API_KEY` (или `GOOGLE_API_KEY`) — ключ Google AI Studio для генерации дайджестов в `/digest` (используется по умолчанию)
+- `LLM_PROVIDER`, `LLM_API_URL`, `LLM_API_KEY`, `LLM_MODEL` — опциональное подключение любого другого LLM API (OpenAI, OpenRouter, DeepSeek, Groq, Anthropic, Ollama, прокси) через переменные окружения; поддерживаются также `LLM_FALLBACK_API_KEY`, `LLM_FALLBACK_MODELS`, `LLM_AUTH_HEADER`, `LLM_AUTH_PREFIX`, `LLM_EXTRA_HEADERS_JSON` и стандартные `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENROUTER_API_KEY` / `ANTHROPIC_API_KEY`
+- `DIGEST_MODEL` / `DIGEST_FALLBACK_MODEL` — основная и резервная модели для дайджеста
 
 ## Локальный запуск
 

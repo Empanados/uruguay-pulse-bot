@@ -5283,6 +5283,218 @@ class DigestChannelTests(unittest.TestCase):
             paid_report = bot._format_digest_outcome_report_line(out, "@uruguay_pulse")
             self.assertIn("Проект API: <b>💳 платный резерв (бесплатный был перегружен/лимит)</b>", paid_report)
 
+    def test_multi_provider_env_config_and_openai_anthropic_clients(self) -> None:
+        from src.config import BotConfig, DEFAULT_GEMINI_API_BASE, is_valid_llm_model_id
+        from src.digest_llm import GeminiDigestClient
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_store import DigestSettings
+        from src.scheduler import ScheduleSettings
+
+        # 1. Валидация моделей поддерживает OpenRouter / Ollama / Fireworks форматы, но блокирует path traversal
+        self.assertTrue(is_valid_llm_model_id("openai/gpt-4o-mini"))
+        self.assertTrue(is_valid_llm_model_id("qwen2.5:14b"))
+        self.assertTrue(is_valid_llm_model_id("accounts/fireworks/models/deepseek-v3"))
+        self.assertFalse(is_valid_llm_model_id("a/../b"))
+        self.assertFalse(is_valid_llm_model_id("foo//bar"))
+
+        # 2. Дефолтный Railway-режим с GEMINI_API_KEY остаётся абсолютно без изменений
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(
+                os.environ,
+                {
+                    "TELEGRAM_BOT_TOKEN": "tok",
+                    "GEMINI_API_KEY": "AIzaGeminiOnlyKey",
+                    "STORAGE_DIR": tmp,
+                },
+                clear=True,
+            ):
+                gem_cfg = BotConfig.from_env(env_file=None)
+                self.assertEqual(gem_cfg.LLM_PROVIDER, "gemini")
+                self.assertEqual(gem_cfg.LLM_API_URL, DEFAULT_GEMINI_API_BASE)
+                self.assertEqual(gem_cfg.DIGEST_MODEL, "gemini-4-hydrogen")
+                self.assertEqual(gem_cfg.LLM_INTER_BATCH_DELAY, 13.0)
+                self.assertTrue(gem_cfg.is_gemini_provider())
+                self.assertEqual(gem_cfg.get_llm_api_key(), "AIzaGeminiOnlyKey")
+                gem_panel, _ = bot.build_digest_panel_view(DigestSettings(), ScheduleSettings(), [], bot_cfg=gem_cfg)
+                self.assertIn("Gemini API:", gem_panel)
+                self.assertIn("gemini-4-hydrogen", gem_panel)
+
+            # 3. OpenAI-совместимый API полностью через переменные окружения (без правки кода)
+            with patch.dict(
+                os.environ,
+                {
+                    "TELEGRAM_BOT_TOKEN": "tok",
+                    "LLM_API_URL": "https://openrouter.ai/api/v1/",
+                    "LLM_API_KEY": "sk-or-secret-999",
+                    "LLM_FALLBACK_API_KEY": "sk-or-backup-888",
+                    "LLM_MODEL": "openai/gpt-4o-mini",
+                    "LLM_FALLBACK_MODELS": "anthropic/claude-3.5-sonnet,deepseek/deepseek-chat",
+                    "LLM_AUTH_HEADER": "Authorization",
+                    "LLM_AUTH_PREFIX": "Bearer ",
+                    "LLM_EXTRA_HEADERS_JSON": '{"X-Title": "tg-sum-bot", "X-Custom-Token": "secret-hdr-777"}',
+                    "LLM_INTER_BATCH_DELAY": "0.5",
+                    "STORAGE_DIR": tmp,
+                },
+                clear=True,
+            ):
+                oa_cfg = BotConfig.from_env(env_file=None)
+                self.assertEqual(oa_cfg.LLM_PROVIDER, "openai")
+                self.assertEqual(oa_cfg.LLM_API_URL, "https://openrouter.ai/api/v1")
+                self.assertEqual(oa_cfg.DIGEST_MODEL, "openai/gpt-4o-mini")
+                self.assertEqual(oa_cfg.LLM_INTER_BATCH_DELAY, 0.5)
+                self.assertFalse(oa_cfg.is_gemini_provider())
+                self.assertEqual(
+                    oa_cfg.get_digest_model_chain(),
+                    ["openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet", "deepseek/deepseek-chat"],
+                )
+                self.assertEqual(oa_cfg.get_llm_api_key(), "sk-or-secret-999")
+                self.assertEqual(oa_cfg.get_llm_fallback_api_keys(), ["sk-or-backup-888"])
+                self.assertNotIn("sk-or-secret-999", repr(oa_cfg))
+                self.assertNotIn("secret-hdr-777", repr(oa_cfg))
+
+                built_client = bot._build_llm_client(oa_cfg)
+                self.assertEqual(built_client.provider, "openai")
+                self.assertEqual(built_client.api_base, "https://openrouter.ai/api/v1")
+                self.assertEqual(built_client._build_generate_url("openai/gpt-4o-mini"), "https://openrouter.ai/api/v1/chat/completions")
+                self.assertEqual(built_client._build_models_url(), "https://openrouter.ai/api/v1/models")
+                hdrs = built_client._build_auth_headers()
+                self.assertEqual(hdrs["Authorization"], "Bearer sk-or-secret-999")
+                self.assertEqual(hdrs["X-Title"], "tg-sum-bot")
+                self.assertIn("secret-hdr-777", built_client.extra_headers.values())
+                self.assertNotIn("secret-hdr-777", built_client._scrub_secret("err secret-hdr-777"))
+
+                oa_panel, _ = bot.build_digest_panel_view(DigestSettings(), ScheduleSettings(), [], bot_cfg=oa_cfg)
+                self.assertIn("LLM API (OpenAI-compatible):", oa_panel)
+                self.assertIn("openrouter.ai", oa_panel)
+                self.assertIn("openai/gpt-4o-mini", oa_panel)
+
+            # 4. Локальный сервер (Ollama/vLLM) без API-ключа
+            with patch.dict(
+                os.environ,
+                {
+                    "TELEGRAM_BOT_TOKEN": "tok",
+                    "LLM_API_URL": "http://localhost:11434/v1",
+                    "LLM_MODEL": "qwen2.5:14b",
+                    "STORAGE_DIR": tmp,
+                },
+                clear=True,
+            ):
+                loc_cfg = BotConfig.from_env(env_file=None)
+                self.assertEqual(loc_cfg.LLM_PROVIDER, "openai")
+                self.assertTrue(loc_cfg.LLM_ALLOW_EMPTY_API_KEY)
+                self.assertTrue(loc_cfg.has_llm_credentials())
+
+            # 5. Anthropic API авто-детектируется по URL/ключу
+            with patch.dict(
+                os.environ,
+                {
+                    "TELEGRAM_BOT_TOKEN": "tok",
+                    "LLM_API_URL": "https://api.anthropic.com/v1",
+                    "LLM_API_KEY": "sk-ant-test-123",
+                    "LLM_MODEL": "claude-sonnet-4-20250514",
+                    "STORAGE_DIR": tmp,
+                },
+                clear=True,
+            ):
+                ant_cfg = BotConfig.from_env(env_file=None)
+                self.assertEqual(ant_cfg.LLM_PROVIDER, "anthropic")
+                ant_client = bot._build_llm_client(ant_cfg)
+                self.assertEqual(ant_client._build_generate_url("claude-sonnet-4-20250514"), "https://api.anthropic.com/v1/messages")
+                self.assertEqual(ant_client._build_auth_headers()["x-api-key"], "sk-ant-test-123")
+                self.assertEqual(ant_client._build_auth_headers()["anthropic-version"], "2023-06-01")
+
+        # 6. OpenAI-клиент: адаптация при HTTP 400 (json_schema -> json_object, max_tokens -> max_completion_tokens)
+        src = PreparedSource(
+            username="uruguays",
+            title="Уругвай Чат",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=1,
+            kept_messages=1,
+            max_msg_id=10,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 10, "uruguays", "https://t.me/uruguays/10", "User", "2026-11-26 10:00", 1_795_340_000, "Itau"),
+            },
+            formatted_block="[M1] (2026-11-26 10:00) User: Itau снизил комиссию",
+        )
+        seen_oa_payloads: list[dict] = []
+
+        async def fake_openai_adapt(model: str, payload: dict) -> tuple[int, str]:
+            seen_oa_payloads.append(json.loads(json.dumps(payload)))
+            if isinstance(payload.get("response_format"), dict) and payload["response_format"].get("type") == "json_schema":
+                return 400, json.dumps({"error": {"message": "response_format json_schema is not supported"}})
+            if "max_tokens" in payload:
+                return 400, json.dumps({"error": {"message": "Unsupported parameter: max_tokens, use max_completion_tokens"}})
+            inner = json.dumps(
+                {
+                    "sources": [
+                        {
+                            "source_key": "uruguays",
+                            "items": [{"text": "**Itaú:** комиссия снижена.", "category": "finance", "source_ids": ["M1"]}],
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            return 200, json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": inner}}],
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 50},
+                }
+            )
+
+        oa_client = GeminiDigestClient(
+            "sk-test",
+            provider="openai",
+            api_base="https://api.openai.com/v1",
+            primary_model="o3-mini",
+            max_retries=1,
+            request_fn=fake_openai_adapt,
+        )
+        oa_res = asyncio.run(oa_client.generate_digest([src]))
+        self.assertEqual(oa_res.input_tokens, 200)
+        self.assertEqual(oa_res.output_tokens, 50)
+        self.assertEqual(oa_res.raw_sources[0]["source_key"], "uruguays")
+        self.assertGreaterEqual(len(seen_oa_payloads), 3)
+        self.assertIn("max_completion_tokens", seen_oa_payloads[-1])
+        self.assertEqual(seen_oa_payloads[-1]["response_format"], {"type": "json_object"})
+
+        # 7. Anthropic-клиент: корректный разбор ответа и токенов
+        async def fake_anthropic(model: str, payload: dict) -> tuple[int, str]:
+            inner = json.dumps(
+                {
+                    "sources": [
+                        {
+                            "source_key": "uruguays",
+                            "items": [{"text": "**Itaú:** комиссия снижена.", "category": "finance", "source_ids": ["M1"]}],
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            return 200, json.dumps(
+                {
+                    "content": [{"type": "text", "text": inner}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 180, "output_tokens": 45},
+                }
+            )
+
+        ant_client = GeminiDigestClient(
+            "sk-ant-test",
+            provider="anthropic",
+            api_base="https://api.anthropic.com/v1",
+            primary_model="claude-sonnet-4-20250514",
+            max_retries=0,
+            request_fn=fake_anthropic,
+        )
+        ant_res = asyncio.run(ant_client.generate_digest([src]))
+        self.assertEqual(ant_res.input_tokens, 180)
+        self.assertEqual(ant_res.output_tokens, 45)
+        self.assertEqual(ant_res.raw_sources[0]["items"][0]["category"], "finance")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from src.config import BotConfig
+from src.config import BotConfig, DEFAULT_GEMINI_API_BASE
 from src.digest_store import DigestSettings
 from src.gdrive_client import GDriveLiveSyncResult, GDriveStatus, GDriveUploadResult
 from src.scheduler import (
@@ -75,10 +75,10 @@ def _format_bytes_human(num_bytes: int) -> str:
 
 
 def _format_digest_status_short(dcfg: DigestSettings, bot_cfg: BotConfig) -> str:
-    if not bot_cfg.get_gemini_api_key(dry_run=False):
-        if bot_cfg.GEMINI_DRY_RUN_API_KEY:
+    if not bot_cfg.has_llm_credentials(dry_run=False):
+        if bot_cfg.has_llm_credentials(dry_run=True):
             return "🟡 только тест-ключ"
-        return "🔴 нет GEMINI_API_KEY"
+        return "🔴 нет GEMINI_API_KEY" if bot_cfg.is_gemini_provider() else "🔴 нет LLM_API_KEY"
     if dcfg.target_channel_id is None:
         return "🟡 канал не подключён"
     target = html.escape(dcfg.target_channel_label())
@@ -700,16 +700,29 @@ def build_digest_panel_view(
     chain_preview = " → ".join(f"<code>{html.escape(m)}</code>" for m in model_chain[:3])
     if len(model_chain) > 3:
         chain_preview += f" <i>(+{len(model_chain) - 3})</i>"
-    dry_key_badge = " <i>(тесты: 🟢 отдельный ключ)</i>" if bot_cfg.GEMINI_DRY_RUN_API_KEY else ""
-    live_key = bot_cfg.get_gemini_api_key(dry_run=False)
-    live_fallbacks = bot_cfg.get_gemini_fallback_api_keys(dry_run=False)
-    if live_key:
-        reserve_badge = " <i>(Free → резерв)</i>" if (bot_cfg.GEMINI_FREE_API_KEY and live_fallbacks) else ""
-        api_line = f"🟢 подключён ({chain_preview}){reserve_badge}{dry_key_badge}"
-    elif bot_cfg.GEMINI_DRY_RUN_API_KEY:
-        api_line = f"🟡 подключён только тестовый ключ ({chain_preview})"
-    else:
+    is_gemini = bot_cfg.is_gemini_provider()
+    has_dry_key = bool(bot_cfg.GEMINI_DRY_RUN_API_KEY if is_gemini else bot_cfg.LLM_DRY_RUN_API_KEY)
+    dry_key_badge = " <i>(тесты: 🟢 отдельный ключ)</i>" if has_dry_key else ""
+    live_ready = bot_cfg.has_llm_credentials(dry_run=False)
+    live_fallbacks = bot_cfg.get_llm_fallback_api_keys(dry_run=False)
+    has_free_key = bool(bot_cfg.GEMINI_FREE_API_KEY if is_gemini else bot_cfg.LLM_FREE_API_KEY)
+    custom_host = (urlparse(bot_cfg.LLM_API_URL).netloc or "").strip() if bot_cfg.LLM_API_URL else ""
+    is_default_gemini_url = is_gemini and (not bot_cfg.LLM_API_URL or bot_cfg.LLM_API_URL == DEFAULT_GEMINI_API_BASE)
+    endpoint_badge = f" · <code>{html.escape(custom_host)}</code>" if (custom_host and not is_default_gemini_url) else ""
+
+    if live_ready:
+        reserve_badge = " <i>(Free → резерв)</i>" if (has_free_key and live_fallbacks) else ""
+        api_line = f"🟢 подключён ({chain_preview}){endpoint_badge}{reserve_badge}{dry_key_badge}"
+    elif bot_cfg.has_llm_credentials(dry_run=True):
+        api_line = f"🟡 подключён только тестовый ключ ({chain_preview}){endpoint_badge}"
+    elif is_gemini:
         api_line = "🔴 не задан <code>GEMINI_API_KEY</code> (добавьте ключ из Google AI Studio в переменные окружения)"
+    else:
+        api_line = "🔴 не задан <code>LLM_API_KEY</code> (добавьте URL и ключ API в переменные окружения сервера)"
+
+    api_row_label = "Gemini API" if is_gemini else f"LLM API ({html.escape(bot_cfg.get_llm_provider_label())})"
+    models_btn_text = "🤖 Модели Gemini" if is_gemini else "🤖 Модели LLM"
+    engine_note_label = "Gemini" if is_gemini else "нейросетью"
 
     if dcfg.target_channel_id is not None:
         ch_label = html.escape(dcfg.target_channel_label())
@@ -729,7 +742,7 @@ def build_digest_panel_view(
         "",
         f"• Автопубликация: {status_line}",
         f"• Канал: {ch_line}",
-        f"• Gemini API: {api_line}",
+        f"• {api_row_label}: {api_line}",
         f"• Общее расписание: {sched_line}",
         f"• Публичных источников: <b>{len(public_sources)}</b>",
         f"• Лимит объёма сводки: <b>до {dcfg.max_messages} сообщ.</b> <i>(~{dcfg.max_messages * 3600:,} симв.)</i>".replace(",", " "),
@@ -761,7 +774,7 @@ def build_digest_panel_view(
         [
             "",
             "💡 <i>Работает в едином проходе с выгрузкой на Google Диск: скачанные публичные посты "
-            "сразу анализируются Gemini без повторного скачивания из Telegram.</i>",
+            f"сразу анализируются {engine_note_label} без повторного скачивания из Telegram.</i>",
         ]
     )
 
@@ -808,7 +821,7 @@ def build_digest_panel_view(
         sched_btn = InlineKeyboardButton(text="⏰ Расписание", callback_data="menu:schedule")
     rows.append(
         [
-            InlineKeyboardButton(text="🤖 Модели Gemini", callback_data="digest:models"),
+            InlineKeyboardButton(text=models_btn_text, callback_data="digest:models"),
             sched_btn,
         ]
     )
@@ -834,8 +847,10 @@ def build_digest_models_view(
     active_chain = bot_cfg.get_digest_model_chain(dcfg.model_chain)
     mode_label = "пользовательская" if dcfg.model_chain else "авто (по умолчанию)"
 
+    is_gemini = bot_cfg.is_gemini_provider()
+    title_label = "Gemini" if is_gemini else html.escape(bot_cfg.get_llm_provider_label())
     lines = [
-        "🤖 <b>Настройка моделей Gemini для дайджеста</b>",
+        f"🤖 <b>Настройка моделей {title_label} для дайджеста</b>",
         "",
         f"• Режим: <b>{mode_label}</b>",
         "• Активная цепочка (при 429/503/404 бот автоматически переходит к следующей):",
