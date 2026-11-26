@@ -4219,10 +4219,11 @@ class DigestChannelTests(unittest.TestCase):
             "а также новости про ВНЖ, банки, налоги, транспорт и важные мероприятия для экспатов."
         )
         self.assertGreater(len(long_instr), 120)
-        very_long_instr = (long_instr + "\n") * 12  # ~2000 символов (раньше резалось на 1200)
+        very_long_instr = (long_instr + "\n") * 60  # ~10000 символов (раньше резалось на 4000)
         with tempfile.TemporaryDirectory() as tmp:
-            from src.digest_store import DigestStore
+            from src.digest_store import DigestStore, MAX_CUSTOM_INSTRUCTIONS_LEN
 
+            self.assertGreaterEqual(MAX_CUSTOM_INSTRUCTIONS_LEN, 20000)
             ds_local = DigestStore(Path(tmp) / "digest_settings.json")
             saved = ds_local.update(custom_instructions=very_long_instr)
             self.assertEqual(saved.custom_instructions, very_long_instr.strip())
