@@ -5544,6 +5544,199 @@ class DigestChannelTests(unittest.TestCase):
         self.assertEqual(ant_res.output_tokens, 45)
         self.assertEqual(ant_res.raw_sources[0]["items"][0]["category"], "finance")
 
+    def test_scheduled_run_sends_and_updates_progress_status_messages(self) -> None:
+        from src.chat_store import ChatListStore
+        from src.digest_llm import GeminiDigestClient
+        from src.digest_store import DigestStore
+        from src.scheduler import ScheduleStore
+
+        now_dt = datetime.now(timezone.utc)
+        now_ts = int(now_dt.timestamp())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="tok",
+                ALLOWED_USER_IDS=[111, 222],
+                GEMINI_API_KEY="fake-key",
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=Path(tmp) / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon.txt",
+                GDRIVE_TOKEN_PATH=storage / "gd_tok.json",
+                GDRIVE_CONFIG_PATH=storage / "gd_cfg.json",
+                SCHEDULE_CONFIG_PATH=storage / "sched.json",
+                DIGEST_CONFIG_PATH=storage / "digest.json",
+            )
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+
+            cs = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            cs.add_chat("@uruguays")
+            ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
+            ds.set_target_channel(-100555444, username="uruguay_pulse", title="Пульс")
+            ds.update(enabled=True)
+            ss = ScheduleStore(cfg_local.SCHEDULE_CONFIG_PATH)
+
+            # 1. _build_scheduled_run_callback передаёт interactive_chat_ids для всех получателей
+            recorded_calls: list[tuple] = []
+
+            async def spy_sync(bot_obj, notify_chat_ids, trigger_label, **kwargs):
+                recorded_calls.append((notify_chat_ids, trigger_label, kwargs.get("interactive_chat_ids")))
+                return "ok", "done"
+
+            cb_spy = bot._build_scheduled_run_callback(SimpleNamespace(), active_cfg=cfg_local, batch_sync_fn=spy_sync)
+            asyncio.run(cb_spy("slot_1"))
+            self.assertEqual(
+                recorded_calls,
+                [([111, 222], "⏰ Автовыгрузка по расписанию", [111, 222])],
+            )
+
+            # 2. Живой прогресс при запуске по расписанию: старт -> чат -> этап дайджеста -> удаление и финальный отчёт
+            events_log: list[tuple[str, int, str]] = []
+
+            class ProgressBot:
+                async def send_message(self, chat_id: int, text: str, **kwargs):
+                    events_log.append(("send", chat_id, text))
+
+                    class Msg:
+                        message_id = len(events_log)
+                        chat = SimpleNamespace(id=chat_id)
+
+                        async def edit_text(self, text: str = "", **kw):
+                            events_log.append(("edit", chat_id, text))
+
+                        async def delete(self):
+                            events_log.append(("delete", chat_id, ""))
+
+                    return Msg()
+
+            class FakeTelethon:
+                def has_credentials(self):
+                    return True
+
+                def has_saved_session(self):
+                    return True
+
+                async def sync_chat(self, username, archive_dir: Path, **kwargs):
+                    from src.chat_downloader import save_chat_archive_atomic
+
+                    arch_path = archive_dir / f"{username}.json"
+                    save_chat_archive_atomic(
+                        arch_path,
+                        500,
+                        "Уругвай",
+                        "public_channel",
+                        username,
+                        11,
+                        [
+                            {
+                                "id": 11,
+                                "date_unixtime": str(now_ts - 600),
+                                "from": "Уругвай",
+                                "text": "Новость для дайджеста и жизни в Уругвае.",
+                            }
+                        ],
+                    )
+                    return {
+                        "username": username,
+                        "title": "Уругвай",
+                        "type": "public_channel",
+                        "file": str(arch_path),
+                        "new_messages": 1,
+                        "total_messages": 1,
+                        "last_message_id": 11,
+                    }
+
+            class FakeGDrive:
+                def has_credentials(self):
+                    return True
+
+                def has_authorized_token(self):
+                    return True
+
+                async def sync_chat_markdown_files(self, username: str, files: list):
+                    from src.gdrive_client import GDriveUploadResult
+
+                    return GDriveUploadResult(
+                        username=username,
+                        root_folder_id="root",
+                        root_folder_name="tg-sum-bot",
+                        root_folder_url="https://drive.google.com/root",
+                        chat_folder_id="cf1",
+                        chat_folder_url="https://drive.google.com/cf1",
+                        files=[],
+                    )
+
+                async def create_initial_live_doc(self, username: str, title: str, baseline_msg_id: int):
+                    from src.gdrive_client import GDriveLiveSyncResult
+
+                    return GDriveLiveSyncResult(
+                        root_folder_id="root",
+                        root_folder_name="tg-sum-bot",
+                        root_folder_url="https://drive.google.com/root",
+                        chat_folder_id="cf1",
+                        chat_folder_url="https://drive.google.com/cf1",
+                        active_doc_id="d1",
+                        active_doc_name=f"{username}_live",
+                        active_doc_url="https://docs.google.com/document/d/d1/edit",
+                        active_doc_part=1,
+                        last_committed_msg_id=baseline_msg_id,
+                        appended_entries=0,
+                        appended_words=0,
+                    )
+
+                async def close(self) -> None:
+                    pass
+
+            async def fake_gemini(model: str, payload: dict) -> tuple[int, str]:
+                inner = json.dumps(
+                    {
+                        "sources": [
+                            {
+                                "source_key": "uruguays",
+                                "items": [{"text": "**Уругвай:** свежая новость.", "category": "general", "source_ids": ["M1"]}],
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+                return 200, json.dumps(
+                    {
+                        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": inner}]}}],
+                        "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 20},
+                    }
+                )
+
+            pbot = ProgressBot()
+            llm = GeminiDigestClient("fake-key", max_retries=0, request_fn=fake_gemini)
+            status, _ = asyncio.run(
+                bot.perform_batch_sync(
+                    pbot,
+                    notify_chat_ids=[111, 222],
+                    trigger_label="⏰ Автовыгрузка по расписанию",
+                    interactive_chat_ids=[111, 222],
+                    active_telethon=FakeTelethon(),
+                    active_gdrive=FakeGDrive(),
+                    active_chat_store=cs,
+                    active_digest_store=ds,
+                    active_schedule_store=ss,
+                    active_llm_client=llm,
+                    active_cfg=cfg_local,
+                )
+            )
+            self.assertEqual(status, "ok")
+            for uid in (111, 222):
+                user_events = [(kind, txt) for kind, cid, txt in events_log if cid == uid]
+                self.assertTrue(any(k == "send" and "запускаю выгрузку 1 чат(ов)" in t for k, t in user_events))
+                self.assertTrue(any(k == "edit" and "[1/1]: обрабатываю" in t for k, t in user_events))
+                self.assertTrue(any(k == "edit" and "формирую дайджест" in t for k, t in user_events))
+                self.assertTrue(any(k == "edit" and "анализ Gemini" in t for k, t in user_events))
+                self.assertTrue(any(k == "delete" for k, _ in user_events))
+                self.assertTrue(any(k == "send" and "✅ <b>⏰ Автовыгрузка по расписанию</b>" in t and "Дайджест опубликован" in t for k, t in user_events))
+
 
 if __name__ == "__main__":
     unittest.main()

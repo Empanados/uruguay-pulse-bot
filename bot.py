@@ -10,7 +10,7 @@ import secrets
 import signal
 import sys
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Union
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -706,7 +706,7 @@ async def _send_long_safe_message(
 
 
 def _make_sync_progress_callbacks(
-    status_message: Optional[Message],
+    status_message: Optional[Union[Message, Sequence[Message]]],
     label_safe: str,
     prefix_label: str = "",
     reply_markup: Optional[InlineKeyboardMarkup] = None,
@@ -714,23 +714,31 @@ def _make_sync_progress_callbacks(
     """Создаёт колбэки прогресса и этапов выгрузки для одиночной и пакетной синхронизации."""
     last_edit_ts = 0.0
     head = f"{prefix_label}: " if prefix_label else ""
+    if status_message is None:
+        target_messages: List[Message] = []
+    elif isinstance(status_message, (list, tuple)):
+        target_messages = [m for m in status_message if m is not None]
+    else:
+        target_messages = [status_message]
+
+    async def _edit_all(text: str) -> None:
+        for msg in target_messages:
+            await _safe_edit_text(msg, text, reply_markup=reply_markup)
 
     async def on_progress(scanned: int, new_msgs: int) -> None:
         nonlocal last_edit_ts
         now = time.monotonic()
-        if status_message is None or (now - last_edit_ts) < 3.0:
+        if not target_messages or (now - last_edit_ts) < 3.0:
             return
         last_edit_ts = now
         lead = f"{head}загрузка" if head else "⏳ Загрузка"
-        await _safe_edit_text(
-            status_message,
+        await _edit_all(
             f"{lead} <b>{label_safe}</b>...\n"
-            f"Просмотрено: {scanned:,} | Новых текстовых: {new_msgs:,}".replace(",", " "),
-            reply_markup=reply_markup,
+            f"Просмотрено: {scanned:,} | Новых текстовых: {new_msgs:,}".replace(",", " ")
         )
 
     async def on_stage(stage: str, file_count: int, total_words: int) -> None:
-        if status_message is None:
+        if not target_messages:
             return
         if stage == "export":
             text = (
@@ -738,28 +746,28 @@ def _make_sync_progress_callbacks(
                 if head
                 else f"📝 Формирую стартовые <code>.md</code> для Google NotebookLM (<b>{label_safe}</b>)..."
             )
-            await _safe_edit_text(status_message, text, reply_markup=reply_markup)
+            await _edit_all(text)
         elif stage == "upload":
             text = (
                 f"{head}загружаю на Google Диск (<b>{label_safe}</b>: {file_count} .md файл., {total_words:,} слов)...".replace(",", " ")
                 if head
                 else f"☁️ Загружаю на Google Диск (<b>{label_safe}</b>: {file_count} .md файл., {total_words:,} слов)...".replace(",", " ")
             )
-            await _safe_edit_text(status_message, text, reply_markup=reply_markup)
+            await _edit_all(text)
         elif stage == "live_init":
             text = (
                 f"{head}создаю live Google Документ (<b>{label_safe}</b>)..."
                 if head
                 else f"📄 Создаю live Google Документ для автообновлений (<b>{label_safe}</b>)..."
             )
-            await _safe_edit_text(status_message, text, reply_markup=reply_markup)
+            await _edit_all(text)
         elif stage == "live_append":
             text = (
                 f"{head}дописываю в Google Документ (<b>{label_safe}</b>: +{file_count} сообщ., {total_words:,} слов)...".replace(",", " ")
                 if head
                 else f"📄 Дописываю в Google Документ (<b>{label_safe}</b>: +{file_count} сообщ., {total_words:,} слов)...".replace(",", " ")
             )
-            await _safe_edit_text(status_message, text, reply_markup=reply_markup)
+            await _edit_all(text)
 
     return on_progress, on_stage
 
@@ -1856,6 +1864,7 @@ async def perform_batch_sync(
     trigger_label: str,
     *,
     interactive_chat_id: Optional[int] = None,
+    interactive_chat_ids: Optional[Sequence[int]] = None,
     only_usernames: Optional[List[str]] = None,
     run_digest: Optional[bool] = None,
     active_telethon: Optional[TelethonManager] = None,
@@ -1918,30 +1927,47 @@ async def perform_batch_sync(
             )
             return "error", "Telegram-сессия не авторизована"
 
-        status_message: Optional[Message] = None
-        if interactive_chat_id is not None:
-            status_message = await send_safe_message(
-                bot,
-                interactive_chat_id,
-                f"⏳ <b>{html.escape(trigger_label)}</b>: запускаю выгрузку {len(chats)} чат(ов)...",
-            )
+        progress_chat_ids: List[int] = []
+        seen_progress_ids: Set[int] = set()
+        for raw_cid in ([interactive_chat_id] if interactive_chat_id is not None else []) + list(
+            interactive_chat_ids or ()
+        ):
+            if raw_cid is not None and raw_cid not in seen_progress_ids:
+                seen_progress_ids.add(raw_cid)
+                progress_chat_ids.append(raw_cid)
+
+        status_messages: List[Message] = []
+        start_progress_text = f"⏳ <b>{html.escape(trigger_label)}</b>: запускаю выгрузку {len(chats)} чат(ов)..."
+        for cid in progress_chat_ids:
+            msg = await send_safe_message(bot, cid, start_progress_text)
+            if msg is not None:
+                status_messages.append(msg)
+
+        async def _update_status_messages(text: str) -> None:
+            for msg in status_messages:
+                await _safe_edit_text(msg, text)
 
         outcomes: List[ChatSyncOutcome] = []
         total = len(chats)
+        last_chat_edit_ts = 0.0
 
         async def _run_batch_loop() -> None:
+            nonlocal last_chat_edit_ts
             for idx, item in enumerate(chats, start=1):
                 uname = item["username"]
                 label_safe = html.escape(_format_chat_label_from_entry(item))
                 prefix_label = f"⏳ <b>{html.escape(trigger_label)}</b> [{idx}/{total}]"
-                if status_message is not None:
-                    await _safe_edit_text(
-                        status_message,
-                        f"{prefix_label}: обрабатываю <b>{label_safe}</b>...",
+                now_mono = time.monotonic()
+                if status_messages and (
+                    total <= 10 or idx in (1, total) or (now_mono - last_chat_edit_ts) >= 2.0
+                ):
+                    last_chat_edit_ts = now_mono
+                    await _update_status_messages(
+                        f"{prefix_label}: обрабатываю <b>{label_safe}</b>..."
                     )
 
                 _batch_on_progress, _batch_on_stage = _make_sync_progress_callbacks(
-                    status_message, label_safe, prefix_label=prefix_label
+                    status_messages, label_safe, prefix_label=prefix_label
                 )
 
                 outcome = await _sync_one_chat_pipeline(
@@ -1981,15 +2007,22 @@ async def perform_batch_sync(
             dcfg_now = ds.load()
             if should_run_digest and dcfg_now.is_ready_to_publish() and any(o.ok for o in outcomes):
                 digest_target_label = dcfg_now.target_channel_label()
-                if status_message is not None:
-                    await _safe_edit_text(
-                        status_message,
+                if status_messages:
+                    await _update_status_messages(
                         f"⏳ <b>{html.escape(trigger_label)}</b>: формирую дайджест в "
-                        f"<b>{html.escape(digest_target_label)}</b>...",
+                        f"<b>{html.escape(digest_target_label)}</b>..."
                     )
+
+                async def _on_batch_digest_stage(stage_label: str) -> None:
+                    if status_messages:
+                        await _update_status_messages(
+                            f"⏳ <b>{html.escape(trigger_label)}</b>: {html.escape(stage_label)}..."
+                        )
+
                 digest_outcome = await perform_digest_generation(
                     bot,
                     dry_run=False,
+                    stage_callback=_on_batch_digest_stage if status_messages else None,
                     active_chat_store=cs,
                     active_digest_store=ds,
                     active_schedule_store=ss,
@@ -1997,9 +2030,9 @@ async def perform_batch_sync(
                     active_llm_client=active_llm_client,
                 )
         finally:
-            if status_message is not None:
+            for msg in status_messages:
                 try:
-                    await status_message.delete()
+                    await msg.delete()
                 except Exception:
                     pass
             close_gm = getattr(gm, "close", None)
@@ -4701,6 +4734,27 @@ async def _prune_exported_archives_on_startup(
     return reclaimed_bytes
 
 
+def _build_scheduled_run_callback(
+    bot: Bot,
+    *,
+    active_cfg: Optional[BotConfig] = None,
+    batch_sync_fn: Optional[Callable[..., Awaitable[tuple[str, str]]]] = None,
+) -> Callable[[str], Awaitable[tuple[str, str]]]:
+    acfg = active_cfg or cfg
+    sync_fn = batch_sync_fn or perform_batch_sync
+
+    async def _scheduled_run_callback(_slot_key: str) -> tuple[str, str]:
+        target_ids = sorted(acfg.get_allowed_user_ids())
+        return await sync_fn(
+            bot,
+            notify_chat_ids=target_ids,
+            trigger_label="⏰ Автовыгрузка по расписанию",
+            interactive_chat_ids=target_ids,
+        )
+
+    return _scheduled_run_callback
+
+
 async def main() -> None:
     cfg.validate()
     cfg.ensure_dirs()
@@ -4726,12 +4780,7 @@ async def main() -> None:
     dp.update.outer_middleware(_access_middleware)
     dp.include_router(router)
 
-    async def _scheduled_run_callback(_slot_key: str) -> tuple[str, str]:
-        return await perform_batch_sync(
-            bot,
-            notify_chat_ids=sorted(cfg.get_allowed_user_ids()),
-            trigger_label="⏰ Автовыгрузка по расписанию",
-        )
+    _scheduled_run_callback = _build_scheduled_run_callback(bot, active_cfg=cfg)
 
     webhook_base_url = resolve_webhook_url(cfg)
     use_webhook = cfg.BOT_MODE == "webhook" or (cfg.BOT_MODE != "polling" and bool(webhook_base_url))
