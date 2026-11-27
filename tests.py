@@ -4063,6 +4063,55 @@ class DigestChannelTests(unittest.TestCase):
             "Жильё в Поситос подорожало на 5%.",
         )
 
+        # 5. Подбуллиты внутри одного пункта (несколько мероприятий из одного чата) сохраняют переносы строк
+        src_events = PreparedSource(
+            username="diaspora_uy",
+            title="УРУГВАЙ 🇺🇾 Диаспора",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=2,
+            kept_messages=2,
+            max_msg_id=10,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 9, "diaspora_uy", "https://t.me/diaspora_uy/9", "Admin", "2026-11-26 10:00", 1_795_340_000, "Afisha"),
+                "M2": IndexedMessage("M2", 10, "diaspora_uy", "https://t.me/diaspora_uy/10", "Admin", "2026-11-26 10:05", 1_795_340_300, "Party"),
+            },
+        )
+        raw_events = [
+            {
+                "source_key": "diaspora_uy",
+                "items": [
+                    {
+                        "text": (
+                            "**Афиша на 27–29 ноября:**\n"
+                            "  - Пунта-дель-Эсте: пикник на террасе (пт, 16:00)\n"
+                            "  - Монтевидео: вечеринка в стиле Гарри Поттера (вс, 14:00, 1 200 песо)"
+                        ),
+                        "category": "events",
+                        "source_ids": ["M1", "M2"],
+                    }
+                ],
+            }
+        ]
+        ver_events = verify_digest_sources(raw_events, [src_events])
+        ev_posts = render_digest_messages(
+            ver_events,
+            total_public_sources=1,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+        )
+        self.assertEqual(len(ev_posts), 1)
+        expected_block = (
+            "• <b>Афиша на 27–29 ноября:</b>\n"
+            "  ◦ Пунта-дель-Эсте: пикник на террасе (пт, 16:00)\n"
+            "  ◦ Монтевидео: вечеринка в стиле Гарри Поттера (вс, 14:00, 1 200 песо) — "
+            "<i>УРУГВАЙ 🇺🇾 Диаспора</i> "
+            '<a href="https://t.me/diaspora_uy/9">[1]</a> <a href="https://t.me/diaspora_uy/10">[2]</a>'
+        )
+        self.assertIn(expected_block, ev_posts[0])
+
     def test_smart_cross_source_deduplication_llm_and_lexical_fallback(self) -> None:
         from src.digest_llm import GeminiDigestClient
         from src.digest_prep import IndexedMessage, PreparedSource

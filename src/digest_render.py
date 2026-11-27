@@ -43,11 +43,12 @@ _REDUNDANT_CATEGORY_PREFIX_RE = re.compile(
 
 _TAG_TOKEN_RE = re.compile(r"\bM(\d+)\b", re.IGNORECASE)
 _INLINE_TAG_LEAK_RE = re.compile(
-    r"\s*(?:\(\s*\[?M\d+\]?(?:\s*,\s*\[?M\d+\]?)*\s*\)|\[\s*M\d+(?:\s*,\s*M\d+)*\s*\])",
+    r"[ \t]*(?:\(\s*\[?M\d+\]?(?:\s*,\s*\[?M\d+\]?)*\s*\)|\[\s*M\d+(?:\s*,\s*M\d+)*\s*\])",
     re.IGNORECASE,
 )
-_LEADING_BULLET_RE = re.compile(r"^\s*(?:[•▪▸–—\-*]|\d+[.)])\s+")
-_LEADING_BOLD_PREFIX_RE = re.compile(r"^\*\*([^*]{2,90})\*\*\s*(.*)$", re.DOTALL)
+_LEADING_BULLET_RE = re.compile(r"^\s*(?:[•◦▪▸–—\-*]|\d+[.)])\s+")
+_SUB_BULLET_LINE_RE = re.compile(r"^\s*(?:[•◦▪▸–—\-*]|\d+[.)])\s+(.+)$")
+_LEADING_BOLD_PREFIX_RE = re.compile(r"^\*\*([^*]{2,90})\*\*[ \t]*(.*)$", re.DOTALL)
 
 _RU_MONTHS_SHORT = {
     1: "янв",
@@ -118,12 +119,26 @@ def _plural_ru(n: int, form1: str, form2: str, form5: str) -> str:
 
 
 def _clean_item_text(raw_text: str) -> str:
-    text = (raw_text or "").strip()
+    text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     text = _LEADING_BULLET_RE.sub("", text)
     text = _INLINE_TAG_LEAK_RE.sub("", text)
-    text = re.sub(r"\s{2,}", " ", text)
-    text = re.sub(r"\s+([.,;:!?])", r"\1", text)
-    text = text.strip()
+
+    cleaned_lines: List[str] = []
+    for idx, raw_line in enumerate(text.split("\n")):
+        line = re.sub(r"[ \t]{2,}", " ", raw_line).strip()
+        line = re.sub(r"[ \t]+([.,;:!?])", r"\1", line)
+        if not line:
+            continue
+        if idx > 0:
+            sub_m = _SUB_BULLET_LINE_RE.match(line)
+            if sub_m:
+                body = sub_m.group(1).strip()
+                if body:
+                    cleaned_lines.append(f"  ◦ {body}")
+                continue
+        cleaned_lines.append(line)
+
+    text = "\n".join(cleaned_lines).strip()
     if len(text) > MAX_ITEM_TEXT_CHARS:
         cut = text[: MAX_ITEM_TEXT_CHARS - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
         if len(cut) < MAX_ITEM_TEXT_CHARS // 2:
@@ -142,7 +157,13 @@ def _format_item_html(text: str) -> str:
     match = _LEADING_BOLD_PREFIX_RE.match(text)
     if match:
         prefix = html.escape(match.group(1).strip())
-        rest = html.escape(match.group(2).replace("**", "").strip())
+        raw_rest = match.group(2).replace("**", "")
+        if raw_rest.startswith("\n"):
+            rest_clean = raw_rest.rstrip()
+            if rest_clean:
+                return f"<b>{prefix}</b>{html.escape(rest_clean)}"
+            return f"<b>{prefix}</b>"
+        rest = html.escape(raw_rest.strip())
         if rest:
             return f"<b>{prefix}</b> {rest}"
         return f"<b>{prefix}</b>"
