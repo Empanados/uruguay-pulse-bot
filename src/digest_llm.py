@@ -1195,8 +1195,12 @@ class GeminiDigestClient:
         calls = 0
 
         async def _pace() -> None:
-            if inter_batch_delay_seconds > 0 and last_call_ts_ref is not None and last_call_ts_ref[0] > 0:
-                elapsed = time.monotonic() - last_call_ts_ref[0]
+            last_ts = max(
+                self._last_call_ts,
+                last_call_ts_ref[0] if last_call_ts_ref is not None else 0.0,
+            )
+            if inter_batch_delay_seconds > 0 and last_ts > 0:
+                elapsed = time.monotonic() - last_ts
                 wait = inter_batch_delay_seconds - elapsed
                 if wait > 0:
                     await asyncio.sleep(wait)
@@ -1218,14 +1222,20 @@ class GeminiDigestClient:
                 temperature=0.1,
                 max_output_tokens=8192,
             )
+            call_ts = time.monotonic()
+            self._last_call_ts = max(self._last_call_ts, call_ts)
             if last_call_ts_ref is not None:
-                last_call_ts_ref[0] = time.monotonic()
-            parsed, used_model, in_t, out_t = await self._call_with_fallback(
-                payload,
-                preferred_model=self.fallback_model or self.primary_model,
-                deprioritized_models=deprioritized_models,
-                is_map_stage=True,
-            )
+                last_call_ts_ref[0] = self._last_call_ts
+            try:
+                parsed, used_model, in_t, out_t = await self._call_with_fallback(
+                    payload,
+                    preferred_model=self.fallback_model or self.primary_model,
+                    deprioritized_models=deprioritized_models,
+                    is_map_stage=True,
+                )
+            finally:
+                if last_call_ts_ref is not None:
+                    last_call_ts_ref[0] = max(last_call_ts_ref[0], self._last_call_ts)
             models_used.append(used_model)
             total_in += in_t
             total_out += out_t
@@ -1272,14 +1282,20 @@ class GeminiDigestClient:
             temperature=0.15,
             max_output_tokens=8192,
         )
+        call_ts = time.monotonic()
+        self._last_call_ts = max(self._last_call_ts, call_ts)
         if last_call_ts_ref is not None:
-            last_call_ts_ref[0] = time.monotonic()
-        parsed_final, used_model, in_t, out_t = await self._call_with_fallback(
-            reduce_payload,
-            preferred_model=self.primary_model,
-            deprioritized_models=deprioritized_models,
-            is_map_stage=False,
-        )
+            last_call_ts_ref[0] = self._last_call_ts
+        try:
+            parsed_final, used_model, in_t, out_t = await self._call_with_fallback(
+                reduce_payload,
+                preferred_model=self.primary_model,
+                deprioritized_models=deprioritized_models,
+                is_map_stage=False,
+            )
+        finally:
+            if last_call_ts_ref is not None:
+                last_call_ts_ref[0] = max(last_call_ts_ref[0], self._last_call_ts)
         models_used.append(used_model)
         total_in += in_t
         total_out += out_t
@@ -1322,8 +1338,9 @@ class GeminiDigestClient:
                     await stage_callback(batch_idx + 1, len(batches))
                 except Exception:
                     pass
-            if batch_idx > 0 and inter_batch_delay_seconds > 0 and last_call_ts_ref[0] > 0:
-                elapsed = time.monotonic() - last_call_ts_ref[0]
+            last_ts = max(self._last_call_ts, last_call_ts_ref[0])
+            if batch_idx > 0 and inter_batch_delay_seconds > 0 and last_ts > 0:
+                elapsed = time.monotonic() - last_ts
                 wait = inter_batch_delay_seconds - elapsed
                 if wait > 0:
                     await asyncio.sleep(wait)
@@ -1337,7 +1354,8 @@ class GeminiDigestClient:
                     last_call_ts_ref=last_call_ts_ref,
                     deprioritized_models=deprioritized_models,
                 )
-                self._last_call_ts = last_call_ts_ref[0]
+                self._last_call_ts = max(self._last_call_ts, last_call_ts_ref[0])
+                last_call_ts_ref[0] = self._last_call_ts
                 result.raw_sources.extend(raw_list)
                 result.models_used.extend(used_models)
                 result.input_tokens += in_t
@@ -1363,14 +1381,18 @@ class GeminiDigestClient:
                 temperature=0.15,
                 max_output_tokens=16384,
             )
-            last_call_ts_ref[0] = time.monotonic()
-            self._last_call_ts = last_call_ts_ref[0]
-            parsed, used_model, in_t, out_t = await self._call_with_fallback(
-                payload,
-                preferred_model=self.primary_model,
-                deprioritized_models=deprioritized_models,
-                is_map_stage=True,
-            )
+            call_ts = time.monotonic()
+            self._last_call_ts = max(self._last_call_ts, call_ts)
+            last_call_ts_ref[0] = self._last_call_ts
+            try:
+                parsed, used_model, in_t, out_t = await self._call_with_fallback(
+                    payload,
+                    preferred_model=self.primary_model,
+                    deprioritized_models=deprioritized_models,
+                    is_map_stage=True,
+                )
+            finally:
+                last_call_ts_ref[0] = max(last_call_ts_ref[0], self._last_call_ts)
             result.models_used.append(used_model)
             result.input_tokens += in_t
             result.output_tokens += out_t

@@ -6445,11 +6445,8 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
                     return (
                         [
                             {
-                                "keep_indices": [0, 1],
-                                "category": "general",
-                                "text": "Объединённая новость про транспорт",
-                                "links": [x.get("link", "") for x in items if x.get("link")],
-                                "importance": 4,
+                                "item_ids": [str(x.get("id")) for x in items if x.get("id")],
+                                "merged_text": "Объединённая новость про транспорт",
                             }
                         ],
                         "gemini-3.5-flash-lite",
@@ -6521,6 +6518,157 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
             self.assertEqual(trigger_mock.await_count, 2)
 
         asyncio.run(_run_checks())
+
+    def test_html_safe_split_respects_max_len_with_nested_tags_and_entities(self) -> None:
+        nested = (
+            '<b><i><u><s><code><a href="https://example.com?a=1&b=2">'
+            + "длинное слово &amp; текст " * 12
+            + "</a></code></s></u></i></b>"
+        )
+        chunks = bot._split_text_for_telegram(nested, max_len=140, html_safe=True)
+        self.assertGreaterEqual(len(chunks), 2)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 140)
+            stack: list[tuple[str, str]] = []
+            bot._update_html_tag_stack(chunk, stack)
+            self.assertEqual(stack, [])
+
+    def test_generate_digest_preserves_post_fallback_last_call_ts_for_pacing(self) -> None:
+        from src.digest_llm import GeminiDigestClient
+        from src.digest_prep import IndexedMessage, PreparedSource
+
+        client = GeminiDigestClient(
+            api_key="test-key",
+            primary_model="gemini-4-hydrogen",
+            fallback_models=["gemini-3.5-flash-lite"],
+        )
+
+        # Две пачки (одна сверхкрупная + одна обычная), чтобы проверить _summarize_oversized_source_map_reduce и межбатчевую паузу
+        big_msg = IndexedMessage(
+            tag="M1",
+            msg_id=1,
+            chat_username="big_chat",
+            url="https://t.me/big_chat/1",
+            author="user",
+            date_str="2026-11-27 12:00",
+            unixtime=1795780800,
+            text="A" * 1000,
+        )
+        small_msg = IndexedMessage(
+            tag="M1",
+            msg_id=2,
+            chat_username="small_chat",
+            url="https://t.me/small_chat/2",
+            author="user",
+            date_str="2026-11-27 12:05",
+            unixtime=1795781100,
+            text="B" * 100,
+        )
+        src_big = PreparedSource(
+            username="big_chat",
+            title="Big Chat",
+            chat_type="public_chat",
+            is_channel=False,
+            total_new_messages=1,
+            kept_messages=1,
+            max_msg_id=1,
+            min_unixtime=1795780800,
+            max_unixtime=1795780800,
+            index_map={"M1": big_msg},
+            messages=[big_msg],
+            formatted_block="big",
+            estimated_tokens=90_000,
+        )
+        src_small = PreparedSource(
+            username="small_chat",
+            title="Small Chat",
+            chat_type="public_chat",
+            is_channel=False,
+            total_new_messages=1,
+            kept_messages=1,
+            max_msg_id=2,
+            min_unixtime=1795781100,
+            max_unixtime=1795781100,
+            index_map={"M1": small_msg},
+            messages=[small_msg],
+            formatted_block="small",
+            estimated_tokens=100,
+        )
+
+        sleep_calls: list[float] = []
+        clock = [100.0]
+
+        async def fake_post(model: str, payload: dict, *, timeout_override=None):
+            # Симулируем, что реальный HTTP-вызов с фоллбэком занял 20с и обновил _last_call_ts на отметке 120.0
+            if clock[0] < 120.0:
+                clock[0] = 120.0
+                client._last_call_ts = 120.0
+            else:
+                client._last_call_ts = clock[0]
+            if "facts" in json.dumps(payload):
+                body = json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps({"facts": [{"text": "Факт", "source_ids": ["M1"]}]})}]}}]})
+            else:
+                src_key = "big_chat" if "big_chat" in json.dumps(payload) else "small_chat"
+                body = json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps({"sources": [{"source_key": src_key, "items": []}]})}]}}]})
+            clock[0] += 5.0
+            return 200, body, None
+
+        async def fake_sleep(sec: float) -> None:
+            sleep_calls.append(sec)
+            clock[0] += sec
+
+        with (
+            patch.object(client, "_post_generate_content", side_effect=fake_post),
+            patch("src.digest_llm.time.monotonic", side_effect=lambda: clock[0]),
+            patch("src.digest_llm.asyncio.sleep", side_effect=fake_sleep),
+        ):
+            asyncio.run(
+                client.generate_digest(
+                    [src_big, src_small],
+                    inter_batch_delay_seconds=13.0,
+                )
+            )
+
+        self.assertGreaterEqual(client._last_call_ts, 120.0)
+        # После реального вызова в t=120 и 5с задержки до t=125 пауза должна быть ровно 8с (а не 0с от старого t=100)
+        self.assertTrue(any(abs(s - 8.0) < 0.01 for s in sleep_calls), f"Unexpected sleeps: {sleep_calls}")
+
+    def test_fsm_digest_instructions_rejects_binary_mime_without_filename(self) -> None:
+        from unittest.mock import AsyncMock
+        from src.digest_store import DigestStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds = DigestStore(root / "digest.json")
+            ds.update(custom_instructions="исходные")
+
+            fake_bot = SimpleNamespace(
+                download=AsyncMock(),
+                send_message=AsyncMock(return_value=SimpleNamespace(message_id=1)),
+            )
+            fake_msg = SimpleNamespace(
+                from_user=SimpleNamespace(id=111),
+                chat=SimpleNamespace(id=111),
+                bot=fake_bot,
+                text=None,
+                document=SimpleNamespace(
+                    file_id="doc-pdf",
+                    file_name="",
+                    mime_type="application/pdf",
+                    file_size=128,
+                ),
+            )
+            fake_state = SimpleNamespace(clear=AsyncMock())
+
+            with (
+                patch.object(bot, "digest_store", ds),
+                patch.object(bot, "is_user_allowed", return_value=True),
+            ):
+                asyncio.run(bot.fsm_digest_instructions(fake_msg, fake_state))
+
+            fake_bot.download.assert_not_called()
+            self.assertEqual(ds.load().custom_instructions, "исходные")
+            fake_state.clear.assert_not_called()
 
 
 if __name__ == "__main__":

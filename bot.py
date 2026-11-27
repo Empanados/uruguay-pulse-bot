@@ -377,6 +377,23 @@ def _reopen_html_tags(stack: List[Tuple[str, str]]) -> str:
     return "".join(full_open for _, full_open in stack)
 
 
+def _safe_html_cut_index(raw_line: str, start: int, max_cut: int) -> int:
+    """Выбирает границу разреза строки не больше max_cut, не разрывая HTML-теги и &-сущности."""
+    cut = min(len(raw_line), max_cut)
+    if cut >= len(raw_line) or cut <= start:
+        return cut
+    last_lt = raw_line.rfind("<", start, cut)
+    last_gt = raw_line.rfind(">", start, cut)
+    if last_lt > last_gt and last_lt > start:
+        return last_lt
+    if last_lt <= last_gt:
+        last_amp = raw_line.rfind("&", start, cut)
+        last_semi = raw_line.rfind(";", start, cut)
+        if last_amp > last_semi and last_amp > start and cut - last_amp <= 12:
+            return last_amp
+    return cut
+
+
 def _split_text_for_telegram(
     text: str,
     max_len: int = 3900,
@@ -435,58 +452,55 @@ def _split_text_for_telegram(
         current_lines = []
         cur_len = 0
 
+    def _emit_long_html_line(raw_line: str) -> None:
+        nonlocal open_stack, working_stack
+        start = 0
+        while start < len(raw_line):
+            prefix = _reopen_html_tags(open_stack)
+            budget = max(1, max_len - len(prefix) - min(tag_reserve, max(0, max_len - len(prefix) - 1)))
+            cut = _safe_html_cut_index(raw_line, start, start + budget)
+            if cut <= start:
+                cut = min(len(raw_line), start + budget)
+            piece = raw_line[start:cut]
+            next_stack = list(working_stack)
+            _update_html_tag_stack(piece, next_stack)
+            suffix = _close_html_tags(next_stack)
+            # Если закрывающие теги превысили резерв — аккуратно поджимаем срез под точный max_len
+            while len(prefix) + len(piece) + len(suffix) > max_len and cut > start + 1:
+                overflow = len(prefix) + len(piece) + len(suffix) - max_len
+                target_cut = max(start + 1, cut - overflow)
+                cut = _safe_html_cut_index(raw_line, start, target_cut)
+                if cut >= len(piece) + start:
+                    cut = target_cut
+                piece = raw_line[start:cut]
+                next_stack = list(working_stack)
+                _update_html_tag_stack(piece, next_stack)
+                suffix = _close_html_tags(next_stack)
+            working_stack = next_stack
+            chunks.append(f"{prefix}{piece}{suffix}")
+            open_stack = list(working_stack)
+            start = cut
+
     for raw_line in text.splitlines():
         prefix_len = len(_reopen_html_tags(open_stack))
-        if prefix_len + len(raw_line) + tag_reserve > max_len:
-            _flush_current()
-            start = 0
-            while start < len(raw_line):
-                prefix = _reopen_html_tags(open_stack)
-                avail = max(1, max_len - len(prefix) - tag_reserve)
-                cut = min(len(raw_line), start + avail)
-                if cut < len(raw_line):
-                    last_lt = raw_line.rfind("<", start, cut)
-                    last_gt = raw_line.rfind(">", start, cut)
-                    if last_lt > last_gt and last_lt > start:
-                        cut = last_lt
-                    last_amp = raw_line.rfind("&", start, cut)
-                    last_semi = raw_line.rfind(";", start, cut)
-                    if last_amp > last_semi and last_amp > start and cut - last_amp <= 12:
-                        cut = last_amp
-                piece = raw_line[start:cut]
-                _update_html_tag_stack(piece, working_stack)
-                suffix = _close_html_tags(working_stack)
-                chunks.append(f"{prefix}{piece}{suffix}")
-                open_stack = list(working_stack)
-                start = cut
-            continue
-
         next_stack = list(working_stack)
         _update_html_tag_stack(raw_line, next_stack)
+        close_len = len(_close_html_tags(next_stack))
+
+        if prefix_len + len(raw_line) + close_len > max_len and not current_lines:
+            _emit_long_html_line(raw_line)
+            continue
+
         line_len = len(raw_line) + (1 if current_lines else 0)
-        projected_len = prefix_len + cur_len + line_len + len(_close_html_tags(next_stack))
+        projected_len = prefix_len + cur_len + line_len + close_len
         if current_lines and projected_len > max_len:
             _flush_current()
             prefix_len = len(_reopen_html_tags(open_stack))
             next_stack = list(working_stack)
             _update_html_tag_stack(raw_line, next_stack)
-            if prefix_len + len(raw_line) + len(_close_html_tags(next_stack)) > max_len:
-                # На случай длинной строки после обновления open_stack
-                start = 0
-                while start < len(raw_line):
-                    prefix = _reopen_html_tags(open_stack)
-                    avail = max(1, max_len - len(prefix) - tag_reserve)
-                    cut = min(len(raw_line), start + avail)
-                    if cut < len(raw_line):
-                        last_lt = raw_line.rfind("<", start, cut)
-                        last_gt = raw_line.rfind(">", start, cut)
-                        if last_lt > last_gt and last_lt > start:
-                            cut = last_lt
-                    piece = raw_line[start:cut]
-                    _update_html_tag_stack(piece, working_stack)
-                    chunks.append(f"{prefix}{piece}{_close_html_tags(working_stack)}")
-                    open_stack = list(working_stack)
-                    start = cut
+            close_len = len(_close_html_tags(next_stack))
+            if prefix_len + len(raw_line) + close_len > max_len:
+                _emit_long_html_line(raw_line)
                 continue
             current_lines = [raw_line]
             cur_len = len(raw_line)
@@ -4616,7 +4630,11 @@ async def fsm_digest_instructions(message: Message, state: FSMContext) -> None:
             return
         file_name = (getattr(doc, "file_name", None) or "").lower()
         mime_type = (getattr(doc, "mime_type", None) or "").lower()
-        if file_name and not file_name.endswith((".txt", ".md")) and not mime_type.startswith("text/"):
+        is_text_ext = file_name.endswith((".txt", ".md"))
+        is_text_mime = mime_type.startswith("text/")
+        if (file_name and not is_text_ext and not is_text_mime) or (
+            not file_name and mime_type and not is_text_mime
+        ):
             await send_safe_message(
                 message.bot,
                 message.chat.id,
