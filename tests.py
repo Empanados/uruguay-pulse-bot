@@ -6981,6 +6981,11 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
         self.assertIn("частных обменников", sys_prompt)
         self.assertIn("ультравыгодный или редкий вариант", sys_prompt)
         self.assertIn("отдаче б/у вещей", sys_prompt)
+        self.assertIn("отдают даром", sys_prompt)
+        self.assertIn("Городские декреты и правила про транспорт, такси/Uber, дороги, парковки и ЖКХ — это general (НЕ docs_laws)", sys_prompt)
+        self.assertIn("городские декреты и регулирование транспорта (такси/Uber", sys_prompt)
+        self.assertIn("разовую продажу личных б/у вещей с барахолок", sys_prompt)
+        self.assertIn("полностью отсеивай её, не включай ни в general, ни в services", sys_prompt)
         self.assertIn("регулярные кружки", sys_prompt)
 
         # 5. perform_digest_generation передаёт global_recent_items в generate_digest и запускает 2-й проход
