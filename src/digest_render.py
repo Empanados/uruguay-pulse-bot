@@ -1,11 +1,14 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import html
+import logging
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from src.digest_prep import PreparedSource
+
+logger = logging.getLogger(__name__)
 
 TELEGRAM_MAX_POST_LEN = 3950
 MAX_CITATIONS_PER_ITEM = 3
@@ -697,19 +700,38 @@ def render_digest_messages(
         by_category: Dict[str, List[Tuple[VerifiedSourceDigest, VerifiedItem]]] = {}
         for cat, src, item in ordered_all:
             by_category.setdefault(cat, []).append((src, item))
-        for cat_key, _, _ in DIGEST_CATEGORIES:
-            entries = by_category.get(cat_key)
-            if entries:
-                sec_hdr, sec_bullets = _render_category_block_lines(
-                    cat_key,
-                    entries,
-                    dedup_clusters=dedup_clusters,
-                    id_by_item_obj=id_by_item_obj,
-                    show_source_names=show_source_names,
-                )
-                if sec_bullets:
-                    raw_sections.append((sec_hdr, list(sec_bullets)))
-                    section_cats.append(cat_key)
+
+        def _build_topic_sections(clusters_seq: Optional[Sequence[Dict[str, Any]]]) -> None:
+            raw_sections.clear()
+            section_cats.clear()
+            for cat_key, _, _ in DIGEST_CATEGORIES:
+                entries = by_category.get(cat_key)
+                if entries:
+                    sec_hdr, sec_bullets = _render_category_block_lines(
+                        cat_key,
+                        entries,
+                        dedup_clusters=clusters_seq,
+                        id_by_item_obj=id_by_item_obj,
+                        show_source_names=show_source_names,
+                    )
+                    if sec_bullets:
+                        raw_sections.append((sec_hdr, list(sec_bullets)))
+                        section_cats.append(cat_key)
+
+        _build_topic_sections(dedup_clusters)
+        if (
+            not raw_sections
+            and dedup_clusters
+            and any(isinstance(c, dict) and c.get("drop") for c in dedup_clusters)
+        ):
+            logger.warning(
+                "Переагрессивный drop_ids обнулил все %d верифицированных пунктов; игнорируем drop_ids и сохраняем склейки.",
+                len(ordered_all),
+            )
+            safe_clusters = [
+                c for c in dedup_clusters if not (isinstance(c, dict) and c.get("drop"))
+            ]
+            _build_topic_sections(safe_clusters)
     else:
         for src in active_sources:
             sec_hdr, sec_bullets = _render_source_block_lines(src)

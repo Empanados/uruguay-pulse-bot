@@ -1372,6 +1372,23 @@ async def perform_digest_generation(
                 gen.input_tokens += d_in
                 gen.output_tokens += d_out
                 gen.api_calls += 1
+                if dedup_clusters:
+                    cluster_count = sum(
+                        1 for c in dedup_clusters if isinstance(c, dict) and not c.get("drop")
+                    )
+                    drop_count = sum(
+                        len(c.get("item_ids") or [])
+                        for c in dedup_clusters
+                        if isinstance(c, dict) and c.get("drop") and isinstance(c.get("item_ids"), list)
+                    )
+                    if cluster_count or drop_count:
+                        logger.info(
+                            "2-й проход (%s): на входе %d тезисов, склеек/сжатий=%d, удалено drop_ids=%d.",
+                            _dedup_model or "dedup",
+                            len(dedup_input),
+                            cluster_count,
+                            drop_count,
+                        )
             except Exception as dedup_exc:
                 logger.warning("Умная склейка дублей пропущена (%s) — использую локальный фоллбэк.", dedup_exc)
                 dedup_clusters = None

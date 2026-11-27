@@ -7141,6 +7141,89 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
             self.assertEqual(synced, 1)
             fake_tm.sync_chat.assert_awaited_once()
 
+    def test_render_digest_messages_ignores_drop_ids_when_all_sections_dropped(self) -> None:
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_render import build_dedup_prompt_items, render_digest_messages, verify_digest_sources
+
+        src1 = PreparedSource(
+            username="news_uy",
+            title="Новости",
+            chat_type="public_channel",
+            is_channel=True,
+            total_new_messages=2,
+            kept_messages=2,
+            max_msg_id=10,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 1, "news_uy", "https://t.me/news_uy/1", "A", "2026-11-23 12:00", 1_795_350_000, "m1"),
+                "M2": IndexedMessage("M2", 2, "news_uy", "https://t.me/news_uy/2", "A", "2026-11-23 12:05", 1_795_350_300, "m2"),
+            },
+        )
+        src2 = PreparedSource(
+            username="chat_uy",
+            title="Чат",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=1,
+            kept_messages=1,
+            max_msg_id=5,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 5, "chat_uy", "https://t.me/chat_uy/5", "B", "2026-11-23 12:10", 1_795_350_600, "m3"),
+            },
+        )
+        verified = verify_digest_sources(
+            [
+                {
+                    "source_key": "news_uy",
+                    "items": [
+                        {"text": "**Itaú:** обновил условия переводов.", "category": "finance", "source_ids": ["M1"]},
+                        {"text": "**Монтевидео:** открылась выставка.", "category": "events", "source_ids": ["M2"]},
+                    ],
+                },
+                {
+                    "source_key": "chat_uy",
+                    "items": [
+                        {"text": "В банке Itaú поменяли лимиты на переводы.", "category": "finance", "source_ids": ["M1"]},
+                    ],
+                },
+            ],
+            [src1, src2],
+        )
+        dedup_items = build_dedup_prompt_items(verified)
+        all_ids = [x["id"] for x in dedup_items]
+        finance_ids = [x["id"] for x in dedup_items if x["category"] == "finance"]
+
+        # 1. Все пункты всех рубрик в drop_ids -> срабатывает предохранитель: drop_ids игнорируется, склейка сохраняется
+        with self.assertLogs("src.digest_render", level="WARNING"):
+            rendered_all_dropped = render_digest_messages(
+                verified,
+                total_public_sources=2,
+                window_start_ts=1_795_340_000,
+                window_end_ts=1_795_368_800,
+                dedup_clusters=[
+                    {"item_ids": all_ids, "merged_text": "", "drop": True},
+                    {"item_ids": finance_ids, "merged_text": "**Itaú:** склеенное обновление лимитов и условий."},
+                ],
+            )
+        self.assertEqual(len(rendered_all_dropped), 1)
+        self.assertIn("склеенное обновление лимитов и условий", rendered_all_dropped[0])
+        self.assertIn("открылась выставка", rendered_all_dropped[0])
+
+        # 2. Удаление только одной рубрики из двух по-прежнему её убирает
+        rendered_one_dropped = render_digest_messages(
+            verified,
+            total_public_sources=2,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            dedup_clusters=[{"item_ids": finance_ids, "merged_text": "", "drop": True}],
+        )
+        self.assertEqual(len(rendered_one_dropped), 1)
+        self.assertNotIn("Деньги, банки и налоги", rendered_one_dropped[0])
+        self.assertIn("Афиша и встречи", rendered_one_dropped[0])
+
 
 if __name__ == "__main__":
     unittest.main()
