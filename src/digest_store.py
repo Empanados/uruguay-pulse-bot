@@ -13,8 +13,8 @@ from src.config import is_valid_gemini_model_id
 
 logger = logging.getLogger(__name__)
 
-MAX_RECENT_ITEMS_PER_SOURCE = 6
-MAX_GLOBAL_RECENT_ITEMS = 24
+MAX_RECENT_ITEMS_PER_SOURCE = 10
+MAX_GLOBAL_RECENT_ITEMS = 80
 MAX_CUSTOM_INSTRUCTIONS_LEN = 20000
 DEFAULT_DIGEST_MAX_MESSAGES = 2
 MIN_DIGEST_MAX_MESSAGES = 1
@@ -79,6 +79,7 @@ class DigestSettings:
     target_channel_title: Optional[str] = None
     filter_ads: bool = True
     auto_react: bool = True
+    show_source_names: bool = False
     reaction_cursor: int = 0
     max_messages: int = DEFAULT_DIGEST_MAX_MESSAGES
     custom_instructions: str = ""
@@ -194,6 +195,7 @@ class DigestSettings:
             target_channel_title=str(self.target_channel_title or "").strip() or None,
             filter_ads=bool(self.filter_ads),
             auto_react=bool(self.auto_react),
+            show_source_names=bool(self.show_source_names),
             reaction_cursor=max(0, _safe_int(self.reaction_cursor, 0)) % len(DIGEST_AUTO_REACTIONS),
             max_messages=clean_max_messages,
             custom_instructions=instructions,
@@ -221,6 +223,7 @@ def _clone_settings(settings: DigestSettings) -> DigestSettings:
         target_channel_title=data["target_channel_title"],
         filter_ads=bool(data["filter_ads"]),
         auto_react=bool(data.get("auto_react", True)),
+        show_source_names=bool(data.get("show_source_names", False)),
         reaction_cursor=int(data.get("reaction_cursor", 0)),
         max_messages=int(data.get("max_messages", DEFAULT_DIGEST_MAX_MESSAGES)),
         custom_instructions=str(data["custom_instructions"]),
@@ -297,6 +300,7 @@ class DigestStore:
                 target_channel_title=raw.get("target_channel_title"),
                 filter_ads=bool(raw.get("filter_ads", True)),
                 auto_react=bool(raw.get("auto_react", True)),
+                show_source_names=bool(raw.get("show_source_names", False)),
                 reaction_cursor=_safe_int(raw.get("reaction_cursor"), 0),
                 max_messages=_safe_int(raw.get("max_messages"), DEFAULT_DIGEST_MAX_MESSAGES),
                 custom_instructions=str(raw.get("custom_instructions") or ""),
@@ -385,6 +389,7 @@ class DigestStore:
         enabled: Optional[bool] = None,
         filter_ads: Optional[bool] = None,
         auto_react: Optional[bool] = None,
+        show_source_names: Optional[bool] = None,
         max_messages: Optional[int] = None,
         custom_instructions: Optional[str] = None,
     ) -> DigestSettings:
@@ -398,6 +403,8 @@ class DigestStore:
                 current.filter_ads = bool(filter_ads)
             if auto_react is not None:
                 current.auto_react = bool(auto_react)
+            if show_source_names is not None:
+                current.show_source_names = bool(show_source_names)
             if max_messages is not None:
                 current.max_messages = max(
                     MIN_DIGEST_MAX_MESSAGES,

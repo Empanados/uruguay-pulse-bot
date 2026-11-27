@@ -1333,6 +1333,7 @@ async def perform_digest_generation(
             prepared.sources,
             custom_instructions=dcfg.custom_instructions,
             max_messages=dcfg.max_messages,
+            global_recent_items=dcfg.global_recent_items,
             inter_batch_delay_seconds=inter_delay,
             stage_callback=_on_batch_stage,
         )
@@ -1352,7 +1353,7 @@ async def perform_digest_generation(
             or len(dedup_input) > safe_max_msgs * 10
         )
         needs_second_pass = len(dedup_input) >= 2 and (
-            has_cross_source_same_cat or volume_overflow
+            has_cross_source_same_cat or volume_overflow or bool(dcfg.global_recent_items)
         )
         if needs_second_pass:
             if stage_callback is not None:
@@ -1427,6 +1428,7 @@ async def perform_digest_generation(
         dry_run=dry_run,
         max_messages=dcfg.max_messages,
         dedup_clusters=dedup_clusters,
+        show_source_names=dcfg.show_source_names,
     )
 
     if not rendered_parts:
@@ -4372,6 +4374,21 @@ async def cb_digest_toggle_reactions(callback: CallbackQuery) -> None:
     if callback.message:
         await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
     await callback.answer("Автореакции на посты включены" if updated.auto_react else "Автореакции на посты выключены")
+
+
+@router.callback_query(F.data == "digest:toggle_source_names")
+async def cb_digest_toggle_source_names(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await _safe_callback_answer(callback, "Нет доступа", show_alert=True)
+        return
+    current = digest_store.load()
+    updated = digest_store.update(show_source_names=not current.show_source_names)
+    if callback.message:
+        await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await _safe_callback_answer(
+        callback,
+        "Названия чатов в ссылках включены" if updated.show_source_names else "Названия чатов в ссылках скрыты",
+    )
 
 
 @router.callback_query(F.data == "digest:cycle_max_msg")

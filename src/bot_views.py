@@ -736,6 +736,7 @@ def build_digest_panel_view(
     status_line = "🟢 <b>Включён</b> (публикуется автоматически после плановой выгрузки)" if dcfg.enabled else "⏸ <b>Выключен</b>"
     sched_line = html.escape(format_schedule_line(scfg))
     ads_line = "включён" if dcfg.filter_ads else "выключен"
+    source_names_line = "показывать" if dcfg.show_source_names else "скрыты (только [1])"
     next_reaction_emoji = format_digest_reaction_display(
         DIGEST_AUTO_REACTIONS[dcfg.reaction_cursor % len(DIGEST_AUTO_REACTIONS)]
     )
@@ -756,6 +757,7 @@ def build_digest_panel_view(
         f"• Публичных источников: <b>{len(public_sources)}</b>",
         f"• Лимит объёма сводки: <b>до {dcfg.max_messages} сообщ.</b> <i>(~{dcfg.max_messages * 3600:,} симв.)</i>".replace(",", " "),
         f"• Фильтр рекламы: <b>{ads_line}</b>",
+        f"• Названия чатов: <b>{source_names_line}</b>",
         f"• Реакции на посты: <b>{reactions_line}</b>",
     ]
     if dcfg.custom_instructions:
@@ -829,6 +831,14 @@ def build_digest_panel_view(
                 callback_data="digest:toggle_reactions",
             ),
             InlineKeyboardButton(text="✏️ Инструкции", callback_data="digest:set_instructions"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"🏷 Названия чатов: {'вкл' if dcfg.show_source_names else 'выкл'}",
+                callback_data="digest:toggle_source_names",
+            ),
         ]
     )
     if not scfg.enabled:

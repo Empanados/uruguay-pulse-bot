@@ -2975,7 +2975,7 @@ class DigestChannelTests(unittest.TestCase):
         self.assertEqual(verified[0].items[0].citations, [(101, "https://t.me/chan_a/101")])
         self.assertNotIn("[M1]", verified[0].items[0].text)
 
-        # Проверка HTML-рендера и безопасного разбиения по границам каналов
+        # Проверка HTML-рендера (по умолчанию без названий чатов) и безопасного разбиения по границам каналов
         parts = render_digest_messages(
             verified,
             total_public_sources=3,
@@ -2991,19 +2991,32 @@ class DigestChannelTests(unittest.TestCase):
         self.assertIn("Сводка за ", joined)
         self.assertNotIn("Пульс Уругвая · Сводки", joined)
         self.assertNotIn("в остальных без значимых обновлений", joined)
-        self.assertIn("Канал A &lt;Новости&gt;", joined)
+        self.assertNotIn("Канал A &lt;Новости&gt;", joined)
+        self.assertNotIn(" — ", joined)
         self.assertIn("&lt;5%&gt;", joined)
         self.assertIn("<b>Экономика:</b>", joined)
         self.assertIn('href="https://t.me/chan_a/101"', joined)
         self.assertIn('href="https://t.me/chat_b/501"', joined)
-        self.assertIn("Банки, переводы и налоги", joined)
-        self.assertIn("Другое важное", joined)
+        self.assertIn("Деньги, банки и налоги", joined)
+        self.assertIn("Жизнь и опыт в Уругвае", joined)
         self.assertNotIn("Выдуманная новость", joined)
         self.assertNotIn("Несуществующий канал", joined)
         # Блок finance (chat_b) и блок general (chan_a) оказались в разных частях без разрыва внутри блока
         part_with_chat_b = next(i for i, p in enumerate(parts) if "chat_b" in p)
         part_with_chan_a = next(i for i, p in enumerate(parts) if "chan_a" in p)
         self.assertNotEqual(part_with_chat_b, part_with_chan_a)
+
+        # При show_source_names=True названия источников безопасно экранируются и выводятся
+        parts_named = render_digest_messages(
+            verified,
+            total_public_sources=3,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            timezone_name="America/Montevideo",
+            max_len=700,
+            show_source_names=True,
+        )
+        self.assertIn("Канал A &lt;Новости&gt;", "\n".join(parts_named))
 
     def test_safe_prune_and_unified_batch_sync_publishes_digest_and_dry_run(self) -> None:
         from src.chat_downloader import load_chat_archive, save_chat_archive_atomic
@@ -3777,7 +3790,8 @@ class DigestChannelTests(unittest.TestCase):
         for p in posts:
             self.assertLessEqual(len(p), 1400)
         # Первый пост обязан содержать контент, а не только заголовок-сироту
-        self.assertIn("Уругвай Чат", posts[0])
+        self.assertIn("Новость 1:", posts[0])
+        self.assertIn("https://t.me/uruguays/101", posts[0])
 
     def test_path_traversal_and_header_regex_fixes(self) -> None:
         from src.chat_downloader import read_chat_archive_header, sync_single_chat
@@ -4014,8 +4028,8 @@ class DigestChannelTests(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         out = posts[0]
         # Все три рубрики на месте и в правильном порядке
-        idx_fin = out.index("🏦 <b>Банки, переводы и налоги</b>")
-        idx_evt = out.index("📅 <b>Предстоящие мероприятия</b>")
+        idx_fin = out.index("🏦 <b>Деньги, банки и налоги</b>")
+        idx_evt = out.index("📅 <b>Афиша и встречи</b>")
         idx_srv = out.index("🛠 <b>Услуги</b>")
         self.assertLess(idx_fin, idx_evt)
         self.assertLess(idx_evt, idx_srv)
@@ -4103,14 +4117,29 @@ class DigestChannelTests(unittest.TestCase):
             window_end_ts=1_795_368_800,
         )
         self.assertEqual(len(ev_posts), 1)
-        expected_block = (
+        expected_compact = (
+            "• <b>Афиша на 27–29 ноября:</b>\n"
+            "  ◦ Пунта-дель-Эсте: пикник на террасе (пт, 16:00)\n"
+            "  ◦ Монтевидео: вечеринка в стиле Гарри Поттера (вс, 14:00, 1 200 песо) "
+            '<a href="https://t.me/diaspora_uy/9">[1]</a> <a href="https://t.me/diaspora_uy/10">[2]</a>'
+        )
+        self.assertIn(expected_compact, ev_posts[0])
+
+        ev_posts_named = render_digest_messages(
+            ver_events,
+            total_public_sources=1,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            show_source_names=True,
+        )
+        expected_named = (
             "• <b>Афиша на 27–29 ноября:</b>\n"
             "  ◦ Пунта-дель-Эсте: пикник на террасе (пт, 16:00)\n"
             "  ◦ Монтевидео: вечеринка в стиле Гарри Поттера (вс, 14:00, 1 200 песо) — "
             "<i>УРУГВАЙ 🇺🇾 Диаспора</i> "
             '<a href="https://t.me/diaspora_uy/9">[1]</a> <a href="https://t.me/diaspora_uy/10">[2]</a>'
         )
-        self.assertIn(expected_block, ev_posts[0])
+        self.assertIn(expected_named, ev_posts_named[0])
 
     def test_smart_cross_source_deduplication_llm_and_lexical_fallback(self) -> None:
         from src.digest_llm import GeminiDigestClient
@@ -4645,7 +4674,7 @@ class DigestChannelTests(unittest.TestCase):
         ]
         many_docs = [
             {"text": f"Новость про документы номер {i} с деталями ({'y' * 140}).", "category": "docs_laws", "source_ids": [f"M{(i % 5) + 1}"]}
-            for i in range(1, 5)
+            for i in range(1, 4)
         ]
         raw_overflow = [
             {"source_key": "fin_uy", "items": many_finance},
@@ -5804,7 +5833,7 @@ class TestEventsPriority(unittest.TestCase):
         self.assertNotIn("Обсуждение очередей 3", body)
         self.assertNotIn("Обсуждение погоды 2", body)
         self.assertNotIn("Обсуждение пробок 1", body)
-        self.assertNotIn("Другое важное", body)
+        self.assertNotIn("Жизнь и опыт в Уругвае", body)
 
 
 class TestDigestAutoReactions(unittest.TestCase):
@@ -6669,6 +6698,391 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
             fake_bot.download.assert_not_called()
             self.assertEqual(ds.load().custom_instructions, "исходные")
             fake_state.clear.assert_not_called()
+
+    def test_compact_source_links_cap_and_panel_toggle(self) -> None:
+        from unittest.mock import AsyncMock
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_render import MAX_CITATIONS_PER_ITEM, render_digest_messages, verify_digest_sources
+        from src.digest_store import DigestStore
+        from src.scheduler import ScheduleStore
+
+        self.assertEqual(MAX_CITATIONS_PER_ITEM, 3)
+
+        # 1. Ограничение до 3 ссылок как для одного источника, так и при склейке нескольких источников
+        def _make_src(uname: str, title: str, base_id: int) -> PreparedSource:
+            return PreparedSource(
+                username=uname,
+                title=title,
+                chat_type="public_supergroup",
+                is_channel=False,
+                total_new_messages=5,
+                kept_messages=5,
+                max_msg_id=base_id + 5,
+                min_unixtime=1_795_340_000,
+                max_unixtime=1_795_368_800,
+                index_map={
+                    f"M{i}": IndexedMessage(
+                        f"M{i}",
+                        base_id + i,
+                        uname,
+                        f"https://t.me/{uname}/{base_id + i}",
+                        "User",
+                        "2026-11-27 10:00",
+                        1_795_340_000,
+                        f"Msg {i}",
+                    )
+                    for i in range(1, 6)
+                },
+            )
+
+        s1 = _make_src("chat_one", "Очень длинное название чата номер один", 100)
+        s2 = _make_src("chat_two", "Очень длинное название чата номер два", 200)
+        raw_llm = [
+            {
+                "source_key": "chat_one",
+                "items": [
+                    {
+                        "text": "В чатах обсуждают новые правила подачи документов в DNM.",
+                        "category": "docs_laws",
+                        "source_ids": ["M1", "M2", "M3", "M4", "M5"],
+                    }
+                ],
+            },
+            {
+                "source_key": "chat_two",
+                "items": [
+                    {
+                        "text": "В чатах обсуждают новые правила подачи документов в DNM.",
+                        "category": "docs_laws",
+                        "source_ids": ["M1", "M2", "M3"],
+                    }
+                ],
+            },
+        ]
+        verified = verify_digest_sources(raw_llm, [s1, s2])
+        self.assertEqual(len(verified[0].items[0].citations), 3)
+        self.assertEqual(len(verified[1].items[0].citations), 3)
+
+        # Склеенный пункт тоже получает не более 3 ссылок, причём представлены оба источника
+        posts_compact = render_digest_messages(
+            verified,
+            total_public_sources=2,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+        )
+        self.assertEqual(len(posts_compact), 1)
+        out_compact = posts_compact[0]
+        self.assertNotIn("Очень длинное название", out_compact)
+        self.assertNotIn(" — ", out_compact)
+        links = re.findall(r'<a href="(https://t\.me/[^"]+)">\[(\d+)\]</a>', out_compact)
+        self.assertEqual(len(links), 3)
+        self.assertEqual([int(num) for _, num in links], [1, 2, 3])
+        self.assertTrue(any("chat_one" in url for url, _ in links))
+        self.assertTrue(any("chat_two" in url for url, _ in links))
+
+        # При show_source_names=True названия возвращаются, но лимит 3 ссылки всё равно действует
+        posts_named = render_digest_messages(
+            verified,
+            total_public_sources=2,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            show_source_names=True,
+        )
+        out_named = posts_named[0]
+        self.assertIn("<i>Очень длинное название чата номер один</i>", out_named)
+        self.assertIn("<i>Очень длинное название чата номер два</i>", out_named)
+        self.assertEqual(len(re.findall(r'<a href="https://t\.me/[^"]+">\[\d+\]</a>', out_named)), 3)
+
+        # 2. Персистентность настройки show_source_names и тумблер в /digest
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            storage = root / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="123456:TESTTOKEN",
+                ALLOWED_USER_IDS=[111],
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=root / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule.json",
+                DIGEST_CONFIG_PATH=storage / "digest_settings.json",
+            )
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+            ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
+            ss = ScheduleStore(cfg_local.SCHEDULE_CONFIG_PATH)
+            cs = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+
+            self.assertFalse(ds.load().show_source_names)
+            panel_text, panel_kb = bot.build_digest_panel_view(ds.load(), ss.load(), cs.list_chats(), bot_cfg=cfg_local)
+            self.assertIn("Названия чатов: <b>скрыты (только [1])</b>", panel_text)
+            flat_btns = {btn.callback_data: btn.text for row in panel_kb.inline_keyboard for btn in row}
+            self.assertEqual(flat_btns.get("digest:toggle_source_names"), "🏷 Названия чатов: выкл")
+
+            shown_panels: list[str] = []
+
+            async def _fake_show(_b, _cid, edit_target=None):
+                txt, _ = bot.build_digest_panel_view(ds.load(), ss.load(), cs.list_chats(), bot_cfg=cfg_local)
+                shown_panels.append(txt)
+
+            fake_cb = SimpleNamespace(
+                from_user=SimpleNamespace(id=111),
+                message=SimpleNamespace(bot=object(), chat=SimpleNamespace(id=111)),
+                answer=AsyncMock(),
+            )
+            with (
+                patch.object(bot, "digest_store", ds),
+                patch.object(bot, "is_user_allowed", return_value=True),
+                patch.object(bot, "_show_digest_panel", AsyncMock(side_effect=_fake_show)),
+            ):
+                asyncio.run(bot.cb_digest_toggle_source_names(fake_cb))
+                self.assertTrue(ds.load().show_source_names)
+                self.assertIn("Названия чатов: <b>показывать</b>", shown_panels[-1])
+                fake_cb.answer.assert_awaited_with(text="Названия чатов в ссылках включены", show_alert=False)
+
+                asyncio.run(bot.cb_digest_toggle_source_names(fake_cb))
+                self.assertFalse(ds.load().show_source_names)
+                self.assertIn("Названия чатов: <b>скрыты (только [1])</b>", shown_panels[-1])
+                fake_cb.answer.assert_awaited_with(text="Названия чатов в ссылках скрыты", show_alert=False)
+
+    def test_new_categories_prompt_recent_memory_and_empty_drop_category(self) -> None:
+        from unittest.mock import AsyncMock
+        from src.config import BotConfig
+        from src.digest_llm import DigestGenerationResult, GeminiDigestClient, build_digest_system_instruction
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_render import (
+            DIGEST_CATEGORIES,
+            MAX_ITEMS_PER_SOURCE,
+            _strip_redundant_category_prefix,
+            build_dedup_prompt_items,
+            render_digest_messages,
+            verify_digest_sources,
+        )
+        from src.digest_store import MAX_GLOBAL_RECENT_ITEMS, MAX_RECENT_ITEMS_PER_SOURCE, DigestStore
+        from src.scheduler import ScheduleStore
+        from src.chat_store import ChatListStore
+
+        # 1. Новый порядок и заголовки рубрик + MAX_ITEMS_PER_SOURCE = 4
+        self.assertEqual(MAX_ITEMS_PER_SOURCE, 4)
+        self.assertEqual(
+            DIGEST_CATEGORIES,
+            (
+                ("docs_laws", "🛂", "Документы, визы и перелёты"),
+                ("finance", "🏦", "Деньги, банки и налоги"),
+                ("housing", "🏠", "Жильё и рынок"),
+                ("general", "💬", "Жизнь и опыт в Уругвае"),
+                ("events", "📅", "Афиша и встречи"),
+                ("services", "🛠", "Услуги"),
+            ),
+        )
+        for sample, expected in (
+            ("**Документы, визы и перелёты:** Ввели новые правила.", "Ввели новые правила."),
+            ("Деньги, банки и налоги: курс вырос.", "Курс вырос."),
+            ("**Жильё и рынок:** Аренда в Поситос.", "Аренда в Поситос."),
+            ("Жизнь и опыт в Уругвае: транспорт ходит реже.", "Транспорт ходит реже."),
+            ("**Афиша и встречи:** Джаз в пятницу.", "Джаз в пятницу."),
+            ("Услуги: мастер по ремонту.", "Мастер по ремонту."),
+        ):
+            self.assertEqual(_strip_redundant_category_prefix(sample), expected)
+
+        # 2. Полное опустошение рубрики через drop_ids: рубрика должна исчезнуть из вывода
+        src = PreparedSource(
+            username="news_uy",
+            title="Новости",
+            chat_type="public_channel",
+            is_channel=True,
+            total_new_messages=2,
+            kept_messages=2,
+            max_msg_id=10,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 1, "news_uy", "https://t.me/news_uy/1", "A", "2026-11-23 12:00", 1_795_350_000, "m1"),
+                "M2": IndexedMessage("M2", 2, "news_uy", "https://t.me/news_uy/2", "A", "2026-11-23 12:05", 1_795_350_300, "m2"),
+            },
+        )
+        verified = verify_digest_sources(
+            [
+                {
+                    "source_key": "news_uy",
+                    "items": [
+                        {"text": "**Повтор:** старая новость про жильё.", "category": "housing", "source_ids": ["M1"]},
+                        {"text": "**Itaú:** обновлены тарифы на переводы.", "category": "finance", "source_ids": ["M2"]},
+                    ],
+                }
+            ],
+            [src],
+        )
+        dedup_items = build_dedup_prompt_items(verified)
+        housing_ids = [x["id"] for x in dedup_items if x["category"] == "housing"]
+        rendered = render_digest_messages(
+            verified,
+            total_public_sources=1,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            dedup_clusters=[{"item_ids": housing_ids, "merged_text": "", "drop": True}],
+        )
+        self.assertEqual(len(rendered), 1)
+        self.assertNotIn("Жильё и рынок", rendered[0])
+        self.assertNotIn("старая новость про жильё", rendered[0])
+        self.assertIn("Деньги, банки и налоги", rendered[0])
+
+        # 3. Увеличенные лимиты памяти и передача global_recent_items в generate_digest / deduplicate_items
+        self.assertEqual(MAX_GLOBAL_RECENT_ITEMS, 80)
+        self.assertEqual(MAX_RECENT_ITEMS_PER_SOURCE, 10)
+
+        captured_gen_prompts: list[str] = []
+        captured_dedup_prompts: list[str] = []
+
+        async def fake_request(model: str, payload: dict) -> tuple[int, str]:
+            txt = payload["contents"][0]["parts"][0]["text"]
+            if "Найди и объедини дубли" in txt:
+                captured_dedup_prompts.append(txt)
+                body = '{"clusters": [], "drop_ids": []}'
+            else:
+                captured_gen_prompts.append(txt)
+                body = '{"sources": [{"source_key": "news_uy", "items": []}]}'
+            return 200, json.dumps(
+                {
+                    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": body}]}}],
+                    "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 10},
+                }
+            )
+
+        client = GeminiDigestClient("fake-key", max_retries=0, request_fn=fake_request)
+        recent_50 = [f"Тема {i}" for i in range(1, 51)]
+        asyncio.run(client.generate_digest([src], global_recent_items=recent_50))
+        self.assertEqual(len(captured_gen_prompts), 1)
+        self.assertIn("Тема 50", captured_gen_prompts[0])
+        self.assertIn("Тема 26", captured_gen_prompts[0])
+        self.assertNotIn("Тема 25\n", captured_gen_prompts[0])
+
+        asyncio.run(
+            client.deduplicate_items(
+                [
+                    {"id": "I1", "category": "finance", "source_key": "news_uy", "text": "Новость 1"},
+                    {"id": "I2", "category": "general", "source_key": "news_uy", "text": "Новость 2"},
+                ],
+                global_recent_items=recent_50,
+            )
+        )
+        self.assertEqual(len(captured_dedup_prompts), 1)
+        self.assertIn("Тема 50", captured_dedup_prompts[0])
+        self.assertIn("Тема 11", captured_dedup_prompts[0])
+        self.assertNotIn("Тема 10\n", captured_dedup_prompts[0])
+
+        # 4. Ключевые правила нового системного промпта
+        sys_prompt = build_digest_system_instruction()
+        self.assertIn("до 4 пунктов на активный источник", sys_prompt)
+        self.assertIn("частных обменников", sys_prompt)
+        self.assertIn("ультравыгодный или редкий вариант", sys_prompt)
+        self.assertIn("отдаче б/у вещей", sys_prompt)
+        self.assertIn("регулярные кружки", sys_prompt)
+
+        # 5. perform_digest_generation передаёт global_recent_items в generate_digest и запускает 2-й проход
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="123456:TESTTOKEN",
+                ALLOWED_USER_IDS=[111],
+                GEMINI_API_KEY="k",
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=root / "seed.txt",
+                CHATS_LIST_PATH=storage / "chats.json",
+                CHATS_ARCHIVE_DIR=root / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule.json",
+                DIGEST_CONFIG_PATH=storage / "digest_settings.json",
+            )
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+            cs = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            cs.add_chat("@news_uy")
+            now_dt = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc)
+            recent_ts = int(now_dt.timestamp()) - 300
+            (cfg_local.CHATS_ARCHIVE_DIR / "news_uy.json").write_text(
+                json.dumps(
+                    {
+                        "name": "Новости",
+                        "username": "news_uy",
+                        "messages": [
+                            {"id": 1, "date_unixtime": str(recent_ts), "from": "Новости", "text": "Новость 1 про банки в Уругвае"},
+                            {"id": 2, "date_unixtime": str(recent_ts + 10), "from": "Новости", "text": "Новость 2 про документы в Уругвае"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
+            ds.set_target_channel(-100999111, title="Дайджест", username="digest_uy")
+            ds.update(enabled=True)
+            ds.commit_digest_run(
+                new_cursors={},
+                new_recent_items={"news_uy": ["Прошлая тема"]},
+                status="ok",
+                summary="ok",
+            )
+            ss = ScheduleStore(cfg_local.SCHEDULE_CONFIG_PATH)
+
+            seen_gen_recent: list[object] = []
+            dedup_called = False
+
+            class SpyLlm:
+                primary_model = "gemini-4-hydrogen"
+                fallback_model = "gemini-3.5-flash-lite"
+                used_primary_key = True
+                used_fallback_key = False
+
+                def has_api_key(self) -> bool:
+                    return True
+
+                async def generate_digest(self, sources, **kwargs):
+                    seen_gen_recent.append(kwargs.get("global_recent_items"))
+                    return DigestGenerationResult(
+                        raw_sources=[
+                            {
+                                "source_key": "news_uy",
+                                "items": [
+                                    {"category": "finance", "text": "**Банки:** новость 1.", "source_ids": ["M1"]},
+                                    {"category": "docs_laws", "text": "**Документы:** новость 2.", "source_ids": ["M2"]},
+                                ],
+                            }
+                        ],
+                        input_tokens=40,
+                        output_tokens=20,
+                        api_calls=1,
+                        models_used=["gemini-4-hydrogen"],
+                    )
+
+                async def deduplicate_items(self, items, **kwargs):
+                    nonlocal dedup_called
+                    dedup_called = True
+                    return [], "gemini-3.5-flash-lite", 10, 5
+
+            fake_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=100)))
+            outcome = asyncio.run(
+                bot.perform_digest_generation(
+                    fake_bot,
+                    active_chat_store=cs,
+                    active_digest_store=ds,
+                    active_schedule_store=ss,
+                    active_cfg=cfg_local,
+                    active_llm_client=SpyLlm(),
+                    now_utc=now_dt,
+                )
+            )
+            self.assertEqual(outcome.status, "ok")
+            self.assertEqual(seen_gen_recent, [["Прошлая тема"]])
+            self.assertTrue(dedup_called)
 
 
 if __name__ == "__main__":

@@ -8,35 +8,36 @@ from zoneinfo import ZoneInfo
 from src.digest_prep import PreparedSource
 
 TELEGRAM_MAX_POST_LEN = 3950
-MAX_CITATIONS_PER_ITEM = 4
-MAX_ITEMS_PER_SOURCE = 6
+MAX_CITATIONS_PER_ITEM = 3
+MAX_ITEMS_PER_SOURCE = 4
 MAX_ITEM_TEXT_CHARS = 1000
 
 DIGEST_CATEGORIES: Tuple[Tuple[str, str, str], ...] = (
-    ("finance", "🏦", "Банки, переводы и налоги"),
-    ("docs_laws", "🛂", "Документы, легализация и законы"),
-    ("housing", "🏠", "Жильё и недвижимость"),
-    ("events", "📅", "Предстоящие мероприятия"),
+    ("docs_laws", "🛂", "Документы, визы и перелёты"),
+    ("finance", "🏦", "Деньги, банки и налоги"),
+    ("housing", "🏠", "Жильё и рынок"),
+    ("general", "💬", "Жизнь и опыт в Уругвае"),
+    ("events", "📅", "Афиша и встречи"),
     ("services", "🛠", "Услуги"),
-    ("general", "📌", "Другое важное"),
 )
 _CATEGORY_META: Dict[str, Tuple[str, str]] = {k: (emoji, title) for k, emoji, title in DIGEST_CATEGORIES}
 _CATEGORY_PREFIX_HINTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ("finance", ("банк", "перевод", "валют", "налог", "крипт", "финанс", "карт", "счёт", "счет", "курс")),
-    ("docs_laws", ("документ", "легализац", "внж", "пмж", "гражданств", "миграц", "закон", "седул", "виз", "паспорт")),
-    ("housing", ("жиль", "аренд", "недвижим", "квартир", "дом", "жкх", "ипотек")),
-    ("events", ("мероприят", "событ", "афиш", "встреч", "концерт", "фестивал", "мастер-класс", "клуб", "турнир")),
-    ("services", ("услуг", "мастер", "врач", "юрист", "переводчик", "доставк", "ремонт", "сервис")),
+    ("docs_laws", ("документ", "легализац", "внж", "пмж", "гражданств", "миграц", "закон", "седул", "виз", "паспорт", "перелёт", "перелет", "границ", "консульств", "штраф")),
+    ("finance", ("деньг", "денег", "банк", "перевод", "валют", "налог", "крипт", "финанс", "карт", "счёт", "счет", "курс", "dgi", "bps")),
+    ("housing", ("жиль", "аренд", "недвижим", "квартир", "дом", "жкх", "ипотек", "рынок", "рынк", "строительств", "участ")),
+    ("general", ("жизнь", "опыт", "медицин", "страховк", "транспорт", "безопасност", "школ", "быт", "адаптац")),
+    ("events", ("мероприят", "событ", "афиш", "встреч", "концерт", "фестивал", "мастер-класс", "клуб", "турнир", "кружок", "кружк", "спорт")),
+    ("services", ("услуг", "мастер", "врач", "юрист", "переводчик", "доставк", "ремонт", "сервис", "обменник", "окази")),
 )
 _SOURCE_FAMILY_SUFFIX_RE = re.compile(r"(?:_?chats?|_?channel|_?group|_?uy)$", re.IGNORECASE)
 _REDUNDANT_CATEGORY_PREFIX_RE = re.compile(
     r"^(?:\*\*\s*)?(?:"
-    r"банки(?:\s+и\s+переводы|\s*,\s*переводы\s+и\s+налоги)?|переводы|финансы|налоги"
-    r"|документы(?:\s+и\s+законы|\s*,\s*легализация\s+и\s+законы)?|легализация(?:\s+и\s+документы)?|законы|миграция"
-    r"|жиль[её](?:\s+и\s+недвижимость)?|недвижимость|аренда"
-    r"|(?:предстоящие\s+)?(?:мероприятия|события)|мероприятие|событие|афиша"
+    r"(?:деньги\s*,\s*)?банки(?:\s+и\s+(?:переводы|налоги)|\s*,\s*переводы\s+и\s+налоги|\s+и\s+налоги)?|деньги\s*,\s*банки\s+и\s+налоги|переводы|финансы|налоги"
+    r"|документы(?:\s+и\s+законы|\s*,\s*(?:легализация\s+и\s+законы|визы\s+и\s+перел[её]ты))?|легализация(?:\s+и\s+документы)?|законы|миграция"
+    r"|жиль[её](?:\s+и\s+(?:недвижимость|рынок))?|недвижимость|аренда"
+    r"|(?:предстоящие\s+)?(?:мероприятия|события)|мероприятие|событие|афиша(?:\s+и\s+встречи)?"
     r"|услуги|услуга"
-    r"|другое(?:\s+важное)?"
+    r"|другое(?:\s+важное)?|жизнь\s+и\s+опыт(?:\s+в\s+уругвае)?"
     r")(?:\s*:\s*\*\*|\s*\*\*\s*:|\s*:)\s*",
     re.IGNORECASE,
 )
@@ -310,7 +311,9 @@ class _RenderedBullet:
         cite_num = start_cite_num
         if not self.ref_groups:
             return f"• {self.body_html}", cite_num
-        parts: List[str] = []
+        named_parts: List[str] = []
+        compact_links: List[str] = []
+        has_named = False
         for src_title_escaped, urls in self.ref_groups:
             links: List[str] = []
             for url_escaped in urls:
@@ -318,14 +321,18 @@ class _RenderedBullet:
                 cite_num += 1
             if not links:
                 continue
-            links_str = " ".join(links)
             if src_title_escaped is not None:
-                parts.append(f"<i>{src_title_escaped}</i> {links_str}")
+                has_named = True
+                named_parts.append(f"<i>{src_title_escaped}</i> {' '.join(links)}")
             else:
-                parts.append(links_str)
-        if not parts:
+                compact_links.extend(links)
+        if has_named:
+            if compact_links:
+                named_parts.append(" ".join(compact_links))
+            return f"• {self.body_html} — {'; '.join(named_parts)}", cite_num
+        if not compact_links:
             return f"• {self.body_html}", cite_num
-        return f"• {self.body_html} — {'; '.join(parts)}", cite_num
+        return f"• {self.body_html} {' '.join(compact_links)}", cite_num
 
 
 def _render_source_block_lines(src: VerifiedSourceDigest) -> Tuple[str, List[_RenderedBullet]]:
@@ -494,14 +501,43 @@ def _merge_source_citations(
     return [(by_user[u][0], by_user[u][1]) for u in order if by_user[u][1]]
 
 
+def _cap_source_citations(
+    src_cites: Sequence[Tuple[str, List[Tuple[int, str]]]],
+    max_links: int = MAX_CITATIONS_PER_ITEM,
+) -> List[Tuple[str, List[Tuple[int, str]]]]:
+    """Ограничивает общее число ссылок на один буллит, равномерно сохраняя разные источники."""
+    total_links = sum(len(cits) for _, cits in src_cites)
+    if total_links <= max_links or max_links <= 0:
+        return list(src_cites)
+
+    selected: List[List[Tuple[int, str]]] = [[] for _ in src_cites]
+    remaining = max_links
+    round_idx = 0
+    while remaining > 0:
+        progressed = False
+        for src_idx, (_, cits) in enumerate(src_cites):
+            if round_idx < len(cits):
+                selected[src_idx].append(cits[round_idx])
+                remaining -= 1
+                progressed = True
+                if remaining <= 0:
+                    break
+        if not progressed:
+            break
+        round_idx += 1
+
+    return [(src_cites[idx][0], cits) for idx, cits in enumerate(selected) if cits]
+
+
 def _render_category_block_lines(
     category_key: str,
     entries: Sequence[Tuple[VerifiedSourceDigest, VerifiedItem]],
     *,
     dedup_clusters: Optional[Sequence[Dict[str, Any]]] = None,
     id_by_item_obj: Optional[Dict[int, str]] = None,
+    show_source_names: bool = False,
 ) -> Tuple[str, List[_RenderedBullet]]:
-    emoji, cat_title = _CATEGORY_META.get(category_key, ("📌", "Другое важное"))
+    emoji, cat_title = _CATEGORY_META.get(category_key, ("💬", "Жизнь и опыт в Уругвае"))
     header = f"{emoji} <b>{html.escape(cat_title)}</b>"
 
     # Сортируем пункты внутри рубрики так, чтобы связанные канал+чат и одинаковые источники стояли рядом
@@ -571,13 +607,6 @@ def _render_category_block_lines(
                 (merged_text, [(s, list(it.citations)) for s, it in picked])
             )
 
-        # Защита от полного опустошения рубрики через drop_ids: оставляем хотя бы первый пункт рубрики
-        if dropped_item_objs and not merged_groups:
-            remaining_count = sum(
-                1 for _, it in ordered if id(it) not in consumed_ids and id(it) not in dropped_item_objs
-            )
-            if remaining_count == 0 and ordered:
-                dropped_item_objs.discard(id(ordered[0][1]))
         consumed_ids.update(dropped_item_objs)
 
     # 2. Все оставшиеся пункты доклеиваем точным/лексическим фоллбэком (если это дубль с другим источником)
@@ -607,13 +636,18 @@ def _render_category_block_lines(
 
     bullets: List[_RenderedBullet] = []
     for item_text, raw_src_cites in merged_groups:
-        src_cites = _merge_source_citations(raw_src_cites)
+        src_cites = _cap_source_citations(_merge_source_citations(raw_src_cites))
         body_html = _format_item_html(item_text)
         ref_groups: List[Tuple[Optional[str], List[str]]] = []
-        for src_title, citations in src_cites:
-            urls = [html.escape(url) for _, url in citations]
+        if show_source_names:
+            for src_title, citations in src_cites:
+                urls = [html.escape(url) for _, url in citations]
+                if urls:
+                    ref_groups.append((html.escape(src_title), urls))
+        else:
+            urls = [html.escape(url) for _, citations in src_cites for _, url in citations]
             if urls:
-                ref_groups.append((html.escape(src_title), urls))
+                ref_groups.append((None, urls))
         bullets.append(_RenderedBullet(body_html=body_html, ref_groups=ref_groups))
     return header, bullets
 
@@ -631,6 +665,7 @@ def render_digest_messages(
     max_messages: Optional[int] = None,
     group_by_topic: bool = True,
     dedup_clusters: Optional[Sequence[Dict[str, Any]]] = None,
+    show_source_names: bool = False,
 ) -> List[str]:
     """
     Собирает готовые Telegram HTML-сообщения.
@@ -670,6 +705,7 @@ def render_digest_messages(
                     entries,
                     dedup_clusters=dedup_clusters,
                     id_by_item_obj=id_by_item_obj,
+                    show_source_names=show_source_names,
                 )
                 if sec_bullets:
                     raw_sections.append((sec_hdr, list(sec_bullets)))
