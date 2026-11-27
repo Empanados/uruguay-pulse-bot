@@ -759,7 +759,12 @@ def build_digest_panel_view(
         f"• Реакции на посты: <b>{reactions_line}</b>",
     ]
     if dcfg.custom_instructions:
-        lines.append(f"• Доп. инструкции: <i>{html.escape(dcfg.custom_instructions)}</i>")
+        instr = dcfg.custom_instructions
+        if len(instr) > 400:
+            preview = instr[:400].rstrip() + f"… (всего {len(instr)} симв.)"
+        else:
+            preview = instr
+        lines.append(f"• Доп. инструкции: <i>{html.escape(preview)}</i>")
 
     if dcfg.last_run_at:
         try:

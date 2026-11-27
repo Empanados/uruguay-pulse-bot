@@ -992,15 +992,17 @@ async def sync_single_chat(
     if metadata_changed:
         await _flush_archive()
     if also_md:
-        await _ensure_archive_loaded()
-        assert existing_messages is not None
-        await asyncio.to_thread(
-            export_markdown_copy,
-            out_dir / f"{file_slug}.md",
-            chat_title,
-            canonical_username,
-            existing_messages,
-        )
+        md_path = out_dir / f"{file_slug}.md"
+        if metadata_changed or not md_path.exists():
+            await _ensure_archive_loaded()
+            assert existing_messages is not None
+            await asyncio.to_thread(
+                export_markdown_copy,
+                md_path,
+                chat_title,
+                canonical_username,
+                existing_messages,
+            )
 
     total_messages = (
         pruned_messages_count + len(existing_messages)

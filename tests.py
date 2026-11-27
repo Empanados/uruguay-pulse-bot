@@ -6131,5 +6131,397 @@ class TestDigestAutoReactions(unittest.TestCase):
         self.assertFalse(adv_none)
 
 
+class TestOptimizationsAndRailwayHardening(unittest.TestCase):
+    def test_fallback_model_uses_token_boundary_not_gemini_substring(self) -> None:
+        from src.digest_llm import GeminiDigestClient
+
+        client = GeminiDigestClient(
+            api_key="test-key",
+            primary_model="gemini-4-hydrogen",
+            fallback_models=["gemini-flash-latest", "gemini-3.5-flash-lite"],
+        )
+        self.assertEqual(client.fallback_model, "gemini-3.5-flash-lite")
+
+    def test_build_model_generation_config_sets_thinking_for_flash_latest(self) -> None:
+        from src.digest_llm import _build_model_generation_config
+
+        base_cfg = {"temperature": 0.2, "maxOutputTokens": 2048}
+        cfg_reduce = _build_model_generation_config("gemini-flash-latest", base_cfg, is_map_stage=False)
+        self.assertEqual(cfg_reduce.get("thinkingConfig"), {"thinkingLevel": "low"})
+
+        cfg_map = _build_model_generation_config("gemini-flash-latest", base_cfg, is_map_stage=True)
+        self.assertEqual(cfg_map.get("thinkingConfig"), {"thinkingLevel": "minimal"})
+
+        cfg_lite = _build_model_generation_config("gemini-flash-lite-latest", base_cfg, is_map_stage=False)
+        self.assertEqual(cfg_lite.get("thinkingConfig"), {"thinkingLevel": "minimal"})
+
+    def test_soft_deprioritization_of_503_models_across_calls(self) -> None:
+        from src.digest_llm import GeminiDigestClient
+
+        calls: list[str] = []
+
+        async def fake_request(model: str, payload: dict):
+            calls.append(model)
+            if model == "gemini-4-hydrogen":
+                return 503, json.dumps({"error": {"message": "High demand"}})
+            return (
+                200,
+                json.dumps(
+                    {
+                        "candidates": [{"content": {"parts": [{"text": "{}"}]}}],
+                        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+                    }
+                ),
+            )
+
+        client = GeminiDigestClient(
+            api_key="test-key",
+            primary_model="gemini-4-hydrogen",
+            fallback_models=["gemini-flash-latest", "gemini-3.5-flash-lite"],
+            request_fn=fake_request,
+        )
+
+        # Первый вызов: gemini-4-hydrogen даёт 503 -> падаем на gemini-flash-latest
+        _, used1, _, _ = asyncio.run(client._call_with_fallback({"contents": []}))
+        self.assertEqual(used1, "gemini-flash-latest")
+        self.assertEqual(calls, ["gemini-4-hydrogen", "gemini-flash-latest"])
+        self.assertIn("gemini-4-hydrogen", client._soft_deprioritized_models)
+        self.assertEqual(client._last_working_model, "gemini-flash-latest")
+
+        # Второй вызов с preferred_model="gemini-4-hydrogen": сразу идём на _last_working_model
+        calls.clear()
+        _, used2, _, _ = asyncio.run(
+            client._call_with_fallback({"contents": []}, preferred_model="gemini-4-hydrogen")
+        )
+        self.assertEqual(used2, "gemini-flash-latest")
+        self.assertEqual(calls, ["gemini-flash-latest"])
+
+    def test_fast_failover_on_timeout_for_non_last_candidate(self) -> None:
+        from src.digest_llm import GeminiDigestClient
+
+        post_calls: list[tuple[str, object]] = []
+
+        async def fake_post(model: str, payload: dict, *, timeout_override=None):
+            post_calls.append((model, timeout_override))
+            if model == "gemini-4-hydrogen":
+                raise asyncio.TimeoutError()
+            return (
+                200,
+                json.dumps(
+                    {
+                        "candidates": [{"content": {"parts": [{"text": "{}"}]}}],
+                        "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 4},
+                    }
+                ),
+                None,
+            )
+
+        client = GeminiDigestClient(
+            api_key="test-key",
+            primary_model="gemini-4-hydrogen",
+            fallback_models=["gemini-3.5-flash-lite"],
+            timeout_seconds=90.0,
+            max_retries=2,
+        )
+        with patch.object(client, "_post_generate_content", side_effect=fake_post):
+            _, used, _, _ = asyncio.run(client._call_with_fallback({"contents": []}))
+
+        self.assertEqual(used, "gemini-3.5-flash-lite")
+        # Первый кандидат не должен ретраиться при таймауте и должен получить укороченный timeout_override <= 50.0
+        self.assertEqual(
+            post_calls,
+            [("gemini-4-hydrogen", 50.0), ("gemini-3.5-flash-lite", None)],
+        )
+
+    def test_cron_secret_loaded_from_env_and_hidden_in_repr(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "TELEGRAM_BOT_TOKEN": "123456:TESTTOKEN",
+                "ALLOWED_USER_IDS": "111",
+                "CRON_SECRET": "super-secret-cron-xyz",
+            },
+            clear=False,
+        ):
+            cfg_loaded = BotConfig.from_env()
+        self.assertEqual(cfg_loaded.CRON_SECRET, "super-secret-cron-xyz")
+        self.assertNotIn("super-secret-cron-xyz", repr(cfg_loaded))
+
+    def test_html_safe_splitting_balances_multiline_tags(self) -> None:
+        from unittest.mock import AsyncMock
+
+        long_body = "\n".join(
+            f"Пункт {i}: подробное описание события в городе и <a href=\"https://t.me/chan/{i}\">источник</a>."
+            for i in range(1, 70)
+        )
+        text = f"<b>Главное за день</b>\n<i>{long_body}</i>"
+        self.assertGreater(len(text), 4096)
+
+        chunks = bot._split_text_for_telegram(text, max_len=3900, html_safe=True)
+        self.assertGreaterEqual(len(chunks), 2)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 4096)
+            stack: list[tuple[str, str]] = []
+            bot._update_html_tag_stack(chunk, stack)
+            self.assertEqual(stack, [], f"Unbalanced HTML tags in chunk: {chunk[:120]}")
+
+        sent_texts: list[str] = []
+
+        async def _fake_send(**kwargs):
+            sent_texts.append(kwargs["text"])
+            return SimpleNamespace(message_id=len(sent_texts))
+
+        fake_bot = SimpleNamespace(send_message=AsyncMock(side_effect=_fake_send))
+        asyncio.run(bot.send_safe_message(fake_bot, 123, text))
+        self.assertEqual(len(sent_texts), len(chunks))
+        for sent in sent_texts:
+            self.assertLessEqual(len(sent), 4096)
+            stack = []
+            bot._update_html_tag_stack(sent, stack)
+            self.assertEqual(stack, [])
+
+    def test_build_digest_panel_view_truncates_long_instructions(self) -> None:
+        from src.bot_views import build_digest_panel_view
+        from src.digest_store import DigestSettings
+        from src.scheduler import ScheduleSettings
+
+        long_instr = "А" * 450
+        dummy_cfg = BotConfig(TELEGRAM_BOT_TOKEN="tok")
+        text_long, _ = build_digest_panel_view(
+            DigestSettings(custom_instructions=long_instr),
+            ScheduleSettings(),
+            [],
+            bot_cfg=dummy_cfg,
+        )
+        self.assertIn("(всего 450 симв.)", text_long)
+        self.assertNotIn("А" * 401, text_long)
+
+        exact_instr = "Б" * 400
+        text_exact, _ = build_digest_panel_view(
+            DigestSettings(custom_instructions=exact_instr),
+            ScheduleSettings(),
+            [],
+            bot_cfg=dummy_cfg,
+        )
+        self.assertIn(exact_instr, text_exact)
+        self.assertNotIn("всего", text_exact)
+
+    def test_fsm_digest_instructions_accepts_txt_document(self) -> None:
+        from unittest.mock import AsyncMock
+        from src.digest_store import DigestStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds = DigestStore(root / "digest.json")
+            ss = ScheduleStore(root / "schedule.json")
+            seed = root / "chats.txt"
+            seed.write_text("", encoding="utf-8")
+            cs = ChatListStore(root / "chats.json", root / "chats", seed)
+
+            async def _fake_download(doc, destination):
+                destination.write("Инструкция из текстового файла\nСтрока 2".encode("utf-8"))
+
+            fake_bot = SimpleNamespace(
+                download=AsyncMock(side_effect=_fake_download),
+                send_message=AsyncMock(return_value=SimpleNamespace(message_id=1)),
+            )
+            fake_msg = SimpleNamespace(
+                from_user=SimpleNamespace(id=111),
+                chat=SimpleNamespace(id=111),
+                bot=fake_bot,
+                text=None,
+                document=SimpleNamespace(
+                    file_id="doc-1",
+                    file_name="instructions.txt",
+                    mime_type="text/plain",
+                    file_size=64,
+                ),
+            )
+            fake_state = SimpleNamespace(clear=AsyncMock())
+
+            with (
+                patch.object(bot, "digest_store", ds),
+                patch.object(bot, "schedule_store", ss),
+                patch.object(bot, "chat_store", cs),
+                patch.object(bot, "is_user_allowed", return_value=True),
+            ):
+                asyncio.run(bot.fsm_digest_instructions(fake_msg, fake_state))
+
+            self.assertEqual(ds.load().custom_instructions, "Инструкция из текстового файла\nСтрока 2")
+            fake_state.clear.assert_awaited_once()
+
+    def test_perform_digest_generation_records_dedup_model_in_model_used(self) -> None:
+        from unittest.mock import AsyncMock
+        from src.digest_store import DigestStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            storage = root / "storage"
+            archive_dir = storage / "chats"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="123456:TESTTOKEN",
+                ALLOWED_USER_IDS=[111],
+                GEMINI_API_KEY="fake-gemini-key",
+                DIGEST_MODEL="gemini-4-hydrogen",
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=root / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=archive_dir,
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule.json",
+                DIGEST_CONFIG_PATH=storage / "digest_settings.json",
+            )
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+            cs = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            cs.add_chat("@chan_a")
+            cs.add_chat("@chan_b")
+            ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
+            ds.set_target_channel(-100555444, username="target_chan", title="Target")
+            ds.update(enabled=True, max_messages=5)
+            ss = ScheduleStore(cfg_local.SCHEDULE_FILE if hasattr(cfg_local, "SCHEDULE_FILE") else cfg_local.SCHEDULE_CONFIG_PATH)
+
+            now_dt = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
+            now_ts = int(now_dt.timestamp())
+            for slug, title, msg_id in [("chan_a", "Chan A", 10), ("chan_b", "Chan B", 20)]:
+                (archive_dir / f"{slug}.json").write_text(
+                    json.dumps(
+                        {
+                            "name": title,
+                            "username": slug,
+                            "messages": [
+                                {
+                                    "id": msg_id,
+                                    "date_unixtime": str(now_ts - 300),
+                                    "from": title,
+                                    "text": f"Общая городская новость про транспорт #{msg_id}.",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+
+            from src.digest_llm import DigestGenerationResult
+
+            class TwoModelLlm:
+                primary_model = "gemini-4-hydrogen"
+                fallback_model = "gemini-3.5-flash-lite"
+                used_primary_key = True
+                used_fallback_key = False
+
+                def has_api_key(self) -> bool:
+                    return True
+
+                async def generate_digest(self, sources, **kwargs):
+                    raw_sources = []
+                    for src in sources:
+                        raw_sources.append(
+                            {
+                                "source_key": src.username,
+                                "items": [
+                                    {
+                                        "category": "general",
+                                        "text": f"Новость из {src.username}",
+                                        "source_ids": ["M1"],
+                                        "importance": 3,
+                                    }
+                                ],
+                            }
+                        )
+                    return DigestGenerationResult(
+                        raw_sources=raw_sources,
+                        input_tokens=100,
+                        output_tokens=30,
+                        api_calls=1,
+                        models_used=["gemini-4-hydrogen"],
+                    )
+
+                async def deduplicate_items(self, items, **kwargs):
+                    return (
+                        [
+                            {
+                                "keep_indices": [0, 1],
+                                "category": "general",
+                                "text": "Объединённая новость про транспорт",
+                                "links": [x.get("link", "") for x in items if x.get("link")],
+                                "importance": 4,
+                            }
+                        ],
+                        "gemini-3.5-flash-lite",
+                        60,
+                        20,
+                    )
+
+            fake_bot = SimpleNamespace(
+                send_message=AsyncMock(return_value=SimpleNamespace(message_id=100))
+            )
+            outcome = asyncio.run(
+                bot.perform_digest_generation(
+                    fake_bot,
+                    active_chat_store=cs,
+                    active_digest_store=ds,
+                    active_schedule_store=ss,
+                    active_cfg=cfg_local,
+                    active_llm_client=TwoModelLlm(),
+                    now_utc=now_dt,
+                )
+            )
+            self.assertEqual(outcome.status, "ok")
+            self.assertIn("gemini-4-hydrogen", outcome.model_used)
+            self.assertIn("gemini-3.5-flash-lite", outcome.model_used)
+
+    def test_internal_run_schedule_endpoint_auth_and_status_codes(self) -> None:
+        from unittest.mock import AsyncMock
+
+        async def _run_checks() -> None:
+            # 1) Без cron_secret -> 404
+            app_unconfigured = web.Application()
+            register_public_routes(app_unconfigured)
+            async with TestClient(TestServer(app_unconfigured)) as client:
+                r404 = await client.post("/internal/run-schedule")
+                self.assertEqual(r404.status, 404)
+
+            # 2) С cron_secret -> 403 при отсутствии/неверном секрете, 202 при верном
+            trigger_mock = AsyncMock(return_value=True)
+            app_cfg = web.Application()
+            register_public_routes(
+                app_cfg,
+                cron_secret="cron-secret-999",
+                on_cron_trigger=trigger_mock,
+            )
+            async with TestClient(TestServer(app_cfg)) as client:
+                r_missing = await client.post("/internal/run-schedule")
+                self.assertEqual(r_missing.status, 403)
+
+                r_wrong = await client.post(
+                    "/internal/run-schedule",
+                    headers={"X-Cron-Secret": "wrong-secret"},
+                )
+                self.assertEqual(r_wrong.status, 403)
+
+                r_ok_hdr = await client.post(
+                    "/internal/run-schedule",
+                    headers={"X-Cron-Secret": "cron-secret-999"},
+                )
+                self.assertEqual(r_ok_hdr.status, 202)
+                self.assertEqual(await r_ok_hdr.json(), {"status": "accepted", "triggered": True})
+
+                r_ok_bearer = await client.post(
+                    "/internal/run-schedule",
+                    headers={"Authorization": "Bearer cron-secret-999"},
+                )
+                self.assertEqual(r_ok_bearer.status, 202)
+                self.assertEqual(await r_ok_bearer.json(), {"status": "accepted", "triggered": True})
+
+            self.assertEqual(trigger_mock.await_count, 2)
+
+        asyncio.run(_run_checks())
+
+
 if __name__ == "__main__":
     unittest.main()

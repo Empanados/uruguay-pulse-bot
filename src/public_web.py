@@ -1,6 +1,7 @@
+import hmac
 import html
 import re
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from aiohttp import web
 
@@ -214,8 +215,10 @@ def register_public_routes(
     site_verification: str = "",
     contact_email: str = "",
     base_url: str = "",
+    cron_secret: str = "",
+    on_cron_trigger: Optional[Callable[[], Awaitable[bool]]] = None,
 ) -> None:
-    """Регистрирует публичные маршруты `/`, `/privacy`, `/health` (и verification html при наличии токена)."""
+    """Регистрирует публичные маршруты `/`, `/privacy`, `/health` (и verification / cron-trigger при настройке)."""
     if _security_headers_middleware not in app.middlewares:
         app.middlewares.append(_security_headers_middleware)
     home_html = render_home_html(site_verification=site_verification, base_url=base_url)
@@ -231,9 +234,25 @@ def register_public_routes(
     async def handle_health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok"})
 
+    async def handle_cron_trigger(request: web.Request) -> web.Response:
+        if not cron_secret or on_cron_trigger is None:
+            return web.json_response({"error": "not_configured"}, status=404)
+        provided = (request.headers.get("X-Cron-Secret") or "").strip()
+        if not provided:
+            auth_header = (request.headers.get("Authorization") or "").strip()
+            if auth_header.lower().startswith("bearer "):
+                provided = auth_header[7:].strip()
+        if not provided or not hmac.compare_digest(
+            provided.encode("utf-8"), cron_secret.encode("utf-8")
+        ):
+            return web.json_response({"error": "forbidden"}, status=403)
+        started = await on_cron_trigger()
+        return web.json_response({"status": "accepted", "triggered": bool(started)}, status=202)
+
     app.router.add_get("/", handle_home)
     app.router.add_get("/privacy", handle_privacy)
     app.router.add_get("/health", handle_health)
+    app.router.add_post("/internal/run-schedule", handle_cron_trigger)
 
     if token:
         verify_filename = f"google{token}.html"
@@ -254,6 +273,8 @@ async def start_public_web_server(
     site_verification: str = "",
     contact_email: str = "",
     base_url: str = "",
+    cron_secret: str = "",
+    on_cron_trigger: Optional[Callable[[], Awaitable[bool]]] = None,
 ) -> web.AppRunner:
     """Запускает лёгкий HTTP-сервер с главной страницей и Privacy Policy поверх asyncio loop."""
     app = web.Application()
@@ -262,6 +283,8 @@ async def start_public_web_server(
         site_verification=site_verification,
         contact_email=contact_email,
         base_url=base_url,
+        cron_secret=cron_secret,
+        on_cron_trigger=on_cron_trigger,
     )
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()

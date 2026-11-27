@@ -241,6 +241,7 @@ class BotConfig:
     WEBHOOK_URL: str = ""
     WEBHOOK_PATH: str = "/webhook"
     WEBHOOK_SECRET: str = field(default="", repr=False)
+    CRON_SECRET: str = field(default="", repr=False)
     PORT: int = 8080
     POLLING_TIMEOUT: int = 30
 
@@ -459,6 +460,7 @@ class BotConfig:
             WEBHOOK_URL=os.getenv("WEBHOOK_URL", "").strip(),
             WEBHOOK_PATH=webhook_path,
             WEBHOOK_SECRET=os.getenv("WEBHOOK_SECRET", "").strip(),
+            CRON_SECRET=os.getenv("CRON_SECRET", "").strip(),
             PORT=port,
             POLLING_TIMEOUT=max(5, _parse_int(os.getenv("POLLING_TIMEOUT", ""), 30)),
         )

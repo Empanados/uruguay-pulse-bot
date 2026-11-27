@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import html
+import io
 import logging
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import secrets
 import signal
 import sys
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Union
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -117,6 +118,7 @@ from src.scheduler import (
     format_schedule_line,
     parse_fixed_times,
     parse_interval_hours,
+    run_scheduler_tick,
     scheduler_loop,
     validate_timezone_name,
 )
@@ -329,38 +331,172 @@ async def _safe_callback_answer(
         logger.warning("Ошибка callback.answer: %s", exc)
 
 
-def _split_text_for_telegram(text: str, max_len: int = 3900) -> List[str]:
-    """Разбивает длинный текст на чанки <= max_len по границам строк (и с жёсткой резкой сверхдлинных строк)."""
+_HTML_TRACKED_TAGS = {
+    "b",
+    "i",
+    "u",
+    "s",
+    "code",
+    "pre",
+    "blockquote",
+    "strong",
+    "em",
+    "ins",
+    "strike",
+    "del",
+    "a",
+    "tg-spoiler",
+}
+_HTML_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>")
+
+
+def _update_html_tag_stack(text: str, stack: List[Tuple[str, str]]) -> None:
+    """Обновляет стек открытых HTML-тегов Telegram по фрагменту текста."""
+    for match in _HTML_TAG_RE.finditer(text):
+        full = match.group(0)
+        if full.endswith("/>"):
+            continue
+        is_close = bool(match.group(1))
+        tag = match.group(2).lower()
+        if tag not in _HTML_TRACKED_TAGS:
+            continue
+        if not is_close:
+            stack.append((tag, full))
+        else:
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx][0] == tag:
+                    del stack[idx]
+                    break
+
+
+def _close_html_tags(stack: List[Tuple[str, str]]) -> str:
+    return "".join(f"</{tag}>" for tag, _ in reversed(stack))
+
+
+def _reopen_html_tags(stack: List[Tuple[str, str]]) -> str:
+    return "".join(full_open for _, full_open in stack)
+
+
+def _split_text_for_telegram(
+    text: str,
+    max_len: int = 3900,
+    *,
+    html_safe: bool = False,
+) -> List[str]:
+    """Разбивает длинный текст на чанки <= max_len по границам строк (с закрытием/переоткрытием HTML-тегов при html_safe=True)."""
     if len(text) <= max_len:
         return [text]
 
-    chunks: List[str] = []
-    current_lines: List[str] = []
+    if not html_safe:
+        chunks: List[str] = []
+        current_lines: List[str] = []
+        cur_len = 0
+
+        for raw_line in text.splitlines():
+            if len(raw_line) > max_len:
+                if current_lines:
+                    chunks.append("\n".join(current_lines))
+                    current_lines = []
+                    cur_len = 0
+                start = 0
+                while start < len(raw_line):
+                    chunks.append(raw_line[start : start + max_len])
+                    start += max_len
+                continue
+
+            line_len = len(raw_line) + (1 if current_lines else 0)
+            if current_lines and cur_len + line_len > max_len:
+                chunks.append("\n".join(current_lines))
+                current_lines = [raw_line]
+                cur_len = len(raw_line)
+            else:
+                current_lines.append(raw_line)
+                cur_len += line_len
+
+        if current_lines:
+            chunks.append("\n".join(current_lines))
+        return chunks or [text[:max_len]]
+
+    chunks = []
+    current_lines = []
     cur_len = 0
+    open_stack: List[Tuple[str, str]] = []
+    working_stack: List[Tuple[str, str]] = []
+    tag_reserve = 64 if max_len >= 256 else max(16, max_len // 4)
+
+    def _flush_current() -> None:
+        nonlocal current_lines, cur_len, open_stack
+        if not current_lines:
+            return
+        prefix = _reopen_html_tags(open_stack)
+        suffix = _close_html_tags(working_stack)
+        chunks.append(f"{prefix}{chr(10).join(current_lines)}{suffix}")
+        open_stack = list(working_stack)
+        current_lines = []
+        cur_len = 0
 
     for raw_line in text.splitlines():
-        if len(raw_line) > max_len:
-            if current_lines:
-                chunks.append("\n".join(current_lines))
-                current_lines = []
-                cur_len = 0
+        prefix_len = len(_reopen_html_tags(open_stack))
+        if prefix_len + len(raw_line) + tag_reserve > max_len:
+            _flush_current()
             start = 0
             while start < len(raw_line):
-                chunks.append(raw_line[start : start + max_len])
-                start += max_len
+                prefix = _reopen_html_tags(open_stack)
+                avail = max(1, max_len - len(prefix) - tag_reserve)
+                cut = min(len(raw_line), start + avail)
+                if cut < len(raw_line):
+                    last_lt = raw_line.rfind("<", start, cut)
+                    last_gt = raw_line.rfind(">", start, cut)
+                    if last_lt > last_gt and last_lt > start:
+                        cut = last_lt
+                    last_amp = raw_line.rfind("&", start, cut)
+                    last_semi = raw_line.rfind(";", start, cut)
+                    if last_amp > last_semi and last_amp > start and cut - last_amp <= 12:
+                        cut = last_amp
+                piece = raw_line[start:cut]
+                _update_html_tag_stack(piece, working_stack)
+                suffix = _close_html_tags(working_stack)
+                chunks.append(f"{prefix}{piece}{suffix}")
+                open_stack = list(working_stack)
+                start = cut
             continue
 
+        next_stack = list(working_stack)
+        _update_html_tag_stack(raw_line, next_stack)
         line_len = len(raw_line) + (1 if current_lines else 0)
-        if current_lines and cur_len + line_len > max_len:
-            chunks.append("\n".join(current_lines))
+        projected_len = prefix_len + cur_len + line_len + len(_close_html_tags(next_stack))
+        if current_lines and projected_len > max_len:
+            _flush_current()
+            prefix_len = len(_reopen_html_tags(open_stack))
+            next_stack = list(working_stack)
+            _update_html_tag_stack(raw_line, next_stack)
+            if prefix_len + len(raw_line) + len(_close_html_tags(next_stack)) > max_len:
+                # На случай длинной строки после обновления open_stack
+                start = 0
+                while start < len(raw_line):
+                    prefix = _reopen_html_tags(open_stack)
+                    avail = max(1, max_len - len(prefix) - tag_reserve)
+                    cut = min(len(raw_line), start + avail)
+                    if cut < len(raw_line):
+                        last_lt = raw_line.rfind("<", start, cut)
+                        last_gt = raw_line.rfind(">", start, cut)
+                        if last_lt > last_gt and last_lt > start:
+                            cut = last_lt
+                    piece = raw_line[start:cut]
+                    _update_html_tag_stack(piece, working_stack)
+                    chunks.append(f"{prefix}{piece}{_close_html_tags(working_stack)}")
+                    open_stack = list(working_stack)
+                    start = cut
+                continue
             current_lines = [raw_line]
             cur_len = len(raw_line)
+            working_stack = next_stack
         else:
             current_lines.append(raw_line)
             cur_len += line_len
+            working_stack = next_stack
 
-    if current_lines:
-        chunks.append("\n".join(current_lines))
+    _flush_current()
     return chunks or [text[:max_len]]
 
 
@@ -376,7 +512,11 @@ async def send_safe_message(
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> Optional[Message]:
     if len(text) > 4096:
-        chunks = _split_text_for_telegram(text, max_len=3900)
+        chunks = _split_text_for_telegram(
+            text,
+            max_len=3900,
+            html_safe=(parse_mode == ParseMode.HTML),
+        )
         last_msg: Optional[Message] = None
         for idx, chunk in enumerate(chunks):
             is_last = idx == len(chunks) - 1
@@ -705,7 +845,7 @@ async def _send_long_safe_message(
     reply_markup: Optional[InlineKeyboardMarkup] = None,
     max_len: int = 3900,
 ) -> None:
-    chunks = _split_text_for_telegram(text, max_len=max_len)
+    chunks = _split_text_for_telegram(text, max_len=max_len, html_safe=True)
     for idx, chunk in enumerate(chunks):
         is_last = idx == len(chunks) - 1
         await send_safe_message(bot, chat_id, chunk, reply_markup=reply_markup if is_last else None)
@@ -1211,6 +1351,8 @@ async def perform_digest_generation(
                     global_recent_items=dcfg.global_recent_items,
                     inter_batch_delay_seconds=inter_delay,
                 )
+                if _dedup_model:
+                    gen.models_used.append(_dedup_model)
                 gen.input_tokens += d_in
                 gen.output_tokens += d_out
                 gen.api_calls += 1
@@ -4301,7 +4443,7 @@ async def cb_digest_set_instructions(callback: CallbackQuery, state: FSMContext)
             callback.message.bot,
             callback.message.chat.id,
             "✏️ <b>Дополнительные инструкции для редактора дайджеста</b>\n\n"
-            "Отправьте текст инструкций ответным сообщением.\n"
+            "Отправьте текст инструкций ответным сообщением или прикрепите <code>.txt</code> файл (до 20 000 символов).\n"
             "Чтобы очистить инструкции, отправьте <code>-</code>.\n"
             f"Для отмены: /cancel{cur_block}",
         )
@@ -4461,7 +4603,68 @@ async def fsm_digest_channel(message: Message, state: FSMContext) -> None:
 async def fsm_digest_instructions(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
-    raw = (message.text or "").strip()
+    if message.document is not None:
+        doc = message.document
+        max_doc_bytes = 200 * 1024
+        file_size = getattr(doc, "file_size", 0) or 0
+        if file_size > max_doc_bytes:
+            await send_safe_message(
+                message.bot,
+                message.chat.id,
+                "⚠️ Файл слишком большой (максимум 200 КБ). Отправьте компактный <code>.txt</code> файл или текст.",
+            )
+            return
+        file_name = (getattr(doc, "file_name", None) or "").lower()
+        mime_type = (getattr(doc, "mime_type", None) or "").lower()
+        if file_name and not file_name.endswith((".txt", ".md")) and not mime_type.startswith("text/"):
+            await send_safe_message(
+                message.bot,
+                message.chat.id,
+                "⚠️ Поддерживаются только текстовые файлы (<code>.txt</code>, <code>.md</code>) или обычное сообщение.",
+            )
+            return
+        buf = io.BytesIO()
+        try:
+            if hasattr(message.bot, "download"):
+                await message.bot.download(doc, destination=buf)
+            else:
+                file_info = await message.bot.get_file(doc.file_id)
+                await message.bot.download_file(file_info.file_path, destination=buf)
+        except Exception as exc:
+            logger.warning("Не удалось скачать файл инструкций: %s", exc)
+            await send_safe_message(
+                message.bot,
+                message.chat.id,
+                f"❌ Не удалось прочитать файл: {html.escape(str(exc))}",
+            )
+            return
+        data = buf.getvalue()
+        if len(data) > max_doc_bytes:
+            await send_safe_message(
+                message.bot,
+                message.chat.id,
+                "⚠️ Файл слишком большой (максимум 200 КБ).",
+            )
+            return
+        try:
+            raw = data.decode("utf-8-sig").strip()
+        except UnicodeDecodeError:
+            await send_safe_message(
+                message.bot,
+                message.chat.id,
+                "⚠️ Файл должен быть в кодировке UTF-8.",
+            )
+            return
+    elif message.text is not None:
+        raw = (message.text or "").strip()
+    else:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            "Отправьте текст инструкций, <code>.txt</code> файл или <code>-</code> для очистки (отмена: /cancel).",
+        )
+        return
+
     new_instr = "" if raw in ("-", "—", "очистить", "сброс") else raw
     updated = digest_store.update(custom_instructions=new_instr)
     await state.clear()
@@ -4722,6 +4925,8 @@ async def run_webhook_server(
         site_verification=cfg.GOOGLE_SITE_VERIFICATION,
         contact_email=cfg.PRIVACY_CONTACT_EMAIL,
         base_url=webhook_base_url,
+        cron_secret=getattr(cfg, "CRON_SECRET", ""),
+        on_cron_trigger=_build_cron_trigger_callback(bot, active_cfg=cfg),
     )
 
     SimpleRequestHandler(
@@ -4844,6 +5049,26 @@ def _build_scheduled_run_callback(
     return _scheduled_run_callback
 
 
+def _build_cron_trigger_callback(
+    bot: Bot,
+    *,
+    active_cfg: Optional[BotConfig] = None,
+    active_schedule_store: Optional[ScheduleStore] = None,
+) -> Callable[[], Awaitable[bool]]:
+    acfg = active_cfg or cfg
+    ss = _resolve_active_schedule_store(active_schedule_store, acfg)
+    run_cb = _build_scheduled_run_callback(bot, active_cfg=acfg)
+
+    async def _on_cron_trigger() -> bool:
+        task = _try_launch_background_sync(
+            lambda: run_scheduler_tick(ss, run_cb),
+            "Внешний cron-триггер расписания",
+        )
+        return task is not None
+
+    return _on_cron_trigger
+
+
 async def main() -> None:
     cfg.validate()
     cfg.ensure_dirs()
@@ -4902,6 +5127,7 @@ async def main() -> None:
                 or os.getenv("RAILWAY_PUBLIC_DOMAIN")
                 or os.getenv("PORT")
                 or cfg.GOOGLE_SITE_VERIFICATION
+                or getattr(cfg, "CRON_SECRET", "")
             )
             if should_run_public_http:
                 public_web_runner = await start_public_web_server(
@@ -4910,6 +5136,8 @@ async def main() -> None:
                     site_verification=cfg.GOOGLE_SITE_VERIFICATION,
                     contact_email=cfg.PRIVACY_CONTACT_EMAIL,
                     base_url=webhook_base_url,
+                    cron_secret=getattr(cfg, "CRON_SECRET", ""),
+                    on_cron_trigger=_build_cron_trigger_callback(bot, active_cfg=cfg),
                 )
                 logger.info(
                     f"🌐 Публичная страница и Privacy Policy доступны на порту {cfg.PORT}"

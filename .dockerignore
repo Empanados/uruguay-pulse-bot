@@ -7,3 +7,9 @@ storage
 *.session
 *.session-journal
 .DS_Store
+tests.py
+README.md
+download_chats.py
+Procfile
+AGENTS.md
+.agents

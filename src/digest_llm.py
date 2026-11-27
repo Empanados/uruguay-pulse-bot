@@ -396,7 +396,7 @@ def _build_model_generation_config(
     low = (model or "").strip().lower()
     if low.startswith("gemini-2.5"):
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0 if is_map_stage else 1024}
-    elif low.startswith(("gemini-3", "gemini-4")):
+    elif low.startswith(("gemini-3", "gemini-4", "gemini-flash-")):
         level = "minimal" if (is_map_stage or "lite" in low) else "low"
         gen_cfg["thinkingConfig"] = {"thinkingLevel": level}
         # Для Gemini 3.5 Flash-Lite и Gemini 4 не передаём устаревший temperature
@@ -497,16 +497,21 @@ class GeminiDigestClient:
                 self.model_chain = [default_primary]
 
         self.primary_model = self.model_chain[0]
-        lite_cand = next((m for m in self.model_chain[1:] if "lite" in m.lower() or "mini" in m.lower()), "")
+        lite_cand = next(
+            (m for m in self.model_chain[1:] if re.search(r"(?:^|[-_/])(?:lite|mini)(?:$|[-_/])", m.lower())),
+            "",
+        )
         self.fallback_model = lite_cand or (self.model_chain[-1] if len(self.model_chain) > 1 else "")
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max(0, int(max_retries))
         self._request_fn = request_fn
-        self._chain_retry_passes = 2 if request_fn is None else 0
+        self._chain_retry_passes = 1 if request_fn is None else 0
         self._chain_retry_delay = (12.0 if self.provider == "gemini" else 3.0) if request_fn is None else 0.0
         self._session: Optional[aiohttp.ClientSession] = None
         self._last_call_ts: float = 0.0
         self._deprioritized_models: Set[str] = set()
+        self._soft_deprioritized_models: Set[str] = set()
+        self._last_working_model: Optional[str] = None
 
     @property
     def provider_label(self) -> str:
@@ -625,6 +630,8 @@ class GeminiDigestClient:
         self,
         model: str,
         payload: Dict[str, Any],
+        *,
+        timeout_override: Optional[float] = None,
     ) -> Tuple[int, str, Optional[float]]:
         if not self.has_api_key():
             if self.provider == "gemini":
@@ -643,7 +650,14 @@ class GeminiDigestClient:
         url = self._build_generate_url(model)
         headers = self._build_auth_headers(include_content_type=True)
         session = await self._ensure_session()
-        async with session.post(url, headers=headers, json=payload) as resp:
+        eff_timeout = timeout_override if timeout_override is not None else self.timeout_seconds
+        self._last_call_ts = time.monotonic()
+        async with session.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=eff_timeout),
+        ) as resp:
             body_text = await resp.text()
             retry_after: Optional[float] = None
             raw_ra = (resp.headers.get("Retry-After") or "").strip()
@@ -683,11 +697,17 @@ class GeminiDigestClient:
         attempt = 0
         while attempt <= self.max_retries:
             try:
-                status, raw_body, retry_after = await self._post_generate_content(model, req_payload)
+                req_timeout = min(self.timeout_seconds, 50.0) if not is_last_candidate else None
+                status, raw_body, retry_after = await self._post_generate_content(
+                    model,
+                    req_payload,
+                    timeout_override=req_timeout,
+                )
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 err_desc = self._scrub_secret(str(exc) or type(exc).__name__)
                 last_exc = DigestApiError(f"Сетевая ошибка {self.provider_label} ({model}): {err_desc}")
-                if attempt < self.max_retries:
+                effective_net_retries = 0 if not is_last_candidate else self.max_retries
+                if attempt < effective_net_retries:
                     await asyncio.sleep(1.5 * (2**attempt) + random.uniform(0.0, 0.4))
                     attempt += 1
                     continue
@@ -947,8 +967,32 @@ class GeminiDigestClient:
                 ordered.append(m)
 
         # Исключаем модели, уже отдавшие 404/429 в текущем прогоне (circuit breaker), чтобы не тратить время на мёртвые квоты
+        # Модели с недавним 503/таймаутом ставим в конец очереди (soft-deprioritization)
         dep = deprioritized_models if deprioritized_models is not None else set()
-        candidates = [m for m in ordered if m not in dep] or list(ordered)
+        pref_clean = preferred_model.strip() if preferred_model else ""
+
+        def _build_candidates() -> List[str]:
+            primary = [
+                m for m in ordered
+                if m not in dep and m not in self._soft_deprioritized_models
+            ]
+            soft = [
+                m for m in ordered
+                if m not in dep and m in self._soft_deprioritized_models
+            ]
+            if (
+                pref_clean
+                and pref_clean in self._soft_deprioritized_models
+                and self._last_working_model
+                and self._last_working_model not in dep
+                and self._last_working_model not in self._soft_deprioritized_models
+            ):
+                primary = [self._last_working_model] + [
+                    m for m in primary if m != self._last_working_model
+                ]
+            return (primary + soft) or list(ordered)
+
+        candidates = _build_candidates()
 
         last_exc: Optional[DigestApiError] = None
         last_retryable_exc: Optional[DigestApiError] = None
@@ -956,8 +1000,7 @@ class GeminiDigestClient:
         for pass_idx in range(total_passes):
             if pass_idx > 0:
                 # Повторный проход делаем только по моделям, не отсеянным по 404/429
-                retry_cands = [m for m in ordered if m not in dep] or list(candidates)
-                candidates = retry_cands
+                candidates = _build_candidates()
                 logger.warning(
                     "Все доступные модели цепочки временно перегружены (HTTP 503), жду %.0f сек перед повторным проходом (%d/%d)...",
                     self._chain_retry_delay,
@@ -977,6 +1020,8 @@ class GeminiDigestClient:
                         is_last_candidate=not has_next,
                         is_map_stage=is_map_stage,
                     )
+                    self._last_working_model = model_name
+                    self._soft_deprioritized_models.discard(model_name)
                     if self.api_key == self._initial_api_key:
                         self.used_primary_key = True
                     else:
@@ -989,6 +1034,8 @@ class GeminiDigestClient:
                         last_retryable_exc = exc
                     if exc.status_code in (404, 429):
                         dep.add(model_name)
+                    elif exc.status_code == 503 or exc.status_code is None:
+                        self._soft_deprioritized_models.add(model_name)
                     can_fallback = (
                         has_next
                         and exc.allow_fallback
@@ -1015,6 +1062,7 @@ class GeminiDigestClient:
                             )
                             self.api_key = self._fallback_api_keys.pop(0)
                             dep.clear()
+                            self._soft_deprioritized_models.clear()
                             return await self._call_with_fallback(
                                 payload,
                                 preferred_model=preferred_model,
