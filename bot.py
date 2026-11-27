@@ -80,6 +80,7 @@ from src.chat_downloader import load_chat_archive, prune_chat_archive
 from src.chat_store import (
     ChatListStore,
     clean_chat_reference,
+    is_private_chat_entry,
     split_chat_references,
 )
 from src.config import BotConfig, config as default_config

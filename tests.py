@@ -7084,6 +7084,58 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
             self.assertEqual(seen_gen_recent, [["Прошлая тема"]])
             self.assertTrue(dedup_called)
 
+    def test_sync_public_chats_local_only_runs_without_name_error(self) -> None:
+        from unittest.mock import AsyncMock
+        from src.digest_store import DigestStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            storage = root / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="123456:TESTTOKEN",
+                ALLOWED_USER_IDS=[111],
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=root / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule.json",
+                DIGEST_CONFIG_PATH=storage / "digest_settings.json",
+            )
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+            cs = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            cs.add_chat("@uruguays")
+            ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
+
+            fake_tm = SimpleNamespace(
+                has_credentials=lambda: True,
+                has_saved_session=lambda: True,
+                sync_chat=AsyncMock(
+                    return_value={
+                        "username": "uruguays",
+                        "title": "Уругвай",
+                        "new_messages": 2,
+                        "total_messages": 10,
+                        "last_message_id": 10,
+                        "last_sync_at": "2026-11-27T22:00:00Z",
+                    }
+                ),
+            )
+            synced = asyncio.run(
+                bot._sync_public_chats_local_only(
+                    active_telethon=fake_tm,
+                    active_chat_store=cs,
+                    active_digest_store=ds,
+                    active_cfg=cfg_local,
+                )
+            )
+            self.assertEqual(synced, 1)
+            fake_tm.sync_chat.assert_awaited_once()
+
 
 if __name__ == "__main__":
     unittest.main()
