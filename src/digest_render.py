@@ -655,6 +655,7 @@ def render_digest_messages(
     block_budget = max(400, max_len - len(header_html) - 2)
 
     raw_sections: List[Tuple[str, List[_RenderedBullet]]] = []
+    section_cats: List[str] = []
     if group_by_topic:
         ordered_all = _iter_ordered_category_items(active_sources)
         id_by_item_obj = {id(it): f"I{idx}" for idx, (_, _, it) in enumerate(ordered_all, start=1)}
@@ -672,11 +673,13 @@ def render_digest_messages(
                 )
                 if sec_bullets:
                     raw_sections.append((sec_hdr, list(sec_bullets)))
+                    section_cats.append(cat_key)
     else:
         for src in active_sources:
             sec_hdr, sec_bullets = _render_source_block_lines(src)
             if sec_bullets:
                 raw_sections.append((sec_hdr, list(sec_bullets)))
+                section_cats.append("")
 
     if not raw_sections:
         return []
@@ -758,13 +761,29 @@ def render_digest_messages(
         target_max_msg = int(max_messages)
         # Если после LLM-склейки (или при её пропуске) объём всё ещё превышает max_messages,
         # равномерно сокращаем лишние пункты в самых длинных рубриках, сохраняя все рубрики в выпуске.
+        def _pick_trim_idx() -> int:
+            # Приоритет урезания: сначала general (до 1, затем до 0), затем прочие не-events, и только в конце events.
+            tiers = (
+                (lambda c: c == "general", 1),
+                (lambda c: c not in ("general", "events"), 1),
+                (lambda c: c == "general", 0),
+                (lambda c: c not in ("general", "events"), 0),
+                (lambda c: c == "events", 1),
+                (lambda c: c == "events", 0),
+            )
+            for cat_pred, min_keep in tiers:
+                best_idx = -1
+                best_len = min_keep
+                for idx, (_, bullets) in enumerate(raw_sections):
+                    if cat_pred(section_cats[idx]) and len(bullets) > best_len:
+                        best_len = len(bullets)
+                        best_idx = idx
+                if best_idx >= 0:
+                    return best_idx
+            return -1
+
         while len(messages) > target_max_msg:
-            longest_idx = -1
-            longest_len = 1
-            for idx, (_, bullets) in enumerate(raw_sections):
-                if len(bullets) > longest_len:
-                    longest_len = len(bullets)
-                    longest_idx = idx
+            longest_idx = _pick_trim_idx()
             if longest_idx < 0:
                 break
             raw_sections[longest_idx][1].pop()

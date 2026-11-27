@@ -5738,5 +5738,74 @@ class DigestChannelTests(unittest.TestCase):
                 self.assertTrue(any(k == "send" and "✅ <b>⏰ Автовыгрузка по расписанию</b>" in t and "Дайджест опубликован" in t for k, t in user_events))
 
 
+class TestEventsPriority(unittest.TestCase):
+    def test_render_digest_messages_overflow_drops_general_before_events(self) -> None:
+        from src.digest_render import VerifiedItem, VerifiedSourceDigest, render_digest_messages
+
+        pad = "подробности обсуждения в чате для проверки переполнения лимита " * 4
+        items = [
+            VerifiedItem(
+                category="events",
+                text="Концерт джаза в Монтевидео 28 ноября в 20:00, вход 500 песо",
+                citations=[(1, "https://t.me/afisha/1")],
+            ),
+            VerifiedItem(
+                category="events",
+                text="Выставка современного искусства 29 ноября в 18:00, вход свободный",
+                citations=[(2, "https://t.me/afisha/2")],
+            ),
+            VerifiedItem(
+                category="events",
+                text="Встреча настольных игр 30 ноября в 19:00, район Поситос",
+                citations=[(3, "https://t.me/afisha/3")],
+            ),
+            VerifiedItem(
+                category="general",
+                text=f"Обсуждение пробок 1: {pad}",
+                citations=[(10, "https://t.me/chat/10")],
+            ),
+            VerifiedItem(
+                category="general",
+                text=f"Обсуждение погоды 2: {pad}",
+                citations=[(11, "https://t.me/chat/11")],
+            ),
+            VerifiedItem(
+                category="general",
+                text=f"Обсуждение очередей 3: {pad}",
+                citations=[(12, "https://t.me/chat/12")],
+            ),
+        ]
+        sections = [
+            VerifiedSourceDigest(
+                username="afisha",
+                title="Афиша и чат",
+                is_channel=False,
+                total_new_messages=6,
+                items=items,
+            )
+        ]
+        posts = render_digest_messages(
+            sections,
+            total_public_sources=1,
+            window_start_ts=int(datetime(2026, 11, 22, 6, 0, tzinfo=timezone.utc).timestamp()),
+            window_end_ts=int(datetime(2026, 11, 22, 12, 0, tzinfo=timezone.utc).timestamp()),
+            timezone_name="America/Montevideo",
+            max_len=700,
+            max_messages=1,
+            group_by_topic=True,
+        )
+        self.assertEqual(len(posts), 1)
+        body = posts[0]
+        self.assertLessEqual(len(body), 700)
+        # Все три мероприятия должны сохраниться, а general — удалиться первым
+        self.assertIn("Концерт джаза в Монтевидео", body)
+        self.assertIn("Выставка современного искусства", body)
+        self.assertIn("Встреча настольных игр", body)
+        self.assertNotIn("Обсуждение очередей 3", body)
+        self.assertNotIn("Обсуждение погоды 2", body)
+        self.assertNotIn("Обсуждение пробок 1", body)
+        self.assertNotIn("Другое важное", body)
+
+
 if __name__ == "__main__":
     unittest.main()
