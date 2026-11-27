@@ -5807,5 +5807,329 @@ class TestEventsPriority(unittest.TestCase):
         self.assertNotIn("Другое важное", body)
 
 
+class TestDigestAutoReactions(unittest.TestCase):
+    def test_digest_store_auto_react_and_cursor_persistence(self) -> None:
+        from src.digest_store import DIGEST_AUTO_REACTIONS, DigestStore
+
+        self.assertEqual(DIGEST_AUTO_REACTIONS, ("👍", "🔥", "❤", "⚡"))
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DigestStore(Path(tmp) / "digest_settings.json")
+            empty = store.load()
+            self.assertTrue(empty.auto_react)
+            self.assertEqual(empty.reaction_cursor, 0)
+
+            store.set_target_channel(-100777888, title="Тест", username="test_digest")
+            toggled = store.update(auto_react=False)
+            self.assertFalse(toggled.auto_react)
+            self.assertFalse(store.load().auto_react)
+
+            committed = store.commit_digest_run(
+                new_cursors={"uruguays": 10},
+                new_recent_items={"uruguays": ["Новость"]},
+                status="ok",
+                summary="1/1",
+                reaction_cursor=5,
+            )
+            self.assertEqual(committed.reaction_cursor, 1)
+            self.assertEqual(store.load().reaction_cursor, 1)
+
+            store.record_run_result(status="skipped", summary="нет новых")
+            self.assertEqual(store.load().reaction_cursor, 1)
+
+    def test_digest_panel_ui_and_toggle_reactions_callback(self) -> None:
+        from unittest.mock import AsyncMock
+        from src.digest_store import DigestStore
+        from src.scheduler import ScheduleStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="123456:TESTTOKEN",
+                ALLOWED_USER_IDS=[111],
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=root / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=storage / "chats",
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule.json",
+                DIGEST_CONFIG_PATH=storage / "digest_settings.json",
+            )
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+            ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
+            ss = ScheduleStore(cfg_local.SCHEDULE_CONFIG_PATH)
+            cs = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            ds.set_target_channel(-100555444, title="Пульс", username="uy_pulse")
+
+            panel_text, panel_kb = bot.build_digest_panel_view(ds.load(), ss.load(), cs.list_chats(), bot_cfg=cfg_local)
+            self.assertIn("Реакции на посты:", panel_text)
+            self.assertIn("след.: 👍", panel_text)
+            flat_btns = {btn.callback_data: btn.text for row in panel_kb.inline_keyboard for btn in row}
+            self.assertEqual(flat_btns.get("digest:toggle_reactions"), "👍 Реакции: вкл")
+
+            shown_panels: list[str] = []
+
+            async def _fake_show(_b, _cid, edit_target=None):
+                txt, _ = bot.build_digest_panel_view(ds.load(), ss.load(), cs.list_chats(), bot_cfg=cfg_local)
+                shown_panels.append(txt)
+
+            fake_cb = SimpleNamespace(
+                from_user=SimpleNamespace(id=111),
+                message=SimpleNamespace(bot=object(), chat=SimpleNamespace(id=111)),
+                answer=AsyncMock(),
+            )
+            with (
+                patch.object(bot, "digest_store", ds),
+                patch.object(bot, "is_user_allowed", return_value=True),
+                patch.object(bot, "_show_digest_panel", AsyncMock(side_effect=_fake_show)),
+            ):
+                asyncio.run(bot.cb_digest_toggle_reactions(fake_cb))
+                self.assertFalse(ds.load().auto_react)
+                self.assertIn("Реакции на посты: <b>выкл.</b>", shown_panels[-1])
+                fake_cb.answer.assert_awaited_with("Автореакции на посты выключены")
+
+                asyncio.run(bot.cb_digest_toggle_reactions(fake_cb))
+                self.assertTrue(ds.load().auto_react)
+                self.assertIn("след.: 👍", shown_panels[-1])
+                fake_cb.answer.assert_awaited_with("Автореакции на посты включены")
+
+    def test_perform_digest_generation_cycles_reactions_across_posts_and_runs(self) -> None:
+        from aiogram.types import ReactionTypeEmoji
+        from src.chat_downloader import save_chat_archive_atomic
+        from src.digest_llm import GeminiDigestClient
+        from src.digest_store import DigestStore
+        from src.scheduler import ScheduleStore
+
+        now_dt = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)
+        now_ts = int(now_dt.timestamp())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            storage = root / "storage"
+            archive_dir = storage / "chats"
+            cfg_local = BotConfig(
+                TELEGRAM_BOT_TOKEN="123456:TESTTOKEN",
+                ALLOWED_USER_IDS=[111],
+                GEMINI_API_KEY="fake-gemini-key",
+                STORAGE_DIR=storage,
+                CHATS_SEED_PATH=root / "chats.txt",
+                CHATS_LIST_PATH=storage / "chats_list.json",
+                CHATS_ARCHIVE_DIR=archive_dir,
+                EXPORTS_DIR=storage / "exports",
+                TELETHON_SESSION_FILE=storage / "telethon_session.txt",
+                GDRIVE_TOKEN_PATH=storage / "gdrive_token.json",
+                GDRIVE_CONFIG_PATH=storage / "gdrive_config.json",
+                SCHEDULE_CONFIG_PATH=storage / "schedule.json",
+                DIGEST_CONFIG_PATH=storage / "digest_settings.json",
+            )
+            cfg_local.ensure_dirs()
+            cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
+            cs = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
+            cs.add_chat("@uruguays")
+            ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
+            ss = ScheduleStore(cfg_local.SCHEDULE_CONFIG_PATH)
+            ds.set_target_channel(-100555444, username="uy_pulse", title="Пульс")
+
+            async def fake_gemini(model: str, payload: dict) -> tuple[int, str]:
+                return 200, json.dumps(
+                    {
+                        "candidates": [
+                            {
+                                "finishReason": "STOP",
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "sources": [
+                                                        {
+                                                            "source_key": "uruguays",
+                                                            "items": [
+                                                                {
+                                                                    "text": "Новость дня в Монтевидео.",
+                                                                    "category": "general",
+                                                                    "source_ids": ["M1"],
+                                                                }
+                                                            ],
+                                                        }
+                                                    ]
+                                                }
+                                            )
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                        "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 20},
+                    }
+                )
+
+            sent_log: list[tuple[int, int, str]] = []
+            reaction_log: list[tuple[int, int, list[str]]] = []
+
+            class ReactionBot:
+                async def send_message(self, chat_id: int, text: str, **kwargs):
+                    msg_id = len(sent_log) + 100
+                    sent_log.append((chat_id, msg_id, text))
+                    return SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=msg_id)
+
+                async def set_message_reaction(self, chat_id: int, message_id: int, reaction=None, **kwargs):
+                    emojis = [
+                        r.emoji if isinstance(r, ReactionTypeEmoji) else str(r)
+                        for r in (reaction or [])
+                    ]
+                    reaction_log.append((chat_id, message_id, emojis))
+                    return True
+
+            fake_bot = ReactionBot()
+            llm = GeminiDigestClient("fake-key", max_retries=0, request_fn=fake_gemini)
+
+            def _write_msg(msg_id: int) -> None:
+                save_chat_archive_atomic(
+                    archive_dir / "uruguays.json",
+                    100,
+                    "Уругвай",
+                    "public_channel",
+                    "uruguays",
+                    msg_id,
+                    [
+                        {
+                            "id": msg_id,
+                            "date_unixtime": str(now_ts - 600),
+                            "from": "Уругвай",
+                            "text": f"Практическая новость #{msg_id} для резидентов Уругвая.",
+                        }
+                    ],
+                )
+
+            # Прогон 1 (2 поста): 👍, 🔥
+            _write_msg(11)
+            with patch.object(bot, "render_digest_messages", return_value=["Пост 1", "Пост 2"]):
+                out1 = asyncio.run(
+                    bot.perform_digest_generation(
+                        fake_bot,
+                        active_chat_store=cs,
+                        active_digest_store=ds,
+                        active_schedule_store=ss,
+                        active_cfg=cfg_local,
+                        active_llm_client=llm,
+                        now_utc=now_dt,
+                    )
+                )
+            self.assertEqual(out1.status, "ok")
+            self.assertEqual(
+                reaction_log,
+                [(-100555444, 100, ["👍"]), (-100555444, 101, ["🔥"])],
+            )
+            self.assertEqual(ds.load().reaction_cursor, 2)
+
+            # Dry-run не ставит реакции и не сдвигает reaction_cursor
+            reaction_log.clear()
+            with patch.object(bot, "render_digest_messages", return_value=["Тест 1", "Тест 2"]):
+                dry_out = asyncio.run(
+                    bot.perform_digest_generation(
+                        fake_bot,
+                        dry_run=True,
+                        preview_chat_id=111,
+                        active_chat_store=cs,
+                        active_digest_store=ds,
+                        active_schedule_store=ss,
+                        active_cfg=cfg_local,
+                        active_llm_client=llm,
+                        now_utc=now_dt,
+                    )
+                )
+            self.assertEqual(dry_out.status, "ok")
+            self.assertEqual(reaction_log, [])
+            self.assertEqual(ds.load().reaction_cursor, 2)
+
+            # Прогон 2 (2 поста): ❤, ⚡ -> круг завершается, cursor становится 0
+            reaction_log.clear()
+            _write_msg(12)
+            with patch.object(bot, "render_digest_messages", return_value=["Пост 3", "Пост 4"]):
+                out2 = asyncio.run(
+                    bot.perform_digest_generation(
+                        fake_bot,
+                        active_chat_store=cs,
+                        active_digest_store=ds,
+                        active_schedule_store=ss,
+                        active_cfg=cfg_local,
+                        active_llm_client=llm,
+                        now_utc=now_dt,
+                    )
+                )
+            self.assertEqual(out2.status, "ok")
+            self.assertEqual(
+                reaction_log,
+                [(-100555444, 104, ["❤"]), (-100555444, 105, ["⚡"])],
+            )
+            self.assertEqual(ds.load().reaction_cursor, 0)
+
+            # Прогон 3 (1 пост): снова 👍
+            reaction_log.clear()
+            _write_msg(13)
+            with patch.object(bot, "render_digest_messages", return_value=["Пост 5"]):
+                out3 = asyncio.run(
+                    bot.perform_digest_generation(
+                        fake_bot,
+                        active_chat_store=cs,
+                        active_digest_store=ds,
+                        active_schedule_store=ss,
+                        active_cfg=cfg_local,
+                        active_llm_client=llm,
+                        now_utc=now_dt,
+                    )
+                )
+            self.assertEqual(out3.status, "ok")
+            self.assertEqual(reaction_log, [(-100555444, 106, ["👍"])])
+            self.assertEqual(ds.load().reaction_cursor, 1)
+
+            # При отключении auto_react реакции не ставятся
+            reaction_log.clear()
+            ds.update(auto_react=False)
+            _write_msg(14)
+            with patch.object(bot, "render_digest_messages", return_value=["Пост 6"]):
+                out4 = asyncio.run(
+                    bot.perform_digest_generation(
+                        fake_bot,
+                        active_chat_store=cs,
+                        active_digest_store=ds,
+                        active_schedule_store=ss,
+                        active_cfg=cfg_local,
+                        active_llm_client=llm,
+                        now_utc=now_dt,
+                    )
+                )
+            self.assertEqual(out4.status, "ok")
+            self.assertEqual(reaction_log, [])
+            self.assertEqual(ds.load().reaction_cursor, 1)
+
+    def test_digest_post_reaction_error_resilience(self) -> None:
+        from unittest.mock import AsyncMock
+
+        bot_invalid = SimpleNamespace(
+            set_message_reaction=AsyncMock(side_effect=RuntimeError("Bad Request: REACTION_INVALID"))
+        )
+        ok_invalid, adv_invalid = asyncio.run(bot._set_digest_post_reaction(bot_invalid, -1001, 10, "⚡"))
+        self.assertFalse(ok_invalid)
+        self.assertTrue(adv_invalid)
+
+        bot_net = SimpleNamespace(
+            set_message_reaction=AsyncMock(side_effect=RuntimeError("Temporary connection reset"))
+        )
+        ok_net, adv_net = asyncio.run(bot._set_digest_post_reaction(bot_net, -1001, 10, "👍"))
+        self.assertFalse(ok_net)
+        self.assertFalse(adv_net)
+
+        bot_no_method = SimpleNamespace()
+        ok_none, adv_none = asyncio.run(bot._set_digest_post_reaction(bot_no_method, -1001, 10, "👍"))
+        self.assertFalse(ok_none)
+        self.assertFalse(adv_none)
+
+
 if __name__ == "__main__":
     unittest.main()

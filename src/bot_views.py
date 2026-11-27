@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from src.config import BotConfig, DEFAULT_GEMINI_API_BASE
-from src.digest_store import DigestSettings
+from src.digest_store import DIGEST_AUTO_REACTIONS, DigestSettings, format_digest_reaction_display
 from src.gdrive_client import GDriveLiveSyncResult, GDriveStatus, GDriveUploadResult
 from src.scheduler import (
     FIXED_TIME_PRESETS,
@@ -736,6 +736,15 @@ def build_digest_panel_view(
     status_line = "🟢 <b>Включён</b> (публикуется автоматически после плановой выгрузки)" if dcfg.enabled else "⏸ <b>Выключен</b>"
     sched_line = html.escape(format_schedule_line(scfg))
     ads_line = "включён" if dcfg.filter_ads else "выключен"
+    next_reaction_emoji = format_digest_reaction_display(
+        DIGEST_AUTO_REACTIONS[dcfg.reaction_cursor % len(DIGEST_AUTO_REACTIONS)]
+    )
+    cycle_display = " ".join(format_digest_reaction_display(e) for e in DIGEST_AUTO_REACTIONS)
+    reactions_line = (
+        f"вкл. ({cycle_display} · след.: {next_reaction_emoji})"
+        if dcfg.auto_react
+        else "выкл."
+    )
 
     lines = [
         "📰 <b>Публичный канал-дайджест (сводки на русском)</b>",
@@ -747,6 +756,7 @@ def build_digest_panel_view(
         f"• Публичных источников: <b>{len(public_sources)}</b>",
         f"• Лимит объёма сводки: <b>до {dcfg.max_messages} сообщ.</b> <i>(~{dcfg.max_messages * 3600:,} симв.)</i>".replace(",", " "),
         f"• Фильтр рекламы: <b>{ads_line}</b>",
+        f"• Реакции на посты: <b>{reactions_line}</b>",
     ]
     if dcfg.custom_instructions:
         lines.append(f"• Доп. инструкции: <i>{html.escape(dcfg.custom_instructions)}</i>")
@@ -809,6 +819,10 @@ def build_digest_panel_view(
     )
     rows.append(
         [
+            InlineKeyboardButton(
+                text=f"👍 Реакции: {'вкл' if dcfg.auto_react else 'выкл'}",
+                callback_data="digest:toggle_reactions",
+            ),
             InlineKeyboardButton(text="✏️ Инструкции", callback_data="digest:set_instructions"),
         ]
     )

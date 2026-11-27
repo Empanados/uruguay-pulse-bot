@@ -20,6 +20,17 @@ DEFAULT_DIGEST_MAX_MESSAGES = 2
 MIN_DIGEST_MAX_MESSAGES = 1
 MAX_DIGEST_MAX_MESSAGES = 10
 DIGEST_MAX_MESSAGES_PRESETS = (1, 2, 3, 4, 5)
+# Канонические строки для Telegram Bot API ReactionTypeEmoji (без variation selector \uFE0F)
+DIGEST_AUTO_REACTIONS: Tuple[str, ...] = ("👍", "🔥", "❤", "⚡")
+_DIGEST_REACTION_DISPLAY_MAP: Dict[str, str] = {
+    "❤": "❤️",
+    "⚡": "⚡️",
+}
+
+
+def format_digest_reaction_display(emoji: str) -> str:
+    """Возвращает человекочитаемый вид эмодзи реакции для интерфейса."""
+    return _DIGEST_REACTION_DISPLAY_MAP.get(emoji, emoji)
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -67,6 +78,8 @@ class DigestSettings:
     target_channel_username: Optional[str] = None
     target_channel_title: Optional[str] = None
     filter_ads: bool = True
+    auto_react: bool = True
+    reaction_cursor: int = 0
     max_messages: int = DEFAULT_DIGEST_MAX_MESSAGES
     custom_instructions: str = ""
     model_chain: List[str] = field(default_factory=list)
@@ -180,6 +193,8 @@ class DigestSettings:
             target_channel_username=_normalize_username(self.target_channel_username),
             target_channel_title=str(self.target_channel_title or "").strip() or None,
             filter_ads=bool(self.filter_ads),
+            auto_react=bool(self.auto_react),
+            reaction_cursor=max(0, _safe_int(self.reaction_cursor, 0)) % len(DIGEST_AUTO_REACTIONS),
             max_messages=clean_max_messages,
             custom_instructions=instructions,
             model_chain=clean_models[:10],
@@ -205,6 +220,8 @@ def _clone_settings(settings: DigestSettings) -> DigestSettings:
         target_channel_username=data["target_channel_username"],
         target_channel_title=data["target_channel_title"],
         filter_ads=bool(data["filter_ads"]),
+        auto_react=bool(data.get("auto_react", True)),
+        reaction_cursor=int(data.get("reaction_cursor", 0)),
         max_messages=int(data.get("max_messages", DEFAULT_DIGEST_MAX_MESSAGES)),
         custom_instructions=str(data["custom_instructions"]),
         model_chain=list(data.get("model_chain") or []),
@@ -279,6 +296,8 @@ class DigestStore:
                 target_channel_username=raw.get("target_channel_username"),
                 target_channel_title=raw.get("target_channel_title"),
                 filter_ads=bool(raw.get("filter_ads", True)),
+                auto_react=bool(raw.get("auto_react", True)),
+                reaction_cursor=_safe_int(raw.get("reaction_cursor"), 0),
                 max_messages=_safe_int(raw.get("max_messages"), DEFAULT_DIGEST_MAX_MESSAGES),
                 custom_instructions=str(raw.get("custom_instructions") or ""),
                 model_chain=raw.get("model_chain") if isinstance(raw.get("model_chain"), list) else [],
@@ -365,6 +384,7 @@ class DigestStore:
         *,
         enabled: Optional[bool] = None,
         filter_ads: Optional[bool] = None,
+        auto_react: Optional[bool] = None,
         max_messages: Optional[int] = None,
         custom_instructions: Optional[str] = None,
     ) -> DigestSettings:
@@ -376,6 +396,8 @@ class DigestStore:
                 current.enabled = bool(enabled)
             if filter_ads is not None:
                 current.filter_ads = bool(filter_ads)
+            if auto_react is not None:
+                current.auto_react = bool(auto_react)
             if max_messages is not None:
                 current.max_messages = max(
                     MIN_DIGEST_MAX_MESSAGES,
@@ -405,6 +427,7 @@ class DigestStore:
         model_used: str = "",
         input_tokens: int = 0,
         output_tokens: int = 0,
+        reaction_cursor: Optional[int] = None,
         window_end_ts: Optional[int] = None,
         now_utc: Optional[datetime] = None,
     ) -> DigestSettings:
@@ -449,6 +472,8 @@ class DigestStore:
             current.total_runs = int(current.total_runs or 0) + 1
             current.total_input_tokens = int(current.total_input_tokens or 0) + max(0, int(input_tokens))
             current.total_output_tokens = int(current.total_output_tokens or 0) + max(0, int(output_tokens))
+            if reaction_cursor is not None:
+                current.reaction_cursor = max(0, _safe_int(reaction_cursor, 0)) % len(DIGEST_AUTO_REACTIONS)
             return self.save(current)
 
     def record_run_result(

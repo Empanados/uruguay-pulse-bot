@@ -30,6 +30,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    ReactionTypeEmoji,
     TelegramObject,
     Update,
 )
@@ -84,7 +85,12 @@ from src.config import BotConfig, config as default_config
 from src.digest_llm import DigestApiError, DigestNotConfiguredError, GeminiDigestClient
 from src.digest_prep import prepare_public_digest_input
 from src.digest_render import build_dedup_prompt_items, render_digest_messages, verify_digest_sources
-from src.digest_store import DIGEST_MAX_MESSAGES_PRESETS, DigestSettings, DigestStore
+from src.digest_store import (
+    DIGEST_AUTO_REACTIONS,
+    DIGEST_MAX_MESSAGES_PRESETS,
+    DigestSettings,
+    DigestStore,
+)
 from src.gdrive_client import (
     GDocsApiDisabledError,
     GDriveApiError,
@@ -940,18 +946,17 @@ async def _send_digest_part_with_retry(
     part_html: str,
     *,
     disable_notification: bool,
-) -> None:
+) -> Any:
     """Отправляет часть дайджеста с ретраем при TelegramRetryAfter и кратковременных сбоях."""
     for attempt in range(3):
         try:
-            await bot.send_message(
+            return await bot.send_message(
                 chat_id=chat_id,
                 text=part_html,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
                 disable_notification=disable_notification,
             )
-            return
         except TelegramRetryAfter as exc:
             wait_sec = min(60.0, float(getattr(exc, "retry_after", 3) or 3) + 0.5)
             if attempt < 2:
@@ -963,6 +968,58 @@ async def _send_digest_part_with_retry(
                 await asyncio.sleep(1.5 * (attempt + 1))
                 continue
             raise
+    return None
+
+
+async def _set_digest_post_reaction(
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
+    emoji: str,
+) -> tuple[bool, bool]:
+    """
+    Ставит одну эмодзи-реакцию на опубликованный пост дайджеста.
+    Возвращает (success, advance_cursor), не срывая публикацию при ошибке API.
+    """
+    set_reaction = getattr(bot, "set_message_reaction", None)
+    if not callable(set_reaction):
+        return False, False
+    for attempt in range(2):
+        try:
+            await set_reaction(
+                chat_id=chat_id,
+                message_id=message_id,
+                reaction=[ReactionTypeEmoji(emoji=emoji)],
+            )
+            return True, True
+        except TelegramRetryAfter as exc:
+            wait_sec = min(15.0, float(getattr(exc, "retry_after", 1) or 1) + 0.5)
+            if attempt == 0:
+                await asyncio.sleep(wait_sec)
+                continue
+            logger.warning(
+                "Не удалось поставить реакцию %s на пост %s в %s (rate limit): %s",
+                emoji,
+                message_id,
+                chat_id,
+                exc,
+            )
+            return False, False
+        except Exception as exc:
+            err_low = str(exc).lower()
+            if attempt == 0 and "not found" in err_low:
+                await asyncio.sleep(0.4)
+                continue
+            logger.warning(
+                "Не удалось поставить реакцию %s на пост %s в %s: %s",
+                emoji,
+                message_id,
+                chat_id,
+                exc,
+            )
+            # Если конкретный эмодзи запрещён в настройках канала, сдвигаем цикл, чтобы не застревать на нём
+            return False, ("reaction_invalid" in err_low)
+    return False, False
 
 
 def _build_llm_client(
@@ -1271,15 +1328,33 @@ async def perform_digest_generation(
         )
 
     published_count = 0
+    publish_dcfg = dcfg if dry_run else ds.load()
+    next_reaction_idx: Optional[int] = (
+        publish_dcfg.reaction_cursor % len(DIGEST_AUTO_REACTIONS)
+        if not dry_run
+        else None
+    )
     try:
         for idx, part_html in enumerate(rendered_parts):
-            await _send_digest_part_with_retry(
+            sent_msg = await _send_digest_part_with_retry(
                 bot,
                 dest_chat_id,
                 part_html,
                 disable_notification=(idx > 0),
             )
             published_count += 1
+            if not dry_run and publish_dcfg.auto_react and next_reaction_idx is not None:
+                msg_id = getattr(sent_msg, "message_id", None)
+                if msg_id is not None:
+                    emoji = DIGEST_AUTO_REACTIONS[next_reaction_idx % len(DIGEST_AUTO_REACTIONS)]
+                    _, should_advance = await _set_digest_post_reaction(
+                        bot,
+                        dest_chat_id,
+                        int(msg_id),
+                        emoji,
+                    )
+                    if should_advance:
+                        next_reaction_idx = (next_reaction_idx + 1) % len(DIGEST_AUTO_REACTIONS)
     except Exception as exc:
         err_msg = f"Не удалось отправить дайджест в канал: {exc}"
         logger.error(err_msg)
@@ -1298,6 +1373,7 @@ async def perform_digest_generation(
                     model_used=gen.primary_model_label,
                     input_tokens=gen.input_tokens,
                     output_tokens=gen.output_tokens,
+                    reaction_cursor=next_reaction_idx,
                     window_end_ts=prepared.window_end_ts,
                     now_utc=now_utc,
                 )
@@ -1344,6 +1420,7 @@ async def perform_digest_generation(
             model_used=gen.primary_model_label,
             input_tokens=gen.input_tokens,
             output_tokens=gen.output_tokens,
+            reaction_cursor=next_reaction_idx,
             window_end_ts=prepared.window_end_ts,
             now_utc=now_utc,
         )
@@ -4127,6 +4204,18 @@ async def cb_digest_toggle_ads(callback: CallbackQuery) -> None:
     if callback.message:
         await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
     await callback.answer("Фильтр рекламы включён" if updated.filter_ads else "Фильтр рекламы выключен")
+
+
+@router.callback_query(F.data == "digest:toggle_reactions")
+async def cb_digest_toggle_reactions(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = digest_store.load()
+    updated = digest_store.update(auto_react=not current.auto_react)
+    if callback.message:
+        await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer("Автореакции на посты включены" if updated.auto_react else "Автореакции на посты выключены")
 
 
 @router.callback_query(F.data == "digest:cycle_max_msg")
