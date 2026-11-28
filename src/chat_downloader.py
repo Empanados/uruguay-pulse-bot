@@ -103,18 +103,71 @@ def parse_chats_config(config_path: Path) -> List[str]:
     return usernames
 
 
+def _coerce_tg_text(value: Any) -> str:
+    """Safely extracts plain text from str or Telethon TextWithEntities-like objects."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if hasattr(value, "text"):
+        inner = getattr(value, "text", None)
+        if isinstance(inner, str):
+            return inner.strip()
+        return str(inner).strip() if inner is not None else ""
+    return str(value).strip()
+
+
+def _extract_poll_text(message: Any) -> str:
+    """
+    Extracts formatted poll question and up to 10 options from MessageMediaPoll
+    (`message.media.poll`) or `message.poll`.
+    """
+    media = getattr(message, "media", None)
+    poll = getattr(media, "poll", None) if media is not None else None
+    if poll is None:
+        poll = getattr(message, "poll", None)
+    if poll is None:
+        return ""
+
+    question = _coerce_tg_text(getattr(poll, "question", None))
+    if not question:
+        return ""
+
+    raw_answers = getattr(poll, "answers", None) or []
+    options: List[str] = []
+    for ans in raw_answers:
+        opt_raw = ans if isinstance(ans, str) else getattr(ans, "text", None)
+        opt = _coerce_tg_text(opt_raw)
+        if opt:
+            options.append(opt)
+        if len(options) >= 10:
+            break
+
+    lines = [f"📊 Опрос: {question}"]
+    if options:
+        lines.append(f"Варианты: {' | '.join(options)}")
+    return "\n".join(lines)
+
+
 def extract_text_entities(message: Any) -> Tuple[str, List[Dict[str, str]]]:
     """
     Extracts plain text and Telegram Desktop-compatible text_entities from a Telethon message.
     Handles UTF-16 code unit offsets safely when emojis/surrogates are present.
     """
     raw_text = getattr(message, "message", None) or ""
+    poll_text = _extract_poll_text(message)
     if not raw_text.strip():
+        if poll_text:
+            return poll_text, [{"type": "plain", "text": poll_text}]
         return "", []
 
     entities = getattr(message, "entities", None) or []
     if not entities:
-        return raw_text.strip(), [{"type": "plain", "text": raw_text.strip()}]
+        plain_text = raw_text.strip()
+        if poll_text:
+            combined = f"{plain_text}\n{poll_text}"
+            return combined, [{"type": "plain", "text": combined}]
+        return plain_text, [{"type": "plain", "text": plain_text}]
 
     utf16_bytes = raw_text.encode("utf-16-le")
     total_units = len(utf16_bytes) // 2
@@ -181,7 +234,12 @@ def extract_text_entities(message: Any) -> Tuple[str, List[Dict[str, str]]]:
     if not result_entities:
         result_entities = [{"type": "plain", "text": raw_text.strip()}]
 
-    return raw_text.strip(), result_entities
+    plain_text = raw_text.strip()
+    if poll_text:
+        plain_text = f"{plain_text}\n{poll_text}"
+        result_entities.append({"type": "plain", "text": f"\n{poll_text}"})
+
+    return plain_text, result_entities
 
 
 def extract_author(message: Any, chat_title: str, chat_id: int) -> Tuple[Optional[str], Optional[str]]:

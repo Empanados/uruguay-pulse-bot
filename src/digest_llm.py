@@ -240,7 +240,9 @@ def build_digest_system_instruction(
         "личных б/у вещей с барахолок в general не включай.\n"
         "   - events («Афиша и встречи»): предстоящие мероприятия, встречи, концерты, клубы, спорт, фестивали "
         "(город, дата, время, место, цена), а также наборы в регулярные кружки/танцы/тренировки без фиксированной даты — "
-        "оформляй их как конкретные события/наборы, но исключай повторы на уровне дня. Если из одного источника идёт несколько "
+        "оформляй их как конкретные события/наборы, но исключай повторы на уровне дня. Опросы-сборы на конкретную "
+        "дату/время/место (например, «📊 Опрос: Погнали на настолки 28.11 в 17:00 в Mercado Ferrando!») тоже считаются "
+        "анонсами предстоящих встреч и должны попадать в `events`. Если из одного источника идёт несколько "
         "событий, объединяй их ОДНИМ пунктом с подбуллитами (например: «**Афиша на 27–29 ноября:**\\n  ◦ Город: событие "
         "(дата, время, цена)\\n  ◦ ...»). Поиск ведущих/компании без готового анонса — в general, не сюда.\n"
         "   - services («Услуги»): реальные предложения и рекомендации услуг (врачи, юристы, переводчики, мастера, ремонт, "
@@ -1546,6 +1548,33 @@ class GeminiDigestClient:
             if clean_drops:
                 out_clusters.append({"item_ids": clean_drops, "merged_text": "", "drop": True})
         return out_clusters, used_model, in_t, out_t
+
+    async def generate_structured_json(
+        self,
+        *,
+        system_instruction: str,
+        user_text: str,
+        schema: Dict[str, Any],
+        temperature: float = 0.15,
+        max_output_tokens: int = 8192,
+        preferred_model: Optional[str] = None,
+        is_map_stage: bool = False,
+    ) -> Tuple[Dict[str, Any], str, int, int]:
+        """Выполняет структурированный JSON-запрос через настроенного LLM-провайдера с fallback-цепочкой."""
+        payload = self._build_payload(
+            system_instruction=system_instruction,
+            user_text=user_text,
+            schema=schema,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+        )
+        self._last_call_ts = time.monotonic()
+        return await self._call_with_fallback(
+            payload,
+            preferred_model=preferred_model or self.primary_model,
+            deprioritized_models=self._deprioritized_models,
+            is_map_stage=is_map_stage,
+        )
 
 
 LLMDigestClient = GeminiDigestClient

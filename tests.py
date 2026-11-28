@@ -7225,5 +7225,137 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
         self.assertIn("Афиша и встречи", rendered_one_dropped[0])
 
 
+class PollSupportTests(unittest.TestCase):
+    def test_poll_text_with_entities_objects(self):
+        class MessageMediaPoll:
+            def __init__(self, poll):
+                self.poll = poll
+
+        poll = SimpleNamespace(
+            question=SimpleNamespace(text="Погнали на настолки 28.11 в 17:00 в Mercado Ferrando!"),
+            answers=[
+                SimpleNamespace(text=SimpleNamespace(text="Иду")),
+                SimpleNamespace(text=SimpleNamespace(text="Думаю")),
+            ],
+        )
+        msg = FakeTelethonMessage(
+            msg_id=501,
+            text="",
+            unix_ts=1_795_350_000,
+            sender=SimpleNamespace(id=77, first_name="Макс", last_name="", username="max"),
+            media=MessageMediaPoll(poll),
+        )
+        expected = (
+            "📊 Опрос: Погнали на настолки 28.11 в 17:00 в Mercado Ferrando!\n"
+            "Варианты: Иду | Думаю"
+        )
+        plain, entities = extract_text_entities(msg)
+        self.assertEqual(plain, expected)
+        self.assertEqual(entities, [{"type": "plain", "text": expected}])
+
+        record = serialize_message(msg, username="boardgames_uy", chat_title="Настолки", chat_id=12345)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record["text"], expected)
+        self.assertEqual(record["media_skipped"], "MessageMediaPoll")
+
+    def test_poll_legacy_str_and_limit_and_nonempty_raw_text(self):
+        answers = [SimpleNamespace(text=f"Вариант {i}") for i in range(1, 13)]
+        poll = SimpleNamespace(
+            question="Когда встречаемся?",
+            answers=answers,
+        )
+        msg = FakeTelethonMessage(
+            msg_id=502,
+            text="",
+            unix_ts=1_795_350_100,
+            media=SimpleNamespace(poll=poll),
+        )
+        plain, entities = extract_text_entities(msg)
+        expected_opts = " | ".join(f"Вариант {i}" for i in range(1, 11))
+        expected = f"📊 Опрос: Когда встречаемся?\nВарианты: {expected_opts}"
+        self.assertEqual(plain, expected)
+        self.assertEqual(entities, [{"type": "plain", "text": expected}])
+        self.assertNotIn("Вариант 11", plain)
+
+        # Редкий случай: непустой raw_text + опрос
+        msg_with_text = FakeTelethonMessage(
+            msg_id=503,
+            text="Голосуем!",
+            unix_ts=1_795_350_200,
+            entities=[MessageEntityTextUrl(offset=0, length=9, url="https://example.com")],
+            media=SimpleNamespace(poll=SimpleNamespace(question="Кто за?", answers=[SimpleNamespace(text="Я")])),
+        )
+        plain2, entities2 = extract_text_entities(msg_with_text)
+        self.assertEqual(plain2, "Голосуем!\n📊 Опрос: Кто за?\nВарианты: Я")
+        self.assertEqual(entities2[-1], {"type": "plain", "text": "\n📊 Опрос: Кто за?\nВарианты: Я"})
+
+    def test_poll_passes_digest_prep_and_prompt_rule(self):
+        from src.chat_downloader import save_chat_archive_atomic
+        from src.digest_llm import build_digest_system_instruction
+        from src.digest_prep import prepare_public_digest_input
+        from src.digest_store import DigestSettings
+
+        now_dt = datetime.now(timezone.utc)
+        now_ts = int(now_dt.timestamp())
+
+        poll_msg = FakeTelethonMessage(
+            msg_id=601,
+            text="",
+            unix_ts=now_ts - 600,
+            sender=SimpleNamespace(id=88, first_name="Аня", last_name="", username="anya"),
+            media=SimpleNamespace(
+                poll=SimpleNamespace(
+                    question=SimpleNamespace(text="Погнали на настолки 28.11 в 17:00 в Mercado Ferrando!"),
+                    answers=[
+                        SimpleNamespace(text=SimpleNamespace(text="Буду")),
+                        SimpleNamespace(text=SimpleNamespace(text="Позже")),
+                    ],
+                )
+            ),
+        )
+        record = serialize_message(poll_msg, username="uy_games", chat_title="Настолки Уругвай", chat_id=202)
+        self.assertIsNotNone(record)
+        assert record is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            archive_dir = storage / "chats"
+            archive_dir.mkdir(parents=True)
+            seed = Path(tmp) / "chats.txt"
+            seed.write_text("", encoding="utf-8")
+
+            cs = ChatListStore(storage / "chats_list.json", archive_dir, seed)
+            cs.add_chats(["@uy_games"])
+
+            save_chat_archive_atomic(
+                archive_path=archive_dir / "uy_games.json",
+                chat_id=202,
+                chat_title="Настолки Уругвай",
+                chat_type="public_supergroup",
+                username="uy_games",
+                last_message_id=601,
+                messages=[record],
+            )
+
+            dcfg = DigestSettings(enabled=True, filter_ads=True)
+            prep = prepare_public_digest_input(
+                chat_store=cs,
+                archive_dir=archive_dir,
+                digest_settings=dcfg,
+                lookback_hours=8,
+                dry_run=False,
+                now_utc=now_dt,
+            )
+            self.assertEqual(len(prep.sources), 1)
+            src = prep.sources[0]
+            self.assertEqual([m.msg_id for m in src.messages], [601])
+            self.assertIn("📊 Опрос: Погнали на настолки 28.11 в 17:00 в Mercado Ferrando!", src.formatted_block)
+
+        sys_prompt = build_digest_system_instruction()
+        self.assertIn("Опросы-сборы", sys_prompt)
+        self.assertIn("events", sys_prompt)
+
+
 if __name__ == "__main__":
     unittest.main()
