@@ -179,6 +179,15 @@ class EventsSettings:
     total_runs: int = 0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
+    weekend_enabled: bool = False
+    weekend_weekday: int = 4
+    weekend_run_time: str = "20:00"
+    weekend_lookahead_days: int = 2
+    weekend_updated_at: Optional[str] = None
+    weekend_last_slot_key: Optional[str] = None
+    weekend_last_run_at: Optional[str] = None
+    weekend_last_run_status: Optional[str] = None
+    weekend_last_run_summary: Optional[str] = None
 
     def normalized(self, fallback_tz: str = DEFAULT_BOT_TIMEZONE) -> "EventsSettings":
         raw_weekday = _safe_int(self.weekday, 6)
@@ -206,6 +215,19 @@ class EventsSettings:
 
         instructions = str(self.custom_instructions or "").strip()[:MAX_CUSTOM_INSTRUCTIONS_LEN]
 
+        raw_weekend_weekday = _safe_int(self.weekend_weekday, 4)
+        clean_weekend_weekday = max(0, min(6, raw_weekend_weekday))
+
+        try:
+            clean_weekend_run_time = parse_run_time(self.weekend_run_time)
+        except ValueError:
+            clean_weekend_run_time = "20:00"
+
+        raw_weekend_lookahead = _safe_int(self.weekend_lookahead_days, 2)
+        clean_weekend_lookahead = max(
+            MIN_LOOKAHEAD_DAYS, min(MAX_LOOKAHEAD_DAYS, raw_weekend_lookahead)
+        )
+
         return EventsSettings(
             enabled=bool(self.enabled),
             weekday=clean_weekday,
@@ -226,6 +248,23 @@ class EventsSettings:
             total_runs=max(0, _safe_int(self.total_runs, 0)),
             total_input_tokens=max(0, _safe_int(self.total_input_tokens, 0)),
             total_output_tokens=max(0, _safe_int(self.total_output_tokens, 0)),
+            weekend_enabled=bool(self.weekend_enabled),
+            weekend_weekday=clean_weekend_weekday,
+            weekend_run_time=clean_weekend_run_time,
+            weekend_lookahead_days=clean_weekend_lookahead,
+            weekend_updated_at=str(self.weekend_updated_at) if self.weekend_updated_at else None,
+            weekend_last_slot_key=(
+                str(self.weekend_last_slot_key) if self.weekend_last_slot_key else None
+            ),
+            weekend_last_run_at=(
+                str(self.weekend_last_run_at) if self.weekend_last_run_at else None
+            ),
+            weekend_last_run_status=(
+                str(self.weekend_last_run_status) if self.weekend_last_run_status else None
+            ),
+            weekend_last_run_summary=(
+                str(self.weekend_last_run_summary) if self.weekend_last_run_summary else None
+            ),
         )
 
 
@@ -329,6 +368,15 @@ class EventsStore:
                 total_runs=_safe_int(raw.get("total_runs"), 0),
                 total_input_tokens=_safe_int(raw.get("total_input_tokens"), 0),
                 total_output_tokens=_safe_int(raw.get("total_output_tokens"), 0),
+                weekend_enabled=bool(raw.get("weekend_enabled", False)),
+                weekend_weekday=_safe_int(raw.get("weekend_weekday"), 4),
+                weekend_run_time=str(raw.get("weekend_run_time") or "20:00"),
+                weekend_lookahead_days=_safe_int(raw.get("weekend_lookahead_days"), 2),
+                weekend_updated_at=raw.get("weekend_updated_at"),
+                weekend_last_slot_key=raw.get("weekend_last_slot_key"),
+                weekend_last_run_at=raw.get("weekend_last_run_at"),
+                weekend_last_run_status=raw.get("weekend_last_run_status"),
+                weekend_last_run_summary=raw.get("weekend_last_run_summary"),
             ).normalized(self.default_timezone)
 
             self._cached_stat_key = stat_key
@@ -358,6 +406,10 @@ class EventsStore:
         max_messages: Optional[int] = None,
         auto_react: Optional[bool] = None,
         custom_instructions: Optional[str] = None,
+        weekend_enabled: Optional[bool] = None,
+        weekend_weekday: Optional[int] = None,
+        weekend_run_time: Optional[str] = None,
+        weekend_lookahead_days: Optional[int] = None,
         now_utc: Optional[datetime] = None,
     ) -> EventsSettings:
         with self._lock:
@@ -366,6 +418,9 @@ class EventsStore:
             prev_weekday = current.weekday
             prev_run_time = current.run_time
             prev_tz = current.timezone
+            was_weekend_enabled = current.weekend_enabled
+            prev_weekend_weekday = current.weekend_weekday
+            prev_weekend_run_time = current.weekend_run_time
 
             if enabled is not None:
                 current.enabled = bool(enabled)
@@ -406,18 +461,46 @@ class EventsStore:
                 current.custom_instructions = str(custom_instructions).strip()[
                     :MAX_CUSTOM_INSTRUCTIONS_LEN
                 ]
+            if weekend_enabled is not None:
+                current.weekend_enabled = bool(weekend_enabled)
+            if weekend_weekday is not None:
+                wwd = int(weekend_weekday)
+                if not (0 <= wwd <= 6):
+                    raise ValueError("День недели должен быть от 0 (Пн) до 6 (Вс).")
+                current.weekend_weekday = wwd
+            if weekend_run_time is not None:
+                current.weekend_run_time = parse_run_time(weekend_run_time)
+            if weekend_lookahead_days is not None:
+                wdays = int(weekend_lookahead_days)
+                if not (MIN_LOOKAHEAD_DAYS <= wdays <= MAX_LOOKAHEAD_DAYS):
+                    raise ValueError(
+                        f"Горизонт должен быть от {MIN_LOOKAHEAD_DAYS} до {MAX_LOOKAHEAD_DAYS} дней."
+                    )
+                current.weekend_lookahead_days = wdays
 
             ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            ref_iso = ref_utc.isoformat(timespec="seconds")
             if (
                 (weekday is not None and current.weekday != prev_weekday)
                 or (run_time is not None and current.run_time != prev_run_time)
                 or (timezone_name is not None and current.timezone != prev_tz)
                 or (enabled is True and not was_enabled)
             ):
-                current.updated_at = ref_utc.isoformat(timespec="seconds")
+                current.updated_at = ref_iso
                 current.last_slot_key = None
             elif current.updated_at is None:
-                current.updated_at = ref_utc.isoformat(timespec="seconds")
+                current.updated_at = ref_iso
+
+            if (
+                (weekend_weekday is not None and current.weekend_weekday != prev_weekend_weekday)
+                or (weekend_run_time is not None and current.weekend_run_time != prev_weekend_run_time)
+                or (timezone_name is not None and current.timezone != prev_tz)
+                or (weekend_enabled is True and not was_weekend_enabled)
+            ):
+                current.weekend_updated_at = ref_iso
+                current.weekend_last_slot_key = None
+            elif current.weekend_updated_at is None:
+                current.weekend_updated_at = ref_iso
 
             return self.save(current, notify=True)
 
@@ -443,11 +526,18 @@ class EventsStore:
         output_tokens: int = 0,
         count_run: bool = False,
         now_utc: Optional[datetime] = None,
+        weekend: bool = False,
     ) -> None:
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        current.last_run_at = ref_utc.isoformat(timespec="seconds")
-        current.last_run_status = status
-        current.last_run_summary = summary
+        ref_iso = ref_utc.isoformat(timespec="seconds")
+        if weekend:
+            current.weekend_last_run_at = ref_iso
+            current.weekend_last_run_status = status
+            current.weekend_last_run_summary = summary
+        else:
+            current.last_run_at = ref_iso
+            current.last_run_status = status
+            current.last_run_summary = summary
         if model_used:
             current.last_model_used = model_used
         if count_run:
@@ -486,6 +576,45 @@ class EventsStore:
             )
             return self.save(current, notify=False)
 
+    def mark_weekend_slot_started(
+        self, slot_key: str, now_utc: Optional[datetime] = None
+    ) -> EventsSettings:
+        with self._lock:
+            current = self.load()
+            ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            current.weekend_last_slot_key = slot_key
+            current.weekend_last_run_at = ref_utc.isoformat(timespec="seconds")
+            current.weekend_last_run_status = "running"
+            return self.save(current, notify=False)
+
+    def mark_weekend_slot_finished(
+        self,
+        slot_key: str,
+        status: str,
+        summary: str,
+        *,
+        model_used: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        count_run: bool = False,
+        now_utc: Optional[datetime] = None,
+    ) -> EventsSettings:
+        with self._lock:
+            current = self.load()
+            current.weekend_last_slot_key = slot_key
+            self._apply_run_metrics(
+                current,
+                status=status,
+                summary=summary,
+                model_used=model_used,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                count_run=count_run,
+                now_utc=now_utc,
+                weekend=True,
+            )
+            return self.save(current, notify=False)
+
     def record_manual_run(
         self,
         status: str,
@@ -496,6 +625,7 @@ class EventsStore:
         output_tokens: int = 0,
         count_run: bool = False,
         now_utc: Optional[datetime] = None,
+        weekend: bool = False,
     ) -> EventsSettings:
         with self._lock:
             current = self.load()
@@ -508,5 +638,6 @@ class EventsStore:
                 output_tokens=output_tokens,
                 count_run=count_run,
                 now_utc=now_utc,
+                weekend=weekend,
             )
             return self.save(current, notify=False)

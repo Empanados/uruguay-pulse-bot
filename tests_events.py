@@ -15,12 +15,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bot
 from src.bot_views import (
+    _format_events_status_short,
     build_events_categories_view,
     build_events_lookahead_view,
     build_events_panel_view,
     build_events_sources_view,
     build_events_time_view,
     build_events_weekday_view,
+    build_events_weekend_time_view,
 )
 from src.config import BotConfig
 from src.digest_llm import GeminiDigestClient
@@ -36,14 +38,20 @@ from src.events_prep import (
 )
 from src.events_render import (
     TELEGRAM_MAX_EVENTS_POST_LEN,
+    build_google_maps_url,
     render_events_messages,
     verify_events_groups,
+    verify_events_items,
 )
 from src.events_scheduler import (
     build_events_slot_key,
+    build_weekend_slot_key,
     compute_next_events_run,
+    compute_next_weekend_run,
     get_due_events_slot,
+    get_due_weekend_slot,
     run_events_scheduler_tick,
+    run_weekend_scheduler_tick,
 )
 from src.events_sources import EventSourceRegistry, RawEvent, SourceFetchResult
 from src.events_store import (
@@ -592,18 +600,16 @@ class TestEventsLlmAndRender(unittest.IsolatedAsyncioTestCase):
                                 {
                                     "text": json.dumps(
                                         {
-                                            "groups": [
+                                            "items": [
                                                 {
+                                                    "event_ids": ["E1"],
                                                     "topic": "music_party",
-                                                    "items": [
-                                                        {
-                                                            "event_ids": ["E1"],
-                                                            "title": "Diego Torres",
-                                                            "date_label": "Чт 3 дек, 21:00",
-                                                            "venue": "Antel Arena",
-                                                            "summary": "Большой сольный концерт.",
-                                                        }
-                                                    ],
+                                                    "is_multiday": False,
+                                                    "title": "Diego Torres",
+                                                    "time_label": "21:00",
+                                                    "venue": "Antel Arena",
+                                                    "price_label": "$ 1500",
+                                                    "summary": "Большой сольный концерт.",
                                                 }
                                             ]
                                         }
@@ -657,6 +663,7 @@ class TestEventsLlmAndRender(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.model_used, "gemini-3.5-flash-lite")
         self.assertEqual(res.input_tokens, 120)
         self.assertEqual(res.output_tokens, 45)
+        self.assertEqual(len(res.raw_items), 1)
         self.assertEqual(len(res.raw_groups), 1)
 
     def test_verify_and_render_cards_holidays_and_splitting(self) -> None:
@@ -726,29 +733,46 @@ class TestEventsLlmAndRender(unittest.IsolatedAsyncioTestCase):
             dropped_category=0,
             deduped_count=0,
         )
-        raw_groups = [
+        raw_items = [
             {
+                "event_ids": ["E999"],
                 "topic": "music_party",
-                "items": [
-                    {"event_ids": ["E999"], "title": "Fake", "date_label": "x", "venue": "y", "summary": "z"},
-                    {"event_ids": ["E1"], "title": "Концерт [E1] **хит**", "date_label": "Сб 5 дек, 20:00", "venue": "Teatro Solís", "summary": "Описание **без** тегов [E1]."},
-                ],
+                "is_multiday": False,
+                "title": "Fake",
+                "time_label": "20:00",
+                "venue": "y",
+                "price_label": "",
+                "summary": "z",
             },
             {
-                "topic": "cinema_art",
-                "items": [
-                    {"event_ids": ["E2", "E3"], "title": "Цикл кино", "date_label": "Вт–Ср 1–2 дек", "venue": "Parque Mauá", "summary": "Показы под открытым небом."},
-                ],
+                "event_ids": ["E1"],
+                "topic": "music_party",
+                "is_multiday": False,
+                "title": "Концерт [E1] **хит**",
+                "time_label": "20:00",
+                "venue": "Teatro Solís",
+                "price_label": "$500",
+                "summary": "Описание **без** тегов [E1].",
             },
-            {"topic": "sports", "items": []},
+            {
+                "event_ids": ["E2", "E3"],
+                "topic": "cinema_art",
+                "is_multiday": True,
+                "title": "Цикл кино",
+                "time_label": "Вт–Ср 1–2 дек",
+                "venue": "Parque Mauá",
+                "price_label": "Бесплатно",
+                "summary": "Показы под открытым небом.",
+            },
         ]
-        verified, dropped = verify_events_groups(raw_groups, batch)
+        verified, dropped = verify_events_items(raw_items, batch)
         self.assertEqual(dropped, 1)
-        self.assertEqual(len(verified["music_party"]), 1)
-        self.assertNotIn("[E1]", verified["music_party"][0].title)
-        self.assertNotIn("**", verified["music_party"][0].summary)
-        self.assertEqual(verified["music_party"][0].primary_url, "https://teatrosolis.org.uy/later")
-        self.assertEqual(len(verified["cinema_art"][0].sub_links), 2)
+        self.assertEqual(list(verified.keys()), ["2026-12-05", "multi"])
+        self.assertEqual(len(verified["2026-12-05"]), 1)
+        self.assertNotIn("[E1]", verified["2026-12-05"][0].title)
+        self.assertNotIn("**", verified["2026-12-05"][0].summary)
+        self.assertEqual(verified["2026-12-05"][0].primary_url, "https://teatrosolis.org.uy/later")
+        self.assertEqual(len(verified["multi"][0].sub_links), 2)
 
         msgs = render_events_messages(
             verified,
@@ -760,12 +784,137 @@ class TestEventsLlmAndRender(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(msgs), 1)
         text = msgs[0]
+        self.assertNotIn("📅", text)
+        self.assertNotIn("📆", text)
         self.assertIn("🧪 <b>ТЕСТОВЫЙ АНОНС МЕРОПРИЯТИЙ</b>", text)
         self.assertIn("🎭 <b>Предстоящие культурные события (30.11 – 06.12)</b>", text)
         self.assertIn("🇺🇾 <i>На этой неделе: <b>День X</b> (4 декабря) — длинные выходные.</i>", text)
-        self.assertNotIn("⚽ <b>Спорт</b>", text)
-        self.assertIn('<b><a href="https://teatrosolis.org.uy/later">Концерт хит</a></b>', text)
+        self.assertIn("🗓 <b>Суббота, 5 декабря</b>", text)
+        self.assertIn("📌 <b>Идёт несколько дней</b>", text)
+        self.assertIn('🎵 <b><a href="https://teatrosolis.org.uy/later">Концерт хит</a></b>', text)
+        self.assertIn("🪙 $500", text)
+        self.assertIn("🪙 Бесплатно", text)
+        self.assertIn("https://www.google.com/maps/search/?api=1&amp;query=Teatro+Sol%C3%ADs%2C+Montevideo%2C+Uruguay", text)
         self.assertLessEqual(len(text), TELEGRAM_MAX_EVENTS_POST_LEN)
+
+    def test_render_day_grouping_maps_price_and_no_calendar17_emoji(self) -> None:
+        tz = ZoneInfo("America/Montevideo")
+        e_sun = NormalizedEvent(
+            event_id="E1",
+            source="sodre",
+            title="Sinfónica",
+            venue="Auditorio Adela Reta",
+            raw_date_text="",
+            start_local=datetime(2026, 11, 29, 20, 0, tzinfo=tz),
+            end_local=datetime(2026, 11, 29, 22, 0, tzinfo=tz),
+            category_slug="musica",
+            theme_hint="music_party",
+            description="",
+            price_info="от $450",
+            event_link="https://sodre.gub.uy/sinfonia",
+        )
+        e_colonia = NormalizedEvent(
+            event_id="E2",
+            source="redtickets",
+            title="Paseo Colonia",
+            venue="Colonia del Sacramento",
+            raw_date_text="",
+            start_local=datetime(2026, 11, 29, 15, 0, tzinfo=tz),
+            end_local=datetime(2026, 11, 29, 17, 0, tzinfo=tz),
+            category_slug="paseos",
+            theme_hint="city_festivals",
+            description="",
+            price_info="",
+            event_link="https://redtickets.uy/colonia",
+        )
+        e_generic = NormalizedEvent(
+            event_id="E3",
+            source="montevideo",
+            title="Feria",
+            venue="Монтевидео",
+            raw_date_text="",
+            start_local=datetime(2026, 11, 30, 12, 0, tzinfo=tz),
+            end_local=datetime(2026, 11, 30, 18, 0, tzinfo=tz),
+            category_slug="recreacion",
+            theme_hint="city_festivals",
+            description="",
+            price_info="",
+            event_link="https://montevideo.gub.uy/feria",
+        )
+        batch = PreparedEventsBatch(
+            events=[e_sun, e_colonia, e_generic],
+            index_map={"E1": e_sun, "E2": e_colonia, "E3": e_generic},
+            holidays=[],
+            window_start_local=date(2026, 11, 29),
+            window_end_local=date(2026, 12, 5),
+            timezone_name="America/Montevideo",
+            formatted_block="",
+            total_raw=3,
+            dropped_undated=0,
+            dropped_out_of_window=0,
+            dropped_category=0,
+            deduped_count=0,
+        )
+        raw_items = [
+            {
+                "event_ids": ["E1"],
+                "topic": "music_party",
+                "is_multiday": False,
+                "title": "Sinfónica",
+                "time_label": "20:00",
+                "venue": "Auditorio Adela Reta",
+                "price_label": "",
+                "summary": "Классический концерт.",
+            },
+            {
+                "event_ids": ["E2"],
+                "topic": "city_festivals",
+                "is_multiday": False,
+                "title": "Paseo Colonia",
+                "time_label": "15:00",
+                "venue": "Colonia del Sacramento",
+                "price_label": "",
+                "summary": "Экскурсия по старому городу.",
+            },
+            {
+                "event_ids": ["E3"],
+                "topic": "city_festivals",
+                "is_multiday": False,
+                "title": "Feria",
+                "time_label": "12:00",
+                "venue": "Монтевидео",
+                "price_label": "Бесплатно",
+                "summary": "Городская ярмарка.",
+            },
+        ]
+        verified, _ = verify_events_items(raw_items, batch)
+        self.assertEqual(list(verified.keys()), ["2026-11-29", "2026-11-30"])
+        # Chronological within 2026-11-29: 15:00 before 20:00
+        self.assertEqual([c.title for c in verified["2026-11-29"]], ["Paseo Colonia", "Sinfónica"])
+        # Fallback price from ev.price_info
+        self.assertEqual(verified["2026-11-29"][1].price_label, "от $450")
+
+        # Google Maps URL rules
+        self.assertEqual(build_google_maps_url("Монтевидео"), "")
+        self.assertEqual(build_google_maps_url("Montevideo"), "")
+        colonia_url = build_google_maps_url("Colonia del Sacramento")
+        self.assertIn("Uruguay", colonia_url)
+        self.assertNotIn("Montevideo", colonia_url)
+
+        msgs = render_events_messages(
+            verified,
+            window_start_local=batch.window_start_local,
+            window_end_local=batch.window_end_local,
+        )
+        out = msgs[0]
+        self.assertNotIn("📅", out)
+        self.assertNotIn("📆", out)
+        self.assertIn("🗓 <b>Воскресенье, 29 ноября</b>", out)
+        self.assertIn("🗓 <b>Понедельник, 30 ноября</b>", out)
+        self.assertNotIn("📌 <b>Идёт несколько дней</b>", out)
+        self.assertIn("🪙 от $450", out)
+        self.assertIn("📍 <i>Монтевидео</i>", out)
+        self.assertNotIn("query=%D0%9C%D0%BE%D0%BD%D1%82%D0%B5%D0%B2%D0%B8%D0%B4%D0%B5%D0%BE", out)
 
 
 class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
@@ -795,15 +944,15 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
                         "content": {
                             "parts": [{
                                 "text": json.dumps({
-                                    "groups": [{
+                                    "items": [{
+                                        "event_ids": ["E1"],
                                         "topic": "music_party",
-                                        "items": [{
-                                            "event_ids": ["E1"],
-                                            "title": "Jazz Night",
-                                            "date_label": "Вт 1 дек, 21:00",
-                                            "venue": "Sala",
-                                            "summary": "Концерт джаза.",
-                                        }],
+                                        "is_multiday": False,
+                                        "title": "Jazz Night",
+                                        "time_label": "21:00",
+                                        "venue": "Sala",
+                                        "price_label": "",
+                                        "summary": "Концерт джаза.",
                                     }]
                                 })
                             }]
@@ -940,12 +1089,178 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
                 build_events_panel_view(ecfg, dcfg, bot_cfg=cfg),
                 build_events_weekday_view(ecfg),
                 build_events_time_view(ecfg),
+                build_events_weekend_time_view(ecfg),
                 build_events_lookahead_view(ecfg),
                 build_events_categories_view(ecfg),
                 build_events_sources_view(ecfg),
             ):
                 self.assertTrue(txt)
                 self.assertTrue(markup.inline_keyboard)
+                self.assertNotIn("📅", txt)
+                self.assertNotIn("📆", txt)
+
+    async def test_weekend_schedule_store_scheduler_and_run(self) -> None:
+        tz = ZoneInfo("America/Montevideo")
+        # Friday 2026-11-27 20:00 Montevideo
+        fri_evening_utc = datetime(2026, 11, 27, 20, 0, tzinfo=tz).astimezone(timezone.utc)
+        # Saturday 2026-11-28 06:00 Montevideo (10h after Friday 20:00 -> within 12h grace)
+        sat_morning_ok_utc = datetime(2026, 11, 28, 6, 0, tzinfo=tz).astimezone(timezone.utc)
+        # Saturday 2026-11-28 09:00 Montevideo (13h after Friday 20:00 -> past 12h grace)
+        sat_morning_late_utc = datetime(2026, 11, 28, 9, 0, tzinfo=tz).astimezone(timezone.utc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            es = EventsStore(Path(tmp) / "events.json")
+            ds = DigestStore(Path(tmp) / "digest.json")
+            ds.save(DigestSettings(target_channel_id=-100888, target_channel_title="Weekend Channel"))
+
+            defaults = es.load()
+            self.assertFalse(defaults.weekend_enabled)
+            self.assertEqual(defaults.weekend_weekday, 4)
+            self.assertEqual(defaults.weekend_run_time, "20:00")
+            self.assertEqual(defaults.weekend_lookahead_days, 2)
+
+            with patch.dict(
+                os.environ,
+                {
+                    "TELEGRAM_BOT_TOKEN": "123:abc",
+                    "GEMINI_API_KEY": "test-key",
+                    "STORAGE_DIR": tmp,
+                },
+                clear=False,
+            ):
+                cfg = BotConfig.from_env()
+
+            # Status short helper checks
+            self.assertEqual(_format_events_status_short(defaults, ds.load(), cfg), "⏸ выключена")
+            wknd_only = es.update(
+                weekend_enabled=True,
+                now_utc=datetime(2026, 11, 27, 19, 0, tzinfo=tz).astimezone(timezone.utc),
+            )
+            self.assertEqual(_format_events_status_short(wknd_only, ds.load(), cfg), "🟢 вых. Пт 20:00")
+
+            # Due slot checks
+            due = get_due_weekend_slot(wknd_only, now_utc=fri_evening_utc)
+            self.assertIsNotNone(due)
+            self.assertEqual(due[0], build_weekend_slot_key(4, "20:00", date(2026, 11, 27)))
+            self.assertIsNotNone(get_due_weekend_slot(wknd_only, now_utc=sat_morning_ok_utc))
+            self.assertIsNone(get_due_weekend_slot(wknd_only, now_utc=sat_morning_late_utc))
+
+            next_run = compute_next_weekend_run(wknd_only, now_utc=fri_evening_utc)
+            self.assertEqual(next_run.date(), date(2026, 11, 27))
+
+            # run_weekend_scheduler_tick executes once per slot
+            ran = await run_weekend_scheduler_tick(
+                es,
+                lambda k: asyncio.sleep(0, result=("ok", f"published {k}")),
+                now_utc=fri_evening_utc,
+            )
+            self.assertTrue(ran)
+            self.assertEqual(es.load().weekend_last_run_status, "ok")
+            ran_again = await run_weekend_scheduler_tick(
+                es,
+                lambda k: asyncio.sleep(0, result=("ok", "dup")),
+                now_utc=sat_morning_ok_utc,
+            )
+            self.assertFalse(ran_again)
+
+            # perform_events_digest_run(mode="weekend") on Friday 20:00 covers Sat-Sun (28.11 - 29.11)
+            class _WeekendRegistry:
+                async def fetch_enabled(self, enabled_ids, *, lookahead_days, now_local, warmup_fn=None):
+                    from src.events_sources import AggregatedFetchResult
+
+                    assert lookahead_days == 2
+                    ev_sat = RawEvent(
+                        source="montevideo",
+                        title="Sat Show",
+                        start_iso="2026-11-28T20:00:00-03:00",
+                        event_link="https://montevideo.gub.uy/sat",
+                        category_slug="musica",
+                    )
+                    return AggregatedFetchResult(
+                        events=[ev_sat],
+                        source_results=[SourceFetchResult(source_id="montevideo", ok=True, events=[ev_sat])],
+                    )
+
+            async def wknd_llm_req(model: str, payload: dict) -> tuple[int, str]:
+                return 200, json.dumps({
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "text": json.dumps({
+                                    "items": [{
+                                        "event_ids": ["E1"],
+                                        "topic": "music_party",
+                                        "is_multiday": False,
+                                        "title": "Субботний концерт",
+                                        "time_label": "20:00",
+                                        "venue": "Teatro Solís",
+                                        "price_label": "Бесплатно",
+                                        "summary": "Отличный вечер.",
+                                    }]
+                                })
+                            }]
+                        }
+                    }],
+                    "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 15},
+                })
+
+            fake_bot = _FakeBot()
+            llm = GeminiDigestClient(
+                api_key="k",
+                primary_model="gemini-4-hydrogen",
+                request_fn=wknd_llm_req,
+            )
+            api_client = UruguayApiClient(request_fn=lambda p, q: asyncio.sleep(0, result=(200, "[]")))
+            outcome = await bot.perform_events_digest_run(
+                fake_bot,
+                mode="weekend",
+                dry_run=False,
+                notify_chat_ids=[111],
+                record_stats=False,
+                active_events_store=es,
+                active_digest_store=ds,
+                active_cfg=cfg,
+                active_llm_client=llm,
+                active_api_client=api_client,
+                active_registry=_WeekendRegistry(),
+                now_utc=fri_evening_utc,
+            )
+            self.assertEqual(outcome.status, "ok")
+            self.assertEqual(outcome.published_messages, 1)
+            msg_html = fake_bot.sent[0]["text"]
+            self.assertIn("🎭 <b>Культурные события на выходные (28.11 – 29.11)</b>", msg_html)
+            self.assertIn("🗓 <b>Суббота, 28 ноября</b>", msg_html)
+            # Saturday morning misfire catch-up (sat_morning_ok_utc) MUST still cover Sat-Sun (28.11 - 29.11)
+            # and manual weekend run (record_stats=True) must update weekend_last_run_* without overwriting weekly last_run_*
+            es.mark_slot_finished(
+                build_events_slot_key(6, "20:00", date(2026, 11, 22)),
+                "ok",
+                "weekly ok",
+                now_utc=fri_evening_utc,
+            )
+            sat_bot = _FakeBot()
+            sat_outcome = await bot.perform_events_digest_run(
+                sat_bot,
+                mode="weekend",
+                dry_run=False,
+                notify_chat_ids=[111],
+                record_stats=True,
+                active_events_store=es,
+                active_digest_store=ds,
+                active_cfg=cfg,
+                active_llm_client=llm,
+                active_api_client=api_client,
+                active_registry=_WeekendRegistry(),
+                now_utc=sat_morning_ok_utc,
+            )
+            self.assertEqual(sat_outcome.status, "ok")
+            sat_html = sat_bot.sent[0]["text"]
+            self.assertIn("🎭 <b>Культурные события на выходные (28.11 – 29.11)</b>", sat_html)
+            self.assertIn("🗓 <b>Суббота, 28 ноября</b>", sat_html)
+            reloaded = es.load()
+            self.assertEqual(reloaded.last_run_summary, "weekly ok")
+            self.assertEqual(reloaded.weekend_last_run_status, "ok")
+            self.assertIn("карточек: 1", reloaded.weekend_last_run_summary or "")
 
 
 if __name__ == "__main__":

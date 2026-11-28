@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import html
 import io
 import logging
@@ -74,6 +74,7 @@ from src.bot_views import (
     build_events_sources_view,
     build_events_time_view,
     build_events_weekday_view,
+    build_events_weekend_time_view,
     build_gdrive_guide_view as _views_build_gdrive_guide_view,
     build_gdrive_panel_view as _views_build_gdrive_panel_view,
     build_chat_added_keyboard,
@@ -103,7 +104,7 @@ from src.digest_store import (
 )
 from src.events_llm import generate_events_digest
 from src.events_prep import prepare_events_batch
-from src.events_render import render_events_messages, verify_events_groups
+from src.events_render import render_events_messages, verify_events_items
 from src.events_scheduler import events_scheduler_loop
 from src.events_store import (
     ALL_EVENT_SOURCES,
@@ -213,6 +214,7 @@ class BotStates(StatesGroup):
     waiting_digest_instructions = State()
     waiting_digest_models = State()
     waiting_events_time = State()
+    waiting_events_weekend_time = State()
     waiting_events_lookahead = State()
 
 
@@ -1794,6 +1796,7 @@ async def _notify_events_admins(
 async def perform_events_digest_run(
     bot: Bot,
     *,
+    mode: str = "weekly",
     dry_run: bool = False,
     preview_chat_id: Optional[int] = None,
     notify_chat_ids: Optional[Sequence[int]] = None,
@@ -1811,18 +1814,37 @@ async def perform_events_digest_run(
     es = active_events_store or events_store
     ds = active_digest_store or digest_store
     acfg = active_cfg or cfg
+    mode_norm = "weekend" if mode == "weekend" else "weekly"
+    is_weekend = mode_norm == "weekend"
+    retry_cb = "ev:publish_weekend" if is_weekend else "ev:publish_now"
 
     async with _events_pipeline_lock:
         ecfg = es.load()
         dcfg = ds.load()
+        effective_lookahead = (
+            ecfg.weekend_lookahead_days if is_weekend else ecfg.lookahead_days
+        )
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         now_local = ref_utc.astimezone(ZoneInfo(ecfg.timezone))
+        if is_weekend:
+            days_to_sat = 0 if now_local.weekday() == 5 else (5 - now_local.weekday()) % 7
+            weekend_start_date = now_local.date() + timedelta(days=days_to_sat)
+            fetch_lookahead = max(effective_lookahead, days_to_sat + effective_lookahead - 1)
+        else:
+            weekend_start_date = None
+            fetch_lookahead = effective_lookahead
 
         if active_llm_client is None and not acfg.has_llm_credentials(dry_run=dry_run):
             err = _missing_llm_key_message(acfg, dry_run=dry_run)
             short_err = "нет GEMINI_API_KEY" if acfg.is_gemini_provider() else "нет LLM_API_KEY"
             if not dry_run and record_stats:
-                es.record_manual_run(status="error", summary=short_err, count_run=False, now_utc=ref_utc)
+                es.record_manual_run(
+                    status="error",
+                    summary=short_err,
+                    count_run=False,
+                    now_utc=ref_utc,
+                    weekend=is_weekend,
+                )
             if dry_run and preview_chat_id is not None:
                 await send_safe_message(bot, preview_chat_id, f"❌ {html.escape(err)}")
             elif not dry_run:
@@ -1844,7 +1866,13 @@ async def perform_events_digest_run(
         if not ecfg.enabled_sources:
             skip_msg = "не выбраны источники мероприятий"
             if not dry_run and record_stats:
-                es.record_manual_run(status="skipped", summary=skip_msg, count_run=False, now_utc=ref_utc)
+                es.record_manual_run(
+                    status="skipped",
+                    summary=skip_msg,
+                    count_run=False,
+                    now_utc=ref_utc,
+                    weekend=is_weekend,
+                )
             if dry_run and preview_chat_id is not None:
                 await send_safe_message(
                     bot,
@@ -1877,7 +1905,7 @@ async def perform_events_digest_run(
 
             fetch_res = await registry.fetch_enabled(
                 ecfg.enabled_sources,
-                lookahead_days=ecfg.lookahead_days,
+                lookahead_days=fetch_lookahead,
                 now_local=now_local,
                 warmup_fn=api_client.fetch_holidays,
             )
@@ -1887,9 +1915,15 @@ async def perform_events_digest_run(
                 err_detail = "; ".join(fetch_res.errors) or err_summary
                 logger.error("🎭 Ошибка сбора афиши: %s", err_detail)
                 if not dry_run and record_stats:
-                    es.record_manual_run(status="error", summary=err_summary, count_run=False, now_utc=ref_utc)
+                    es.record_manual_run(
+                        status="error",
+                        summary=err_summary,
+                        count_run=False,
+                        now_utc=ref_utc,
+                        weekend=is_weekend,
+                    )
                 retry_kb = InlineKeyboardMarkup(
-                    inline_keyboard=[[InlineKeyboardButton(text="🔄 Повторить сейчас", callback_data="ev:publish_now")]]
+                    inline_keyboard=[[InlineKeyboardButton(text="🔄 Повторить сейчас", callback_data=retry_cb)]]
                 )
                 if dry_run and preview_chat_id is not None:
                     await send_safe_message(
@@ -1914,16 +1948,23 @@ async def perform_events_digest_run(
             batch = prepare_events_batch(
                 fetch_res.events,
                 fetch_res.holidays_raw,
-                lookahead_days=ecfg.lookahead_days,
+                lookahead_days=effective_lookahead,
                 categories_filter=ecfg.categories_filter,
                 timezone_name=ecfg.timezone,
                 now_utc=ref_utc,
+                window_start_override=weekend_start_date,
             )
 
             if not batch.events:
                 skip_summary = "событий на период не найдено"
                 if not dry_run and record_stats:
-                    es.record_manual_run(status="skipped", summary=skip_summary, count_run=False, now_utc=ref_utc)
+                    es.record_manual_run(
+                        status="skipped",
+                        summary=skip_summary,
+                        count_run=False,
+                        now_utc=ref_utc,
+                        weekend=is_weekend,
+                    )
                 diag = (
                     f"всего сырых: {batch.total_raw}, без дат: {batch.dropped_undated}, "
                     f"вне окна: {batch.dropped_out_of_window}, по категориям: {batch.dropped_category}"
@@ -1958,18 +1999,25 @@ async def perform_events_digest_run(
                     batch,
                     custom_instructions=ecfg.custom_instructions,
                     max_messages=ecfg.max_messages,
+                    mode=mode_norm,
                 )
             except Exception as exc:
                 err_msg = f"Ошибка LLM при генерации афиши: {exc}"
                 logger.error("🎭 %s", err_msg)
                 if not dry_run and record_stats:
-                    es.record_manual_run(status="error", summary=err_msg[:200], count_run=False, now_utc=ref_utc)
+                    es.record_manual_run(
+                        status="error",
+                        summary=err_msg[:200],
+                        count_run=False,
+                        now_utc=ref_utc,
+                        weekend=is_weekend,
+                    )
                 if dry_run and preview_chat_id is not None:
                     await send_safe_message(bot, preview_chat_id, f"❌ {html.escape(err_msg)}")
                 else:
                     retry_kb = InlineKeyboardMarkup(
                         inline_keyboard=[
-                            [InlineKeyboardButton(text="🔄 Повторить сейчас", callback_data="ev:publish_now")]
+                            [InlineKeyboardButton(text="🔄 Повторить сейчас", callback_data=retry_cb)]
                         ]
                     )
                     await _notify_events_admins(
@@ -1987,15 +2035,16 @@ async def perform_events_digest_run(
                     error=err_msg,
                 )
 
-            verified_by_topic, dropped_unverified = verify_events_groups(gen.raw_groups, batch)
-            rendered_cards = sum(len(cards) for cards in verified_by_topic.values())
+            verified_by_day, dropped_unverified = verify_events_items(gen.raw_items, batch)
+            rendered_cards = sum(len(cards) for cards in verified_by_day.values())
             rendered_parts = render_events_messages(
-                verified_by_topic,
+                verified_by_day,
                 window_start_local=batch.window_start_local,
                 window_end_local=batch.window_end_local,
                 holidays=batch.holidays,
                 dry_run=dry_run,
                 max_messages=ecfg.max_messages,
+                mode=mode_norm,
             )
 
             if not rendered_parts:
@@ -2009,6 +2058,7 @@ async def perform_events_digest_run(
                         output_tokens=gen.output_tokens,
                         count_run=False,
                         now_utc=ref_utc,
+                        weekend=is_weekend,
                     )
                 if dry_run and preview_chat_id is not None:
                     await send_safe_message(
@@ -2056,9 +2106,10 @@ async def perform_events_digest_run(
                         output_tokens=gen.output_tokens,
                         count_run=False,
                         now_utc=ref_utc,
+                        weekend=is_weekend,
                     )
                 retry_kb = InlineKeyboardMarkup(
-                    inline_keyboard=[[InlineKeyboardButton(text="🔄 Повторить сейчас", callback_data="ev:publish_now")]]
+                    inline_keyboard=[[InlineKeyboardButton(text="🔄 Повторить сейчас", callback_data=retry_cb)]]
                 )
                 if dry_run and preview_chat_id is not None:
                     await send_safe_message(bot, preview_chat_id, f"❌ {html.escape(err_msg)}")
@@ -2096,6 +2147,7 @@ async def perform_events_digest_run(
                     output_tokens=gen.output_tokens,
                     count_run=True,
                     now_utc=ref_utc,
+                    weekend=is_weekend,
                 )
 
             warn_block = ""
@@ -5427,7 +5479,19 @@ async def cb_events_toggle(callback: CallbackQuery) -> None:
     updated = events_store.update(enabled=not current.enabled)
     if callback.message:
         await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
-    await callback.answer("Афиша включена" if updated.enabled else "Афиша выключена")
+    await callback.answer("Недельная афиша включена" if updated.enabled else "Недельная афиша выключена")
+
+
+@router.callback_query(F.data == "ev:weekend_toggle")
+async def cb_events_weekend_toggle(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = events_store.load()
+    updated = events_store.update(weekend_enabled=not current.weekend_enabled)
+    if callback.message:
+        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer("Афиша выходных включена" if updated.weekend_enabled else "Афиша выходных выключена")
 
 
 @router.callback_query(F.data == "ev:cycle_max_msg")
@@ -5543,6 +5607,73 @@ async def fsm_events_time(message: Message, state: FSMContext) -> None:
     )
 
 
+@router.callback_query(F.data == "ev:weekend_time_menu")
+async def cb_events_weekend_time_menu(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    text, kb = build_events_weekend_time_view(events_store.load())
+    if callback.message:
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("ev:weekend_time_preset:"))
+async def cb_events_weekend_time_preset(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    raw_time = (callback.data or "").split(":", 2)[-1]
+    try:
+        updated = events_store.update(weekend_run_time=raw_time)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    if callback.message:
+        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer(f"Время выходных: {updated.weekend_run_time}")
+
+
+@router.callback_query(F.data == "ev:weekend_time_custom")
+async def cb_events_weekend_time_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_events_weekend_time)
+    if callback.message:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "🕒 Отправьте время публикации афиши выходных в формате <code>ЧЧ:ММ</code> (например <code>20:00</code>).\n"
+            "Для отмены отправьте /cancel.",
+        )
+    await callback.answer()
+
+
+@router.message(BotStates.waiting_events_weekend_time)
+async def fsm_events_weekend_time(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    try:
+        parsed_time = parse_run_time(message.text or "")
+        updated = events_store.update(weekend_run_time=parsed_time)
+    except ValueError as exc:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            f"⚠️ {html.escape(str(exc))}\nПопробуйте снова (например <code>20:00</code>) или отправьте /cancel.",
+        )
+        return
+    await state.clear()
+    panel_text, panel_kb = _views_build_events_panel_view(updated, digest_store.load(), bot_cfg=cfg)
+    await send_safe_message(
+        message.bot,
+        message.chat.id,
+        f"✅ Время публикации афиши выходных обновлено: <b>{updated.weekend_run_time}</b>.\n\n{panel_text}",
+        reply_markup=panel_kb,
+    )
+
+
 @router.callback_query(F.data == "ev:lookahead_menu")
 async def cb_events_lookahead_menu(callback: CallbackQuery) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
@@ -5581,7 +5712,7 @@ async def cb_events_lookahead_custom(callback: CallbackQuery, state: FSMContext)
         await send_safe_message(
             callback.message.bot,
             callback.message.chat.id,
-            "📆 Отправьте горизонт планирования в днях от <code>1</code> до <code>30</code> (например <code>7</code> или <code>14</code>).\n"
+            "🗓 Отправьте горизонт планирования в днях от <code>1</code> до <code>30</code> (например <code>7</code> или <code>14</code>).\n"
             "Для отмены отправьте /cancel.",
         )
     await callback.answer()
@@ -5715,8 +5846,7 @@ async def cb_events_srcs_all(callback: CallbackQuery) -> None:
     await callback.answer("Включены все 6 источников")
 
 
-@router.callback_query(F.data == "ev:test")
-async def cb_events_test(callback: CallbackQuery) -> None:
+async def _launch_events_test_callback(callback: CallbackQuery, *, mode: str) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
@@ -5728,15 +5858,17 @@ async def cb_events_test(callback: CallbackQuery) -> None:
         return
     chat_id = callback.message.chat.id
     bot = callback.message.bot
-    status_msg = await send_safe_message(bot, chat_id, "🧪 Собираю тестовую афишу в личку...")
+    label = "афишу выходных" if mode == "weekend" else "афишу"
+    status_msg = await send_safe_message(bot, chat_id, f"🧪 Собираю тестовую {label} в личку...")
 
-    async def _stage(label: str) -> None:
+    async def _stage(stage_lbl: str) -> None:
         if status_msg is not None:
-            await _safe_edit_text(status_msg, f"🧪 <b>Тест афиши:</b> {html.escape(label)}")
+            await _safe_edit_text(status_msg, f"🧪 <b>Тест ({mode}):</b> {html.escape(stage_lbl)}")
 
     async def _run_test() -> None:
         await perform_events_digest_run(
             bot,
+            mode=mode,
             dry_run=True,
             preview_chat_id=chat_id,
             stage_callback=_stage,
@@ -5744,18 +5876,17 @@ async def cb_events_test(callback: CallbackQuery) -> None:
 
     task = _try_launch_background_events(
         _run_test,
-        "Тест афиши",
+        f"Тест {label}",
         notify_bot=bot,
         notify_chat_id=chat_id,
     )
     if task is None:
         await callback.answer("⏳ Афиша уже формируется.", show_alert=True)
         return
-    await callback.answer("Запущен тестовый сбор афиши")
+    await callback.answer(f"Запущен тестовый сбор ({mode})")
 
 
-@router.callback_query(F.data == "ev:publish_now")
-async def cb_events_publish_now(callback: CallbackQuery) -> None:
+async def _launch_events_publish_callback(callback: CallbackQuery, *, mode: str) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
@@ -5770,15 +5901,17 @@ async def cb_events_publish_now(callback: CallbackQuery) -> None:
         return
     chat_id = callback.message.chat.id
     bot = callback.message.bot
-    status_msg = await send_safe_message(bot, chat_id, "🚀 Собираю и публикую афишу в канал...")
+    label = "афишу выходных" if mode == "weekend" else "афишу"
+    status_msg = await send_safe_message(bot, chat_id, f"🚀 Собираю и публикую {label} в канал...")
 
-    async def _stage(label: str) -> None:
+    async def _stage(stage_lbl: str) -> None:
         if status_msg is not None:
-            await _safe_edit_text(status_msg, f"🚀 <b>Афиша:</b> {html.escape(label)}")
+            await _safe_edit_text(status_msg, f"🚀 <b>Афиша ({mode}):</b> {html.escape(stage_lbl)}")
 
     async def _run_live() -> None:
         await perform_events_digest_run(
             bot,
+            mode=mode,
             dry_run=False,
             notify_chat_ids=[chat_id],
             stage_callback=_stage,
@@ -5786,14 +5919,34 @@ async def cb_events_publish_now(callback: CallbackQuery) -> None:
 
     task = _try_launch_background_events(
         _run_live,
-        "Публикация афиши",
+        f"Публикация {label}",
         notify_bot=bot,
         notify_chat_id=chat_id,
     )
     if task is None:
         await callback.answer("⏳ Афиша уже формируется.", show_alert=True)
         return
-    await callback.answer("Запущена публикация афиши")
+    await callback.answer(f"Запущена публикация ({mode})")
+
+
+@router.callback_query(F.data == "ev:test")
+async def cb_events_test(callback: CallbackQuery) -> None:
+    await _launch_events_test_callback(callback, mode="weekly")
+
+
+@router.callback_query(F.data == "ev:test_weekend")
+async def cb_events_test_weekend(callback: CallbackQuery) -> None:
+    await _launch_events_test_callback(callback, mode="weekend")
+
+
+@router.callback_query(F.data == "ev:publish_now")
+async def cb_events_publish_now(callback: CallbackQuery) -> None:
+    await _launch_events_publish_callback(callback, mode="weekly")
+
+
+@router.callback_query(F.data == "ev:publish_weekend")
+async def cb_events_publish_weekend(callback: CallbackQuery) -> None:
+    await _launch_events_publish_callback(callback, mode="weekend")
 
 
 @router.message()
@@ -6026,6 +6179,7 @@ def _build_scheduled_events_callback(
         target_ids = sorted(acfg.get_allowed_user_ids())
         outcome = await perform_events_digest_run(
             bot,
+            mode="weekly",
             dry_run=False,
             notify_chat_ids=target_ids,
             record_stats=False,
@@ -6043,6 +6197,37 @@ def _build_scheduled_events_callback(
         return outcome.status, outcome.summary
 
     return _scheduled_events_callback
+
+
+def _build_scheduled_weekend_events_callback(
+    bot: Bot,
+    *,
+    active_cfg: Optional[BotConfig] = None,
+) -> Callable[[str], Awaitable[tuple[str, str]]]:
+    acfg = active_cfg or cfg
+
+    async def _scheduled_weekend_events_callback(slot_key: str) -> tuple[str, str]:
+        target_ids = sorted(acfg.get_allowed_user_ids())
+        outcome = await perform_events_digest_run(
+            bot,
+            mode="weekend",
+            dry_run=False,
+            notify_chat_ids=target_ids,
+            record_stats=False,
+            active_cfg=acfg,
+        )
+        events_store.mark_weekend_slot_finished(
+            slot_key,
+            outcome.status,
+            outcome.summary,
+            model_used=outcome.model_used,
+            input_tokens=outcome.input_tokens,
+            output_tokens=outcome.output_tokens,
+            count_run=(outcome.status in ("ok", "partial")),
+        )
+        return outcome.status, outcome.summary
+
+    return _scheduled_weekend_events_callback
 
 
 def _build_cron_trigger_callback(
@@ -6092,6 +6277,9 @@ async def main() -> None:
 
     _scheduled_run_callback = _build_scheduled_run_callback(bot, active_cfg=cfg)
     _scheduled_events_callback = _build_scheduled_events_callback(bot, active_cfg=cfg)
+    _scheduled_weekend_events_callback = _build_scheduled_weekend_events_callback(
+        bot, active_cfg=cfg
+    )
 
     webhook_base_url = resolve_webhook_url(cfg)
     use_webhook = cfg.BOT_MODE == "webhook" or (cfg.BOT_MODE != "polling" and bool(webhook_base_url))
@@ -6115,6 +6303,7 @@ async def main() -> None:
             events_scheduler_loop(
                 events_store,
                 _scheduled_events_callback,
+                weekend_run_callback=_scheduled_weekend_events_callback,
                 can_run=lambda: (
                     digest_store.load().target_channel_id is not None
                     and cfg.has_llm_credentials(dry_run=False)

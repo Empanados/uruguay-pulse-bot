@@ -10,7 +10,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from src.config import BotConfig, DEFAULT_GEMINI_API_BASE
 from src.digest_store import DIGEST_AUTO_REACTIONS, DigestSettings, format_digest_reaction_display
-from src.events_scheduler import compute_next_events_run
+from src.events_scheduler import compute_next_events_run, compute_next_weekend_run
 from src.events_store import (
     ALL_EVENT_SOURCES,
     ALL_MONTEVIDEO_CATEGORIES,
@@ -106,15 +106,20 @@ def _format_events_status_short(
 ) -> str:
     norm = ecfg.normalized()
     wd_short = WEEKDAY_SHORT_RU[norm.weekday]
+    wknd_short = WEEKDAY_SHORT_RU[norm.weekend_weekday]
     if not bot_cfg.has_llm_credentials(dry_run=False):
         if bot_cfg.has_llm_credentials(dry_run=True):
             return "🟡 только тест-ключ"
         return "🔴 нет GEMINI_API_KEY" if bot_cfg.is_gemini_provider() else "🔴 нет LLM_API_KEY"
     if dcfg.target_channel_id is None:
         return "🟡 канал дайджеста не подключён"
+    if norm.enabled and norm.weekend_enabled:
+        return f"🟢 {wd_short} {norm.run_time} + {wknd_short} {norm.weekend_run_time}"
     if norm.enabled:
         return f"🟢 {wd_short} {norm.run_time} ({norm.lookahead_days} дн.)"
-    return f"⏸ выключена ({wd_short} {norm.run_time})"
+    if norm.weekend_enabled:
+        return f"🟢 вых. {wknd_short} {norm.weekend_run_time}"
+    return "⏸ выключена"
 
 
 def _is_channel_entry(entry: Dict[str, Any]) -> bool:
@@ -1451,16 +1456,16 @@ def build_events_panel_view(
     *,
     bot_cfg: BotConfig,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Строит панель управления еженедельной афишей мероприятий (/events)."""
+    """Строит панель управления афишей мероприятий (/events)."""
     ecfg = events_cfg.normalized()
     dcfg = digest_cfg.normalized()
 
-    if not ecfg.enabled:
+    if not ecfg.enabled and not ecfg.weekend_enabled:
         status_line = "⏸ <b>Выключена</b>"
     elif dcfg.target_channel_id is None:
         status_line = "🟡 <b>Канал дайджеста не подключён</b>"
     else:
-        status_line = "🟢 <b>Включена</b>"
+        status_line = "🟢 <b>Активна</b>"
 
     if dcfg.target_channel_id is not None:
         ch_label = html.escape(dcfg.target_channel_label())
@@ -1473,19 +1478,45 @@ def build_events_panel_view(
 
     wd_full = WEEKDAY_NAMES_RU[ecfg.weekday]
     wd_short = WEEKDAY_SHORT_RU[ecfg.weekday]
+    wknd_full = WEEKDAY_NAMES_RU[ecfg.weekend_weekday]
+    wknd_short = WEEKDAY_SHORT_RU[ecfg.weekend_weekday]
     now_utc = datetime.now(timezone.utc)
     next_local = compute_next_events_run(ecfg, now_utc=now_utc)
-    sched_line = f"<b>{wd_full} в {ecfg.run_time}</b> (<code>{html.escape(ecfg.timezone)}</code>)"
+    next_weekend_local = compute_next_weekend_run(ecfg, now_utc=now_utc)
+
+    weekly_icon = "🟢" if ecfg.enabled else "⏸"
+    weekly_sched = (
+        f"{weekly_icon} <b>Недельная афиша:</b> {wd_full} в {ecfg.run_time}, горизонт {ecfg.lookahead_days} дн."
+    )
     if ecfg.enabled:
-        sched_line += f"\n• Ближайший запуск: <b>{next_local.strftime('%d.%m.%Y %H:%M')}</b>"
+        weekly_sched += f"\n  └ след. запуск: <b>{next_local.strftime('%d.%m.%Y %H:%M')}</b>"
+
+    wknd_icon = "🟢" if ecfg.weekend_enabled else "⏸"
+    wknd_sched = (
+        f"{wknd_icon} <b>Афиша выходных:</b> {wknd_full} в {ecfg.weekend_run_time}, {ecfg.weekend_lookahead_days} дн. (Сб–Вс)"
+    )
+    if ecfg.weekend_enabled:
+        wknd_sched += f"\n  └ след. запуск: <b>{next_weekend_local.strftime('%d.%m.%Y %H:%M')}</b>"
+    if ecfg.weekend_last_run_at:
+        try:
+            w_last_dt = datetime.fromisoformat(
+                ecfg.weekend_last_run_at.replace("Z", "+00:00")
+            ).astimezone(ZoneInfo(ecfg.timezone))
+            w_last_str = w_last_dt.strftime("%d.%m.%Y %H:%M")
+        except ValueError:
+            w_last_str = html.escape(str(ecfg.weekend_last_run_at))
+        w_status = html.escape(ecfg.weekend_last_run_status or "ok")
+        wknd_sched += f"\n  └ посл. запуск: {w_last_str} ({w_status})"
+        if ecfg.weekend_last_run_summary:
+            wknd_sched += f" — <i>{html.escape(ecfg.weekend_last_run_summary)}</i>"
 
     lines = [
         "🎭 <b>Афиша мероприятий Уругвая и Монтевидео</b>",
         "",
-        f"• Статус: {status_line}",
+        f"• Статус: {status_line} (<code>{html.escape(ecfg.timezone)}</code>)",
         f"• Целевой канал: {ch_line}",
-        f"• Расписание: {sched_line}",
-        f"• Горизонт: <b>{ecfg.lookahead_days} дн.</b>",
+        f"• {weekly_sched}",
+        f"• {wknd_sched}",
         f"• Объём поста: <b>до {ecfg.max_messages} сообщ.</b>",
         f"• Категории Montevideo: <b>{len(ecfg.categories_filter)} из {len(ALL_MONTEVIDEO_CATEGORIES)}</b>",
         f"• Источники: <b>{len(ecfg.enabled_sources)} из {len(ALL_EVENT_SOURCES)}</b>",
@@ -1501,7 +1532,7 @@ def build_events_panel_view(
             last_str = html.escape(str(ecfg.last_run_at))
         status_txt = html.escape(ecfg.last_run_status or "ok")
         model_suffix = f" · <code>{html.escape(ecfg.last_model_used)}</code>" if ecfg.last_model_used else ""
-        lines.append(f"• Последний запуск: {last_str} ({status_txt}){model_suffix}")
+        lines.append(f"• Последний недельный запуск: {last_str} ({status_txt}){model_suffix}")
         if ecfg.last_run_summary:
             lines.append(f"  <i>{html.escape(ecfg.last_run_summary)}</i>")
 
@@ -1510,29 +1541,41 @@ def build_events_panel_view(
             f"• Всего публикаций: <b>{ecfg.total_runs}</b> · токены: in {ecfg.total_input_tokens:,} / out {ecfg.total_output_tokens:,}".replace(",", " ")
         )
 
-    toggle_label = "⏸ Выключить" if ecfg.enabled else "▶️ Включить"
+    weekly_toggle_label = "⏸ Выкл. неделю" if ecfg.enabled else "▶️ Вкл. неделю"
+    wknd_toggle_label = "⏸ Выкл. выходные" if ecfg.weekend_enabled else "▶️ Вкл. выходные"
     rows: List[List[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text=toggle_label, callback_data="ev:toggle")]
+        [
+            InlineKeyboardButton(text=weekly_toggle_label, callback_data="ev:toggle"),
+            InlineKeyboardButton(text=wknd_toggle_label, callback_data="ev:weekend_toggle"),
+        ]
     ]
     if dcfg.target_channel_id is None:
         rows.append([InlineKeyboardButton(text="📢 Подключить канал в /digest", callback_data="menu:digest")])
     rows.extend(
         [
             [
-                InlineKeyboardButton(text=f"📅 День: {wd_short}", callback_data="ev:weekday_menu"),
-                InlineKeyboardButton(text=f"🕒 Время: {ecfg.run_time}", callback_data="ev:time_menu"),
+                InlineKeyboardButton(text=f"🗓 День нед.: {wd_short}", callback_data="ev:weekday_menu"),
+                InlineKeyboardButton(text=f"🕒 Время нед.: {ecfg.run_time}", callback_data="ev:time_menu"),
             ],
             [
-                InlineKeyboardButton(text=f"📆 Горизонт: {ecfg.lookahead_days} дн.", callback_data="ev:lookahead_menu"),
-                InlineKeyboardButton(text=f"📏 Лимит: {ecfg.max_messages} сообщ.", callback_data="ev:cycle_max_msg"),
+                InlineKeyboardButton(text=f"🗓 Горизонт: {ecfg.lookahead_days} дн.", callback_data="ev:lookahead_menu"),
+                InlineKeyboardButton(
+                    text=f"🕒 Выходные: {wknd_short} {ecfg.weekend_run_time}",
+                    callback_data="ev:weekend_time_menu",
+                ),
             ],
             [
+                InlineKeyboardButton(text=f"📏 Лимит: {ecfg.max_messages}", callback_data="ev:cycle_max_msg"),
                 InlineKeyboardButton(text=f"🏷 Категории ({len(ecfg.categories_filter)})", callback_data="ev:cats_menu"),
                 InlineKeyboardButton(text=f"🔌 Источники ({len(ecfg.enabled_sources)})", callback_data="ev:sources_menu"),
             ],
             [
-                InlineKeyboardButton(text="🧪 Тест в личку", callback_data="ev:test"),
-                InlineKeyboardButton(text="🚀 Опубликовать сейчас", callback_data="ev:publish_now"),
+                InlineKeyboardButton(text="🧪 Тест (неделя)", callback_data="ev:test"),
+                InlineKeyboardButton(text="🧪 Тест (выходные)", callback_data="ev:test_weekend"),
+            ],
+            [
+                InlineKeyboardButton(text="🚀 Опубликовать (нед.)", callback_data="ev:publish_now"),
+                InlineKeyboardButton(text="🚀 Опубликовать (вых.)", callback_data="ev:publish_weekend"),
             ],
             [
                 InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
@@ -1546,7 +1589,7 @@ def build_events_panel_view(
 def build_events_weekday_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
     ecfg = events_cfg.normalized()
     lines = [
-        "📅 <b>День недели публикации афиши</b>",
+        "🗓 <b>День недели публикации афиши</b>",
         "",
         f"Текущий выбор: <b>{WEEKDAY_NAMES_RU[ecfg.weekday]}</b>",
     ]
@@ -1565,7 +1608,7 @@ def build_events_weekday_view(events_cfg: EventsSettings) -> tuple[str, InlineKe
 def build_events_time_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
     ecfg = events_cfg.normalized()
     lines = [
-        "🕒 <b>Время публикации афиши</b>",
+        "🕒 <b>Время публикации еженедельной афиши</b>",
         "",
         f"Текущее время: <b>{ecfg.run_time}</b> (<code>{html.escape(ecfg.timezone)}</code>)",
     ]
@@ -1582,10 +1625,31 @@ def build_events_time_view(events_cfg: EventsSettings) -> tuple[str, InlineKeybo
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def build_events_weekend_time_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
+    ecfg = events_cfg.normalized()
+    wknd_full = WEEKDAY_NAMES_RU[ecfg.weekend_weekday]
+    lines = [
+        "🕒 <b>Время публикации афиши выходных</b>",
+        "",
+        f"День: <b>{wknd_full}</b> · Текущее время: <b>{ecfg.weekend_run_time}</b> (<code>{html.escape(ecfg.timezone)}</code>)",
+    ]
+    preset_btns = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if t == ecfg.weekend_run_time else ''}{t}",
+            callback_data=f"ev:weekend_time_preset:{t}",
+        )
+        for t in EVENTS_TIME_PRESETS
+    ]
+    rows: List[List[InlineKeyboardButton]] = [preset_btns[i : i + 3] for i in range(0, len(preset_btns), 3)]
+    rows.append([InlineKeyboardButton(text="✏️ Ввести своё время (ЧЧ:ММ)", callback_data="ev:weekend_time_custom")])
+    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def build_events_lookahead_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
     ecfg = events_cfg.normalized()
     lines = [
-        "📆 <b>Горизонт планирования афиши</b>",
+        "🗓 <b>Горизонт планирования афиши</b>",
         "",
         f"Текущий горизонт: <b>{ecfg.lookahead_days} дн.</b>",
     ]
