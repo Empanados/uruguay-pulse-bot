@@ -193,12 +193,9 @@ def _normalize_url_key(url: str) -> str:
 
 
 def compute_events_window(now_local: datetime, lookahead_days: int) -> Tuple[date, date]:
-    """Compute inclusive [window_start, window_end] covering upcoming Mon–Sun on Sunday/evenings."""
+    """Compute inclusive [window_start, window_end] starting tomorrow for lookahead_days days."""
     days = max(1, int(lookahead_days))
-    if now_local.weekday() == 6 or now_local.hour >= 18:
-        window_start = now_local.date() + timedelta(days=1)
-    else:
-        window_start = now_local.date()
+    window_start = now_local.date() + timedelta(days=1)
     window_end = window_start + timedelta(days=days - 1)
     return window_start, window_end
 

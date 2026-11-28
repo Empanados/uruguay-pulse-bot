@@ -113,18 +113,9 @@ def parse_spanish_date_text(raw: str, default_year: int) -> Optional[date]:
 
 
 def _select_uruguay_api_period(lookahead_days: int, now_local: Optional[datetime] = None) -> str:
-    """Return 'weekly' only when window_end <= today + 6; otherwise 'monthly'."""
-    days = max(1, lookahead_days)
-    if now_local is not None:
-        if now_local.weekday() == 6 or now_local.hour >= 18:
-            window_start = now_local.date() + timedelta(days=1)
-        else:
-            window_start = now_local.date()
-        window_end = window_start + timedelta(days=days - 1)
-        max_days_ahead = (window_end - now_local.date()).days + 1
-    else:
-        max_days_ahead = days
-    return "weekly" if max_days_ahead <= 7 else "monthly"
+    """Return 'weekly' only when window_end <= today + 6 (lookahead_days <= 6); otherwise 'monthly'."""
+    _ = now_local
+    return "weekly" if max(1, int(lookahead_days)) <= 6 else "monthly"
 
 
 def _opt_str(value: Any) -> Optional[str]:

@@ -58,6 +58,7 @@ from src.events_store import (
 from src.uruguay_api import (
     UruguayApiClient,
     UruguayApiError,
+    _select_uruguay_api_period,
     build_uruguay_source_registry,
     parse_spanish_date_text,
     sanitize_event_url,
@@ -416,21 +417,55 @@ class TestUruguayApiAndRegistry(unittest.IsolatedAsyncioTestCase):
 class TestEventsPrepAndHolidays(unittest.TestCase):
     def test_window_calculation(self) -> None:
         tz = ZoneInfo("America/Montevideo")
-        # Sunday 20:00 -> Mon..Sun
+        # Saturday 14:28 -> Sun 29.11 .. Sat 05.12
+        sat_daytime = datetime(2026, 11, 28, 14, 28, tzinfo=tz)
+        self.assertEqual(
+            compute_events_window(sat_daytime, 7),
+            (date(2026, 11, 29), date(2026, 12, 5)),
+        )
+        # Sunday 20:00 -> Mon 30.11 .. Sun 06.12
         self.assertEqual(
             compute_events_window(datetime(2026, 11, 29, 20, 0, tzinfo=tz), 7),
             (date(2026, 11, 30), date(2026, 12, 6)),
         )
-        # Saturday 19:00 -> Sun..Sat
-        self.assertEqual(
-            compute_events_window(datetime(2026, 11, 28, 19, 0, tzinfo=tz), 7),
-            (date(2026, 11, 29), date(2026, 12, 5)),
-        )
-        # Monday 10:00 -> Mon..Sun
+        # Monday 10:00 -> Tue 01.12 .. Mon 07.12
         self.assertEqual(
             compute_events_window(datetime(2026, 11, 30, 10, 0, tzinfo=tz), 7),
-            (date(2026, 11, 30), date(2026, 12, 6)),
+            (date(2026, 12, 1), date(2026, 12, 7)),
         )
+
+        # Verify event on today (2026-11-28) is dropped while event on today+7 (2026-12-05) is kept
+        sat_batch = prepare_events_batch(
+            [
+                RawEvent(
+                    source="montevideo",
+                    title="Hoy",
+                    category_slug="musica",
+                    start_iso="2026-11-28T20:00:00-03:00",
+                    event_link="https://montevideo.gub.uy/hoy",
+                ),
+                RawEvent(
+                    source="montevideo",
+                    title="Próximo sábado",
+                    category_slug="musica",
+                    start_iso="2026-12-05T20:00:00-03:00",
+                    event_link="https://montevideo.gub.uy/proximo-sabado",
+                ),
+            ],
+            [],
+            lookahead_days=7,
+            now_utc=sat_daytime.astimezone(timezone.utc),
+        )
+        self.assertEqual(sat_batch.window_start_local, date(2026, 11, 29))
+        self.assertEqual(sat_batch.window_end_local, date(2026, 12, 5))
+        self.assertEqual(sat_batch.dropped_out_of_window, 1)
+        self.assertEqual([e.title for e in sat_batch.events], ["Próximo sábado"])
+
+        # UruguayAPI period selection
+        self.assertEqual(_select_uruguay_api_period(7, now_local=sat_daytime), "monthly")
+        self.assertEqual(_select_uruguay_api_period(6, now_local=sat_daytime), "weekly")
+        self.assertEqual(_select_uruguay_api_period(7), "monthly")
+        self.assertEqual(_select_uruguay_api_period(6), "weekly")
 
     def test_strict_dates_overlap_cleanup_and_dedup(self) -> None:
         tz = ZoneInfo("America/Montevideo")
