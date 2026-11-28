@@ -10,6 +10,18 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from src.config import BotConfig, DEFAULT_GEMINI_API_BASE
 from src.digest_store import DIGEST_AUTO_REACTIONS, DigestSettings, format_digest_reaction_display
+from src.events_scheduler import compute_next_events_run
+from src.events_store import (
+    ALL_EVENT_SOURCES,
+    ALL_MONTEVIDEO_CATEGORIES,
+    EVENTS_TIME_PRESETS,
+    EVENT_SOURCE_LABELS,
+    EventsSettings,
+    LOOKAHEAD_DAYS_PRESETS,
+    MONTEVIDEO_CATEGORY_LABELS_RU,
+    WEEKDAY_NAMES_RU,
+    WEEKDAY_SHORT_RU,
+)
 from src.gdrive_client import GDriveLiveSyncResult, GDriveStatus, GDriveUploadResult
 from src.scheduler import (
     FIXED_TIME_PRESETS,
@@ -85,6 +97,24 @@ def _format_digest_status_short(dcfg: DigestSettings, bot_cfg: BotConfig) -> str
     if dcfg.enabled:
         return f"🟢 → {target}"
     return f"⏸ выключен ({target})"
+
+
+def _format_events_status_short(
+    ecfg: EventsSettings,
+    dcfg: DigestSettings,
+    bot_cfg: BotConfig,
+) -> str:
+    norm = ecfg.normalized()
+    wd_short = WEEKDAY_SHORT_RU[norm.weekday]
+    if not bot_cfg.has_llm_credentials(dry_run=False):
+        if bot_cfg.has_llm_credentials(dry_run=True):
+            return "🟡 только тест-ключ"
+        return "🔴 нет GEMINI_API_KEY" if bot_cfg.is_gemini_provider() else "🔴 нет LLM_API_KEY"
+    if dcfg.target_channel_id is None:
+        return "🟡 канал дайджеста не подключён"
+    if norm.enabled:
+        return f"🟢 {wd_short} {norm.run_time} ({norm.lookahead_days} дн.)"
+    return f"⏸ выключена ({wd_short} {norm.run_time})"
 
 
 def _is_channel_entry(entry: Dict[str, Any]) -> bool:
@@ -269,6 +299,11 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     )
     rows.append(
         [
+            InlineKeyboardButton(text="🎭 Афиша", callback_data="menu:events"),
+        ]
+    )
+    rows.append(
+        [
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
             InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:refresh"),
         ]
@@ -305,6 +340,11 @@ def build_chat_added_keyboard(
         [
             InlineKeyboardButton(text=chats_label, callback_data="menu:chats"),
             InlineKeyboardButton(text="📰 Дайджест", callback_data="menu:digest"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🎭 Афиша", callback_data="menu:events"),
         ]
     )
     rows.append(
@@ -1403,3 +1443,208 @@ def _parse_digest_channel_input(message: Message) -> tuple[Optional[Any], str]:
         return f"@{cleaned}", ""
 
     return None, "Не удалось распознать канал. Перешлите пост из канала либо укажите @username или ID (-100...)."
+
+
+def build_events_panel_view(
+    events_cfg: EventsSettings,
+    digest_cfg: DigestSettings,
+    *,
+    bot_cfg: BotConfig,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит панель управления еженедельной афишей мероприятий (/events)."""
+    ecfg = events_cfg.normalized()
+    dcfg = digest_cfg.normalized()
+
+    if not ecfg.enabled:
+        status_line = "⏸ <b>Выключена</b>"
+    elif dcfg.target_channel_id is None:
+        status_line = "🟡 <b>Канал дайджеста не подключён</b>"
+    else:
+        status_line = "🟢 <b>Включена</b>"
+
+    if dcfg.target_channel_id is not None:
+        ch_label = html.escape(dcfg.target_channel_label())
+        if dcfg.target_channel_username:
+            ch_line = f'📢 <a href="https://t.me/{html.escape(dcfg.target_channel_username)}">{ch_label}</a>'
+        else:
+            ch_line = f"📢 <b>{ch_label}</b>"
+    else:
+        ch_line = "🟡 <i>не подключён (настраивается в /digest)</i>"
+
+    wd_full = WEEKDAY_NAMES_RU[ecfg.weekday]
+    wd_short = WEEKDAY_SHORT_RU[ecfg.weekday]
+    now_utc = datetime.now(timezone.utc)
+    next_local = compute_next_events_run(ecfg, now_utc=now_utc)
+    sched_line = f"<b>{wd_full} в {ecfg.run_time}</b> (<code>{html.escape(ecfg.timezone)}</code>)"
+    if ecfg.enabled:
+        sched_line += f"\n• Ближайший запуск: <b>{next_local.strftime('%d.%m.%Y %H:%M')}</b>"
+
+    lines = [
+        "🎭 <b>Афиша мероприятий Уругвая и Монтевидео</b>",
+        "",
+        f"• Статус: {status_line}",
+        f"• Целевой канал: {ch_line}",
+        f"• Расписание: {sched_line}",
+        f"• Горизонт: <b>{ecfg.lookahead_days} дн.</b>",
+        f"• Объём поста: <b>до {ecfg.max_messages} сообщ.</b>",
+        f"• Категории Montevideo: <b>{len(ecfg.categories_filter)} из {len(ALL_MONTEVIDEO_CATEGORIES)}</b>",
+        f"• Источники: <b>{len(ecfg.enabled_sources)} из {len(ALL_EVENT_SOURCES)}</b>",
+    ]
+
+    if ecfg.last_run_at:
+        try:
+            last_dt = datetime.fromisoformat(ecfg.last_run_at.replace("Z", "+00:00")).astimezone(
+                ZoneInfo(ecfg.timezone)
+            )
+            last_str = last_dt.strftime("%d.%m.%Y %H:%M")
+        except ValueError:
+            last_str = html.escape(str(ecfg.last_run_at))
+        status_txt = html.escape(ecfg.last_run_status or "ok")
+        model_suffix = f" · <code>{html.escape(ecfg.last_model_used)}</code>" if ecfg.last_model_used else ""
+        lines.append(f"• Последний запуск: {last_str} ({status_txt}){model_suffix}")
+        if ecfg.last_run_summary:
+            lines.append(f"  <i>{html.escape(ecfg.last_run_summary)}</i>")
+
+    if ecfg.total_runs or ecfg.total_input_tokens or ecfg.total_output_tokens:
+        lines.append(
+            f"• Всего публикаций: <b>{ecfg.total_runs}</b> · токены: in {ecfg.total_input_tokens:,} / out {ecfg.total_output_tokens:,}".replace(",", " ")
+        )
+
+    toggle_label = "⏸ Выключить" if ecfg.enabled else "▶️ Включить"
+    rows: List[List[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text=toggle_label, callback_data="ev:toggle")]
+    ]
+    if dcfg.target_channel_id is None:
+        rows.append([InlineKeyboardButton(text="📢 Подключить канал в /digest", callback_data="menu:digest")])
+    rows.extend(
+        [
+            [
+                InlineKeyboardButton(text=f"📅 День: {wd_short}", callback_data="ev:weekday_menu"),
+                InlineKeyboardButton(text=f"🕒 Время: {ecfg.run_time}", callback_data="ev:time_menu"),
+            ],
+            [
+                InlineKeyboardButton(text=f"📆 Горизонт: {ecfg.lookahead_days} дн.", callback_data="ev:lookahead_menu"),
+                InlineKeyboardButton(text=f"📏 Лимит: {ecfg.max_messages} сообщ.", callback_data="ev:cycle_max_msg"),
+            ],
+            [
+                InlineKeyboardButton(text=f"🏷 Категории ({len(ecfg.categories_filter)})", callback_data="ev:cats_menu"),
+                InlineKeyboardButton(text=f"🔌 Источники ({len(ecfg.enabled_sources)})", callback_data="ev:sources_menu"),
+            ],
+            [
+                InlineKeyboardButton(text="🧪 Тест в личку", callback_data="ev:test"),
+                InlineKeyboardButton(text="🚀 Опубликовать сейчас", callback_data="ev:publish_now"),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+                InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+            ],
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_events_weekday_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
+    ecfg = events_cfg.normalized()
+    lines = [
+        "📅 <b>День недели публикации афиши</b>",
+        "",
+        f"Текущий выбор: <b>{WEEKDAY_NAMES_RU[ecfg.weekday]}</b>",
+    ]
+    btns = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if idx == ecfg.weekday else ''}{name}",
+            callback_data=f"ev:weekday:{idx}",
+        )
+        for idx, name in enumerate(WEEKDAY_NAMES_RU)
+    ]
+    rows: List[List[InlineKeyboardButton]] = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_events_time_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
+    ecfg = events_cfg.normalized()
+    lines = [
+        "🕒 <b>Время публикации афиши</b>",
+        "",
+        f"Текущее время: <b>{ecfg.run_time}</b> (<code>{html.escape(ecfg.timezone)}</code>)",
+    ]
+    preset_btns = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if t == ecfg.run_time else ''}{t}",
+            callback_data=f"ev:time_preset:{t}",
+        )
+        for t in EVENTS_TIME_PRESETS
+    ]
+    rows: List[List[InlineKeyboardButton]] = [preset_btns[i : i + 3] for i in range(0, len(preset_btns), 3)]
+    rows.append([InlineKeyboardButton(text="✏️ Ввести своё время (ЧЧ:ММ)", callback_data="ev:time_custom")])
+    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_events_lookahead_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
+    ecfg = events_cfg.normalized()
+    lines = [
+        "📆 <b>Горизонт планирования афиши</b>",
+        "",
+        f"Текущий горизонт: <b>{ecfg.lookahead_days} дн.</b>",
+    ]
+    preset_btns = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if d == ecfg.lookahead_days else ''}{d} дн.",
+            callback_data=f"ev:lookahead:{d}",
+        )
+        for d in LOOKAHEAD_DAYS_PRESETS
+    ]
+    rows: List[List[InlineKeyboardButton]] = [preset_btns[i : i + 3] for i in range(0, len(preset_btns), 3)]
+    rows.append([InlineKeyboardButton(text="✏️ Свой горизонт (1–30 дн.)", callback_data="ev:lookahead_custom")])
+    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_events_categories_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
+    ecfg = events_cfg.normalized()
+    active_set = set(ecfg.categories_filter)
+    lines = [
+        "🏷 <b>Категории Montevideo (IM)</b>",
+        "",
+        f"Выбрано: <b>{len(active_set)} из {len(ALL_MONTEVIDEO_CATEGORIES)}</b>",
+        "<i>События без конкретной даты отсеиваются всегда, независимо от категории.</i>",
+    ]
+    btns = [
+        InlineKeyboardButton(
+            text=f"{'✅' if slug in active_set else '☐'} {MONTEVIDEO_CATEGORY_LABELS_RU.get(slug, slug)}",
+            callback_data=f"ev:cat:{slug}",
+        )
+        for slug in ALL_MONTEVIDEO_CATEGORIES
+    ]
+    rows: List[List[InlineKeyboardButton]] = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    rows.append(
+        [
+            InlineKeyboardButton(text="☑️ Выбрать все", callback_data="ev:cats_all"),
+            InlineKeyboardButton(text="↺ По умолчанию (10)", callback_data="ev:cats_default"),
+        ]
+    )
+    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_events_sources_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
+    ecfg = events_cfg.normalized()
+    active_set = set(ecfg.enabled_sources)
+    lines = [
+        "🔌 <b>Источники мероприятий</b>",
+        "",
+        f"Включено: <b>{len(active_set)} из {len(ALL_EVENT_SOURCES)}</b>",
+    ]
+    btns = [
+        InlineKeyboardButton(
+            text=f"{'✅' if src in active_set else '☐'} {EVENT_SOURCE_LABELS.get(src, src)}",
+            callback_data=f"ev:src:{src}",
+        )
+        for src in ALL_EVENT_SOURCES
+    ]
+    rows: List[List[InlineKeyboardButton]] = [btns[i : i + 2] for i in range(0, len(btns), 2)]
+    rows.append([InlineKeyboardButton(text="☑️ Включить все", callback_data="ev:srcs_all")])
+    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)

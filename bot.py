@@ -12,6 +12,7 @@ import signal
 import sys
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -50,6 +51,7 @@ from src.bot_views import (
     _format_chat_label_from_entry,
     _format_chat_list_entry_line,
     _format_digest_status_short as _views_format_digest_status_short,
+    _format_events_status_short as _views_format_events_status_short,
     _format_last_general_sync_line,
     _format_remove_prompt,
     _is_channel_entry,
@@ -66,6 +68,12 @@ from src.bot_views import (
     build_digest_panel_view as _views_build_digest_panel_view,
     build_digest_test_choice_view,
     build_download_keyboard,
+    build_events_categories_view,
+    build_events_lookahead_view,
+    build_events_panel_view as _views_build_events_panel_view,
+    build_events_sources_view,
+    build_events_time_view,
+    build_events_weekday_view,
     build_gdrive_guide_view as _views_build_gdrive_guide_view,
     build_gdrive_panel_view as _views_build_gdrive_panel_view,
     build_chat_added_keyboard,
@@ -93,6 +101,24 @@ from src.digest_store import (
     DigestSettings,
     DigestStore,
 )
+from src.events_llm import generate_events_digest
+from src.events_prep import prepare_events_batch
+from src.events_render import render_events_messages, verify_events_groups
+from src.events_scheduler import events_scheduler_loop
+from src.events_store import (
+    ALL_EVENT_SOURCES,
+    ALL_MONTEVIDEO_CATEGORIES,
+    DEFAULT_EVENT_CATEGORIES,
+    EVENTS_MAX_MESSAGES_PRESETS,
+    EVENT_SOURCE_LABELS,
+    EventsSettings,
+    EventsStore,
+    MONTEVIDEO_CATEGORY_LABELS_RU,
+    WEEKDAY_NAMES_RU,
+    parse_lookahead_days,
+    parse_run_time,
+)
+from src.uruguay_api import UruguayApiClient, build_uruguay_source_registry
 from src.gdrive_client import (
     GDocsApiDisabledError,
     GDriveApiError,
@@ -153,6 +179,7 @@ telethon_mgr = TelethonManager(cfg)
 gdrive_mgr = GoogleDriveManager(cfg)
 schedule_store = ScheduleStore(cfg.SCHEDULE_CONFIG_PATH, default_timezone=cfg.BOT_TIMEZONE)
 digest_store = DigestStore(cfg.DIGEST_CONFIG_PATH)
+events_store = EventsStore(cfg.EVENTS_CONFIG_PATH, default_timezone=cfg.BOT_TIMEZONE)
 _qr_wait_tasks: Dict[int, asyncio.Task] = {}
 _auth_ui_locks: Dict[int, asyncio.Lock] = {}
 _last_auth_phones: Dict[int, str] = {}
@@ -161,6 +188,8 @@ _active_sync_task: Optional[asyncio.Task] = None
 _active_sync_label: str = ""
 _active_sync_usernames: Set[str] = set()
 _sync_status_messages: Dict[str, Message] = {}
+_events_pipeline_lock = asyncio.Lock()
+_active_events_task: Optional[asyncio.Task] = None
 
 
 def _get_auth_ui_lock(user_id: int) -> asyncio.Lock:
@@ -183,6 +212,8 @@ class BotStates(StatesGroup):
     waiting_digest_channel = State()
     waiting_digest_instructions = State()
     waiting_digest_models = State()
+    waiting_events_time = State()
+    waiting_events_lookahead = State()
 
 
 def is_user_allowed(
@@ -614,16 +645,26 @@ def _format_digest_status_short(
     return _views_format_digest_status_short(dcfg, bot_cfg or cfg)
 
 
+def _format_events_status_short(
+    ecfg: EventsSettings,
+    dcfg: DigestSettings,
+    bot_cfg: Optional[BotConfig] = None,
+) -> str:
+    return _views_format_events_status_short(ecfg, dcfg, bot_cfg or cfg)
+
+
 def build_main_menu_text(
     chats: List[Dict],
     mgr: TelethonManager,
     gdrive: Optional[GoogleDriveManager] = None,
     sched_store: Optional[ScheduleStore] = None,
     dig_store: Optional[DigestStore] = None,
+    ev_store: Optional[EventsStore] = None,
 ) -> str:
     active_gdrive = gdrive or gdrive_mgr
     active_sched = sched_store or schedule_store
     active_digest = dig_store or digest_store
+    active_events = ev_store or events_store
 
     if not mgr.has_credentials():
         auth_line = "🔴 Telegram API не настроен (нет <code>TG_API_ID</code> / <code>TG_API_HASH</code>)"
@@ -649,6 +690,8 @@ def build_main_menu_text(
     sched_line = f"⏰ <b>Автовыгрузка:</b> {html.escape(format_schedule_line(sched_cfg))}"
     digest_cfg = active_digest.load()
     digest_line = f"📰 <b>Дайджест в канал:</b> {_format_digest_status_short(digest_cfg)}"
+    events_cfg = active_events.load()
+    events_line = f"🎭 <b>Афиша:</b> {_format_events_status_short(events_cfg, digest_cfg)}"
     last_sync_line = f"🕒 <b>Последняя общая синхронизация:</b> {_format_last_general_sync_line(chats, sched_cfg)}"
 
     lines = [
@@ -658,6 +701,7 @@ def build_main_menu_text(
         gd_line,
         sched_line,
         digest_line,
+        events_line,
         last_sync_line,
         f"📋 <b>Отслеживаемые публичные источники:</b> {len(chats)}",
     ]
@@ -673,11 +717,13 @@ def build_settings_view(
     gdrive: Optional[GoogleDriveManager] = None,
     sched_store: Optional[ScheduleStore] = None,
     dig_store: Optional[DigestStore] = None,
+    ev_store: Optional[EventsStore] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Строит экран настроек: Telegram-аккаунт, Google Диск, расписание и дайджест."""
+    """Строит экран настроек: Telegram-аккаунт, Google Диск, расписание, дайджест и афиша."""
     active_gdrive = gdrive or gdrive_mgr
     active_sched = sched_store or schedule_store
     active_digest = dig_store or digest_store
+    active_events = ev_store or events_store
 
     if not mgr.has_credentials():
         tg_status = "🔴 не настроен (нет TG_API_ID / TG_API_HASH)"
@@ -696,13 +742,16 @@ def build_settings_view(
         gd_line = "🟡 требуется подключение"
 
     sched_line = html.escape(format_schedule_line(active_sched.load()))
-    digest_line = _format_digest_status_short(active_digest.load())
+    digest_cfg = active_digest.load()
+    digest_line = _format_digest_status_short(digest_cfg)
+    events_line = _format_events_status_short(active_events.load(), digest_cfg)
     text = (
         "⚙️ <b>Настройки бота</b>\n\n"
         f"• 🔑 Telegram-аккаунт: {tg_status}\n"
         f"• ☁️ Google Диск: {gd_line}\n"
         f"• ⏰ Автовыгрузка: {sched_line}\n"
-        f"• 📰 Дайджест в канал: {digest_line}\n\n"
+        f"• 📰 Дайджест в канал: {digest_line}\n"
+        f"• 🎭 Афиша мероприятий: {events_line}\n\n"
         "Выберите раздел:"
     )
     kb = InlineKeyboardMarkup(
@@ -711,6 +760,7 @@ def build_settings_view(
             [InlineKeyboardButton(text="☁️ Google Диск", callback_data="menu:gdrive")],
             [InlineKeyboardButton(text="⏰ Расписание", callback_data="menu:schedule")],
             [InlineKeyboardButton(text="📰 Дайджест в канал", callback_data="menu:digest")],
+            [InlineKeyboardButton(text="🎭 Афиша мероприятий", callback_data="menu:events")],
             [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="menu:refresh")],
         ]
     )
@@ -846,6 +896,65 @@ def _try_launch_background_sync(
     if is_sync_busy():
         return None
     return _launch_background_sync(
+        coro_factory(),
+        label,
+        notify_bot=notify_bot,
+        notify_chat_id=notify_chat_id,
+    )
+
+
+def is_events_busy() -> bool:
+    return (
+        _events_pipeline_lock.locked()
+        or (_active_events_task is not None and not _active_events_task.done())
+    )
+
+
+def _launch_background_events(
+    coro: Awaitable[Any],
+    label: str,
+    *,
+    notify_bot: Optional[Bot] = None,
+    notify_chat_id: Optional[int] = None,
+) -> asyncio.Task:
+    """Запускает публикацию/тест афиши в отдельном фоновом Task, не блокируя чатовые сводки."""
+    global _active_events_task
+
+    async def _runner() -> None:
+        global _active_events_task
+        current = asyncio.current_task()
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Ошибка фоновой задачи афиши (%s): %s", label, exc)
+            if notify_bot is not None and notify_chat_id is not None:
+                await send_safe_message(
+                    notify_bot,
+                    notify_chat_id,
+                    f"❌ Ошибка при выполнении задачи «{html.escape(label)}»: {html.escape(str(exc))}",
+                )
+        finally:
+            if _active_events_task is current:
+                _active_events_task = None
+
+    task = asyncio.create_task(_runner())
+    _active_events_task = task
+    return task
+
+
+def _try_launch_background_events(
+    coro_factory: Callable[[], Awaitable[Any]],
+    label: str,
+    *,
+    notify_bot: Optional[Bot] = None,
+    notify_chat_id: Optional[int] = None,
+) -> Optional[asyncio.Task]:
+    """Атомарно проверяет занятость пайплайна афиши и запускает фоновую задачу."""
+    if is_events_busy():
+        return None
+    return _launch_background_events(
         coro_factory(),
         label,
         notify_bot=notify_bot,
@@ -1649,6 +1758,396 @@ async def perform_digest_generation(
         api_tier_note=api_tier_note,
         rendered_messages=rendered_parts,
     )
+
+
+@dataclass
+class EventsRunOutcome:
+    status: str  # "ok" | "partial" | "skipped" | "error"
+    summary: str
+    published_messages: int = 0
+    total_raw_events: int = 0
+    prepared_events: int = 0
+    rendered_cards: int = 0
+    dropped_unverified: int = 0
+    model_used: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    warnings: List[str] = field(default_factory=list)
+    rendered_messages: List[str] = field(default_factory=list)
+    error: str = ""
+
+
+async def _notify_events_admins(
+    bot: Bot,
+    notify_chat_ids: Optional[Sequence[int]],
+    text: str,
+    *,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    for uid in notify_chat_ids or ():
+        try:
+            await send_safe_message(bot, int(uid), text, reply_markup=reply_markup)
+        except Exception as exc:
+            logger.warning("Не удалось отправить уведомление афиши user_id=%s: %s", uid, exc)
+
+
+async def perform_events_digest_run(
+    bot: Bot,
+    *,
+    dry_run: bool = False,
+    preview_chat_id: Optional[int] = None,
+    notify_chat_ids: Optional[Sequence[int]] = None,
+    stage_callback: Optional[Callable[[str], Awaitable[None]]] = None,
+    record_stats: bool = True,
+    active_events_store: Optional[EventsStore] = None,
+    active_digest_store: Optional[DigestStore] = None,
+    active_cfg: Optional[BotConfig] = None,
+    active_llm_client: Optional[GeminiDigestClient] = None,
+    active_api_client: Optional[UruguayApiClient] = None,
+    active_registry: Optional[Any] = None,
+    now_utc: Optional[datetime] = None,
+) -> EventsRunOutcome:
+    """Собирает события Уругвая/Монтевидео, курирует через LLM и публикует афишу."""
+    es = active_events_store or events_store
+    ds = active_digest_store or digest_store
+    acfg = active_cfg or cfg
+
+    async with _events_pipeline_lock:
+        ecfg = es.load()
+        dcfg = ds.load()
+        ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        now_local = ref_utc.astimezone(ZoneInfo(ecfg.timezone))
+
+        if active_llm_client is None and not acfg.has_llm_credentials(dry_run=dry_run):
+            err = _missing_llm_key_message(acfg, dry_run=dry_run)
+            short_err = "нет GEMINI_API_KEY" if acfg.is_gemini_provider() else "нет LLM_API_KEY"
+            if not dry_run and record_stats:
+                es.record_manual_run(status="error", summary=short_err, count_run=False, now_utc=ref_utc)
+            if dry_run and preview_chat_id is not None:
+                await send_safe_message(bot, preview_chat_id, f"❌ {html.escape(err)}")
+            elif not dry_run:
+                await _notify_events_admins(bot, notify_chat_ids, f"❌ <b>Афиша:</b> {html.escape(err)}")
+            return EventsRunOutcome(status="error", summary=short_err, error=err)
+
+        if not dry_run and dcfg.target_channel_id is None:
+            err = "Целевой канал дайджеста не подключён. Подключите его в /digest."
+            return EventsRunOutcome(status="error", summary="канал дайджеста не подключён", error=err)
+
+        dest_chat_id = preview_chat_id if dry_run else dcfg.target_channel_id
+        if dest_chat_id is None:
+            return EventsRunOutcome(
+                status="error",
+                summary="не указан чат назначения",
+                error="Не указан чат назначения для отправки афиши.",
+            )
+
+        if not ecfg.enabled_sources:
+            skip_msg = "не выбраны источники мероприятий"
+            if not dry_run and record_stats:
+                es.record_manual_run(status="skipped", summary=skip_msg, count_run=False, now_utc=ref_utc)
+            if dry_run and preview_chat_id is not None:
+                await send_safe_message(
+                    bot,
+                    preview_chat_id,
+                    "ℹ️ <b>Тест афиши:</b> не выбран ни один источник. Включите источники в /events.",
+                )
+            return EventsRunOutcome(status="skipped", summary=skip_msg)
+
+        owns_api_client = active_api_client is None
+        owns_llm_client = active_llm_client is None
+        api_client = active_api_client or UruguayApiClient(
+            base_url=acfg.URUGUAY_API_BASE_URL,
+            timeout_seconds=acfg.URUGUAY_API_TIMEOUT,
+            max_retries=acfg.URUGUAY_API_MAX_RETRIES,
+        )
+        registry = active_registry or build_uruguay_source_registry(
+            api_client,
+            redtickets_details=acfg.URUGUAY_API_REDTICKETS_DETAILS,
+        )
+        model_chain = acfg.get_digest_model_chain(dcfg.model_chain)
+        llm_client = active_llm_client or _build_llm_client(
+            acfg,
+            dry_run=dry_run,
+            model_chain=model_chain,
+        )
+
+        try:
+            if stage_callback is not None:
+                await stage_callback("собираю афишу из источников...")
+
+            fetch_res = await registry.fetch_enabled(
+                ecfg.enabled_sources,
+                lookahead_days=ecfg.lookahead_days,
+                now_local=now_local,
+                warmup_fn=api_client.fetch_holidays,
+            )
+
+            if fetch_res.all_sources_failed:
+                err_summary = "все источники мероприятий недоступны"
+                err_detail = "; ".join(fetch_res.errors) or err_summary
+                logger.error("🎭 Ошибка сбора афиши: %s", err_detail)
+                if not dry_run and record_stats:
+                    es.record_manual_run(status="error", summary=err_summary, count_run=False, now_utc=ref_utc)
+                retry_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="🔄 Повторить сейчас", callback_data="ev:publish_now")]]
+                )
+                if dry_run and preview_chat_id is not None:
+                    await send_safe_message(
+                        bot,
+                        preview_chat_id,
+                        f"❌ <b>Тест афиши:</b> {html.escape(err_detail)}",
+                    )
+                else:
+                    await _notify_events_admins(
+                        bot,
+                        notify_chat_ids,
+                        f"❌ <b>Сбой афиши мероприятий:</b> {html.escape(err_detail)}",
+                        reply_markup=retry_kb,
+                    )
+                return EventsRunOutcome(
+                    status="error",
+                    summary=err_summary,
+                    warnings=list(fetch_res.warnings),
+                    error=err_detail,
+                )
+
+            batch = prepare_events_batch(
+                fetch_res.events,
+                fetch_res.holidays_raw,
+                lookahead_days=ecfg.lookahead_days,
+                categories_filter=ecfg.categories_filter,
+                timezone_name=ecfg.timezone,
+                now_utc=ref_utc,
+            )
+
+            if not batch.events:
+                skip_summary = "событий на период не найдено"
+                if not dry_run and record_stats:
+                    es.record_manual_run(status="skipped", summary=skip_summary, count_run=False, now_utc=ref_utc)
+                diag = (
+                    f"всего сырых: {batch.total_raw}, без дат: {batch.dropped_undated}, "
+                    f"вне окна: {batch.dropped_out_of_window}, по категориям: {batch.dropped_category}"
+                )
+                if dry_run and preview_chat_id is not None:
+                    await send_safe_message(
+                        bot,
+                        preview_chat_id,
+                        f"ℹ️ <b>Тест афиши ({batch.window_start_local:%d.%m}–{batch.window_end_local:%d.%m}):</b> "
+                        f"событий в окне не найдено.\n<i>Диагностика: {html.escape(diag)}</i>",
+                    )
+                else:
+                    await _notify_events_admins(
+                        bot,
+                        notify_chat_ids,
+                        f"ℹ️ <b>Афиша ({batch.window_start_local:%d.%m}–{batch.window_end_local:%d.%m}):</b> "
+                        f"событий на период не найдено, пост в канал пропущен.",
+                    )
+                return EventsRunOutcome(
+                    status="skipped",
+                    summary=skip_summary,
+                    total_raw_events=batch.total_raw,
+                    warnings=list(fetch_res.warnings),
+                )
+
+            if stage_callback is not None:
+                await stage_callback(f"курирую события через LLM ({len(batch.events)} шт.)...")
+
+            try:
+                gen = await generate_events_digest(
+                    llm_client,
+                    batch,
+                    custom_instructions=ecfg.custom_instructions,
+                    max_messages=ecfg.max_messages,
+                )
+            except Exception as exc:
+                err_msg = f"Ошибка LLM при генерации афиши: {exc}"
+                logger.error("🎭 %s", err_msg)
+                if not dry_run and record_stats:
+                    es.record_manual_run(status="error", summary=err_msg[:200], count_run=False, now_utc=ref_utc)
+                if dry_run and preview_chat_id is not None:
+                    await send_safe_message(bot, preview_chat_id, f"❌ {html.escape(err_msg)}")
+                else:
+                    retry_kb = InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [InlineKeyboardButton(text="🔄 Повторить сейчас", callback_data="ev:publish_now")]
+                        ]
+                    )
+                    await _notify_events_admins(
+                        bot,
+                        notify_chat_ids,
+                        f"❌ <b>Сбой LLM афиши:</b> {html.escape(err_msg)}",
+                        reply_markup=retry_kb,
+                    )
+                return EventsRunOutcome(
+                    status="error",
+                    summary=err_msg[:200],
+                    total_raw_events=batch.total_raw,
+                    prepared_events=len(batch.events),
+                    warnings=list(fetch_res.warnings),
+                    error=err_msg,
+                )
+
+            verified_by_topic, dropped_unverified = verify_events_groups(gen.raw_groups, batch)
+            rendered_cards = sum(len(cards) for cards in verified_by_topic.values())
+            rendered_parts = render_events_messages(
+                verified_by_topic,
+                window_start_local=batch.window_start_local,
+                window_end_local=batch.window_end_local,
+                holidays=batch.holidays,
+                dry_run=dry_run,
+                max_messages=ecfg.max_messages,
+            )
+
+            if not rendered_parts:
+                skip_summary = "LLM не вернула валидных карточек"
+                if not dry_run and record_stats:
+                    es.record_manual_run(
+                        status="skipped",
+                        summary=skip_summary,
+                        model_used=gen.model_used,
+                        input_tokens=gen.input_tokens,
+                        output_tokens=gen.output_tokens,
+                        count_run=False,
+                        now_utc=ref_utc,
+                    )
+                if dry_run and preview_chat_id is not None:
+                    await send_safe_message(
+                        bot,
+                        preview_chat_id,
+                        "ℹ️ <b>Тест афиши:</b> после проверки ссылок и дат не осталось карточек для публикации.",
+                    )
+                else:
+                    await _notify_events_admins(
+                        bot,
+                        notify_chat_ids,
+                        "ℹ️ <b>Афиша:</b> не осталось валидных карточек после проверки, публикация пропущена.",
+                    )
+                return EventsRunOutcome(
+                    status="skipped",
+                    summary=skip_summary,
+                    total_raw_events=batch.total_raw,
+                    prepared_events=len(batch.events),
+                    dropped_unverified=dropped_unverified,
+                    model_used=gen.model_used,
+                    input_tokens=gen.input_tokens,
+                    output_tokens=gen.output_tokens,
+                    warnings=list(fetch_res.warnings),
+                )
+
+            published_count = 0
+            try:
+                for idx, part_html in enumerate(rendered_parts):
+                    await _send_digest_part_with_retry(
+                        bot,
+                        dest_chat_id,
+                        part_html,
+                        disable_notification=(idx > 0),
+                    )
+                    published_count += 1
+            except Exception as exc:
+                err_msg = f"Не удалось отправить афишу в Telegram: {exc}"
+                logger.error("🎭 %s", err_msg)
+                if not dry_run and record_stats:
+                    es.record_manual_run(
+                        status="error",
+                        summary=err_msg[:200],
+                        model_used=gen.model_used,
+                        input_tokens=gen.input_tokens,
+                        output_tokens=gen.output_tokens,
+                        count_run=False,
+                        now_utc=ref_utc,
+                    )
+                retry_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="🔄 Повторить сейчас", callback_data="ev:publish_now")]]
+                )
+                if dry_run and preview_chat_id is not None:
+                    await send_safe_message(bot, preview_chat_id, f"❌ {html.escape(err_msg)}")
+                else:
+                    await _notify_events_admins(
+                        bot,
+                        notify_chat_ids,
+                        f"❌ <b>Ошибка отправки афиши в канал:</b> {html.escape(err_msg)}",
+                        reply_markup=retry_kb,
+                    )
+                return EventsRunOutcome(
+                    status="error",
+                    summary=err_msg[:200],
+                    published_messages=published_count,
+                    total_raw_events=batch.total_raw,
+                    prepared_events=len(batch.events),
+                    rendered_cards=rendered_cards,
+                    dropped_unverified=dropped_unverified,
+                    model_used=gen.model_used,
+                    input_tokens=gen.input_tokens,
+                    output_tokens=gen.output_tokens,
+                    warnings=list(fetch_res.warnings),
+                    rendered_messages=rendered_parts,
+                    error=err_msg,
+                )
+
+            final_status = "partial" if fetch_res.warnings else "ok"
+            summary_short = f"событий: {len(batch.events)}, карточек: {rendered_cards}, сообщ.: {published_count}"
+            if not dry_run and record_stats:
+                es.record_manual_run(
+                    status=final_status,
+                    summary=summary_short,
+                    model_used=gen.model_used,
+                    input_tokens=gen.input_tokens,
+                    output_tokens=gen.output_tokens,
+                    count_run=True,
+                    now_utc=ref_utc,
+                )
+
+            warn_block = ""
+            if fetch_res.warnings:
+                warn_block = "\n⚠️ " + "; ".join(html.escape(w) for w in fetch_res.warnings[:3])
+
+            if dry_run and preview_chat_id is not None:
+                await send_safe_message(
+                    bot,
+                    preview_chat_id,
+                    f"🧪 <b>Тест афиши завершён</b> ({batch.window_start_local:%d.%m}–{batch.window_end_local:%d.%m})\n"
+                    f"Событий: <b>{len(batch.events)}</b> (сырых: {batch.total_raw}), карточек: <b>{rendered_cards}</b>, сообщ.: <b>{published_count}</b>\n"
+                    f"Модель: <code>{html.escape(gen.model_used or '—')}</code> · токены: in {gen.input_tokens} / out {gen.output_tokens}"
+                    f"{warn_block}",
+                )
+            elif not dry_run and notify_chat_ids:
+                await _notify_events_admins(
+                    bot,
+                    notify_chat_ids,
+                    f"🎭 <b>Афиша опубликована</b> ({batch.window_start_local:%d.%m}–{batch.window_end_local:%d.%m})\n"
+                    f"Событий: <b>{len(batch.events)}</b>, карточек: <b>{rendered_cards}</b>, сообщ.: <b>{published_count}</b> · "
+                    f"<code>{html.escape(gen.model_used or '—')}</code> (in {gen.input_tokens} / out {gen.output_tokens})"
+                    f"{warn_block}",
+                )
+
+            logger.info(
+                "🎭 Афиша (%s): %s | модель=%s | токены=in:%d/out:%d",
+                "dry-run" if dry_run else "live",
+                summary_short,
+                gen.model_used,
+                gen.input_tokens,
+                gen.output_tokens,
+            )
+            return EventsRunOutcome(
+                status=final_status,
+                summary=summary_short,
+                published_messages=published_count,
+                total_raw_events=batch.total_raw,
+                prepared_events=len(batch.events),
+                rendered_cards=rendered_cards,
+                dropped_unverified=dropped_unverified,
+                model_used=gen.model_used,
+                input_tokens=gen.input_tokens,
+                output_tokens=gen.output_tokens,
+                warnings=list(fetch_res.warnings),
+                rendered_messages=rendered_parts,
+            )
+        finally:
+            if owns_api_client:
+                await api_client.close()
+            if owns_llm_client:
+                await llm_client.close()
 
 
 async def _sync_one_chat_pipeline(
@@ -2744,6 +3243,29 @@ async def cmd_digest(message: Message, state: FSMContext) -> None:
     await state.clear()
     await _cleanup_all_pending_auth(message.from_user.id)
     await _show_digest_panel(message.bot, message.chat.id)
+
+
+async def _show_events_panel(
+    bot: Bot,
+    chat_id: int,
+    edit_target: Optional[Message] = None,
+) -> None:
+    ecfg = events_store.load()
+    dcfg = digest_store.load()
+    text, markup = _views_build_events_panel_view(ecfg, dcfg, bot_cfg=cfg)
+    if edit_target is not None:
+        await _safe_edit_text(edit_target, text, reply_markup=markup)
+    else:
+        await send_safe_message(bot, chat_id, text, reply_markup=markup)
+
+
+@router.message(Command("events"))
+async def cmd_events(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(message.from_user.id)
+    await _show_events_panel(message.bot, message.chat.id)
 
 
 @router.message(Command("settings"))
@@ -4884,6 +5406,396 @@ async def fsm_digest_models(message: Message, state: FSMContext) -> None:
     await send_safe_message(message.bot, message.chat.id, f"{note}\n\n{text}", reply_markup=kb)
 
 
+@router.callback_query(F.data == "menu:events")
+async def cb_menu_events(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    if callback.message:
+        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "ev:toggle")
+async def cb_events_toggle(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = events_store.load()
+    updated = events_store.update(enabled=not current.enabled)
+    if callback.message:
+        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer("Афиша включена" if updated.enabled else "Афиша выключена")
+
+
+@router.callback_query(F.data == "ev:cycle_max_msg")
+async def cb_events_cycle_max_msg(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    current = events_store.load()
+    presets = list(EVENTS_MAX_MESSAGES_PRESETS)
+    try:
+        idx = presets.index(current.max_messages)
+        nxt = presets[(idx + 1) % len(presets)]
+    except ValueError:
+        nxt = presets[0]
+    updated = events_store.update(max_messages=nxt)
+    if callback.message:
+        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer(f"Лимит: до {updated.max_messages} сообщ.")
+
+
+@router.callback_query(F.data == "ev:weekday_menu")
+async def cb_events_weekday_menu(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    text, kb = build_events_weekday_view(events_store.load())
+    if callback.message:
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("ev:weekday:"))
+async def cb_events_weekday_set(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    raw_wd = (callback.data or "").split(":", 2)[-1]
+    try:
+        wd = int(raw_wd)
+        updated = events_store.update(weekday=wd)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    if callback.message:
+        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer(f"День: {WEEKDAY_NAMES_RU[updated.weekday]}")
+
+
+@router.callback_query(F.data == "ev:time_menu")
+async def cb_events_time_menu(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    text, kb = build_events_time_view(events_store.load())
+    if callback.message:
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("ev:time_preset:"))
+async def cb_events_time_preset(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    raw_time = (callback.data or "").split(":", 2)[-1]
+    try:
+        updated = events_store.update(run_time=raw_time)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    if callback.message:
+        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer(f"Время: {updated.run_time}")
+
+
+@router.callback_query(F.data == "ev:time_custom")
+async def cb_events_time_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_events_time)
+    if callback.message:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "🕒 Отправьте время публикации в формате <code>ЧЧ:ММ</code> (например <code>20:00</code> или <code>19:30</code>).\n"
+            "Для отмены отправьте /cancel.",
+        )
+    await callback.answer()
+
+
+@router.message(BotStates.waiting_events_time)
+async def fsm_events_time(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    try:
+        parsed_time = parse_run_time(message.text or "")
+        updated = events_store.update(run_time=parsed_time)
+    except ValueError as exc:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            f"⚠️ {html.escape(str(exc))}\nПопробуйте снова (например <code>20:00</code>) или отправьте /cancel.",
+        )
+        return
+    await state.clear()
+    panel_text, panel_kb = _views_build_events_panel_view(updated, digest_store.load(), bot_cfg=cfg)
+    await send_safe_message(
+        message.bot,
+        message.chat.id,
+        f"✅ Время публикации афиши обновлено: <b>{updated.run_time}</b>.\n\n{panel_text}",
+        reply_markup=panel_kb,
+    )
+
+
+@router.callback_query(F.data == "ev:lookahead_menu")
+async def cb_events_lookahead_menu(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    text, kb = build_events_lookahead_view(events_store.load())
+    if callback.message:
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("ev:lookahead:"))
+async def cb_events_lookahead_set(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    raw_days = (callback.data or "").split(":", 2)[-1]
+    try:
+        days = parse_lookahead_days(raw_days)
+        updated = events_store.update(lookahead_days=days)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    if callback.message:
+        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+    await callback.answer(f"Горизонт: {updated.lookahead_days} дн.")
+
+
+@router.callback_query(F.data == "ev:lookahead_custom")
+async def cb_events_lookahead_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_events_lookahead)
+    if callback.message:
+        await send_safe_message(
+            callback.message.bot,
+            callback.message.chat.id,
+            "📆 Отправьте горизонт планирования в днях от <code>1</code> до <code>30</code> (например <code>7</code> или <code>14</code>).\n"
+            "Для отмены отправьте /cancel.",
+        )
+    await callback.answer()
+
+
+@router.message(BotStates.waiting_events_lookahead)
+async def fsm_events_lookahead(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    try:
+        days = parse_lookahead_days(message.text or "")
+        updated = events_store.update(lookahead_days=days)
+    except ValueError as exc:
+        await send_safe_message(
+            message.bot,
+            message.chat.id,
+            f"⚠️ {html.escape(str(exc))}\nПопробуйте снова (1–30) или отправьте /cancel.",
+        )
+        return
+    await state.clear()
+    panel_text, panel_kb = _views_build_events_panel_view(updated, digest_store.load(), bot_cfg=cfg)
+    await send_safe_message(
+        message.bot,
+        message.chat.id,
+        f"✅ Горизонт афиши обновлён: <b>{updated.lookahead_days} дн.</b>\n\n{panel_text}",
+        reply_markup=panel_kb,
+    )
+
+
+@router.callback_query(F.data == "ev:cats_menu")
+async def cb_events_cats_menu(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    text, kb = build_events_categories_view(events_store.load())
+    if callback.message:
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("ev:cat:"))
+async def cb_events_cat_toggle(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    slug = (callback.data or "").split(":", 2)[-1]
+    if slug not in ALL_MONTEVIDEO_CATEGORIES:
+        await callback.answer("Неизвестная категория", show_alert=True)
+        return
+    current = events_store.load()
+    active = set(current.categories_filter)
+    if slug in active:
+        active.remove(slug)
+    else:
+        active.add(slug)
+    ordered = [c for c in ALL_MONTEVIDEO_CATEGORIES if c in active]
+    updated = events_store.update(categories_filter=ordered)
+    if callback.message:
+        text, kb = build_events_categories_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer(f"{MONTEVIDEO_CATEGORY_LABELS_RU.get(slug, slug)}: {'вкл' if slug in active else 'выкл'}")
+
+
+@router.callback_query(F.data == "ev:cats_all")
+async def cb_events_cats_all(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    updated = events_store.update(categories_filter=list(ALL_MONTEVIDEO_CATEGORIES))
+    if callback.message:
+        text, kb = build_events_categories_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer("Выбраны все 11 категорий")
+
+
+@router.callback_query(F.data == "ev:cats_default")
+async def cb_events_cats_default(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    updated = events_store.update(categories_filter=list(DEFAULT_EVENT_CATEGORIES))
+    if callback.message:
+        text, kb = build_events_categories_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer("Восстановлены 10 категорий по умолчанию")
+
+
+@router.callback_query(F.data == "ev:sources_menu")
+async def cb_events_sources_menu(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    text, kb = build_events_sources_view(events_store.load())
+    if callback.message:
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("ev:src:"))
+async def cb_events_src_toggle(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    src_id = (callback.data or "").split(":", 2)[-1]
+    if src_id not in ALL_EVENT_SOURCES:
+        await callback.answer("Неизвестный источник", show_alert=True)
+        return
+    current = events_store.load()
+    active = set(current.enabled_sources)
+    if src_id in active:
+        active.remove(src_id)
+    else:
+        active.add(src_id)
+    ordered = [s for s in ALL_EVENT_SOURCES if s in active]
+    updated = events_store.update(enabled_sources=ordered)
+    if callback.message:
+        text, kb = build_events_sources_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer(f"{EVENT_SOURCE_LABELS.get(src_id, src_id)}: {'вкл' if src_id in active else 'выкл'}")
+
+
+@router.callback_query(F.data == "ev:srcs_all")
+async def cb_events_srcs_all(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    updated = events_store.update(enabled_sources=list(ALL_EVENT_SOURCES))
+    if callback.message:
+        text, kb = build_events_sources_view(updated)
+        await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer("Включены все 6 источников")
+
+
+@router.callback_query(F.data == "ev:test")
+async def cb_events_test(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if not callback.message:
+        await callback.answer()
+        return
+    if is_events_busy():
+        await callback.answer("⏳ Афиша уже формируется. Подождите завершения.", show_alert=True)
+        return
+    chat_id = callback.message.chat.id
+    bot = callback.message.bot
+    status_msg = await send_safe_message(bot, chat_id, "🧪 Собираю тестовую афишу в личку...")
+
+    async def _stage(label: str) -> None:
+        if status_msg is not None:
+            await _safe_edit_text(status_msg, f"🧪 <b>Тест афиши:</b> {html.escape(label)}")
+
+    async def _run_test() -> None:
+        await perform_events_digest_run(
+            bot,
+            dry_run=True,
+            preview_chat_id=chat_id,
+            stage_callback=_stage,
+        )
+
+    task = _try_launch_background_events(
+        _run_test,
+        "Тест афиши",
+        notify_bot=bot,
+        notify_chat_id=chat_id,
+    )
+    if task is None:
+        await callback.answer("⏳ Афиша уже формируется.", show_alert=True)
+        return
+    await callback.answer("Запущен тестовый сбор афиши")
+
+
+@router.callback_query(F.data == "ev:publish_now")
+async def cb_events_publish_now(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if not callback.message:
+        await callback.answer()
+        return
+    if digest_store.load().target_channel_id is None:
+        await callback.answer("Сначала подключите канал в /digest", show_alert=True)
+        return
+    if is_events_busy():
+        await callback.answer("⏳ Афиша уже формируется. Подождите завершения.", show_alert=True)
+        return
+    chat_id = callback.message.chat.id
+    bot = callback.message.bot
+    status_msg = await send_safe_message(bot, chat_id, "🚀 Собираю и публикую афишу в канал...")
+
+    async def _stage(label: str) -> None:
+        if status_msg is not None:
+            await _safe_edit_text(status_msg, f"🚀 <b>Афиша:</b> {html.escape(label)}")
+
+    async def _run_live() -> None:
+        await perform_events_digest_run(
+            bot,
+            dry_run=False,
+            notify_chat_ids=[chat_id],
+            stage_callback=_stage,
+        )
+
+    task = _try_launch_background_events(
+        _run_live,
+        "Публикация афиши",
+        notify_bot=bot,
+        notify_chat_id=chat_id,
+    )
+    if task is None:
+        await callback.answer("⏳ Афиша уже формируется.", show_alert=True)
+        return
+    await callback.answer("Запущена публикация афиши")
+
+
 @router.message()
 async def fallback_message(message: Message) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
@@ -4909,6 +5821,7 @@ async def configure_bot_commands(bot: Bot) -> None:
         BotCommand(command="remove", description="Удалить чат из списка"),
         BotCommand(command="settings", description="Настройки (Telegram, Диск, расписание, дайджест)"),
         BotCommand(command="digest", description="Публичный канал-дайджест (сводки)"),
+        BotCommand(command="events", description="Афиша мероприятий Уругвая"),
         BotCommand(command="gdrive", description="Настройки Google Диска"),
         BotCommand(command="schedule", description="Расписание автовыгрузки"),
         BotCommand(command="auth", description="Войти в Telegram-аккаунт"),
@@ -5102,6 +6015,36 @@ def _build_scheduled_run_callback(
     return _scheduled_run_callback
 
 
+def _build_scheduled_events_callback(
+    bot: Bot,
+    *,
+    active_cfg: Optional[BotConfig] = None,
+) -> Callable[[str], Awaitable[tuple[str, str]]]:
+    acfg = active_cfg or cfg
+
+    async def _scheduled_events_callback(slot_key: str) -> tuple[str, str]:
+        target_ids = sorted(acfg.get_allowed_user_ids())
+        outcome = await perform_events_digest_run(
+            bot,
+            dry_run=False,
+            notify_chat_ids=target_ids,
+            record_stats=False,
+            active_cfg=acfg,
+        )
+        events_store.mark_slot_finished(
+            slot_key,
+            outcome.status,
+            outcome.summary,
+            model_used=outcome.model_used,
+            input_tokens=outcome.input_tokens,
+            output_tokens=outcome.output_tokens,
+            count_run=(outcome.status in ("ok", "partial")),
+        )
+        return outcome.status, outcome.summary
+
+    return _scheduled_events_callback
+
+
 def _build_cron_trigger_callback(
     bot: Bot,
     *,
@@ -5148,10 +6091,12 @@ async def main() -> None:
     dp.include_router(router)
 
     _scheduled_run_callback = _build_scheduled_run_callback(bot, active_cfg=cfg)
+    _scheduled_events_callback = _build_scheduled_events_callback(bot, active_cfg=cfg)
 
     webhook_base_url = resolve_webhook_url(cfg)
     use_webhook = cfg.BOT_MODE == "webhook" or (cfg.BOT_MODE != "polling" and bool(webhook_base_url))
     scheduler_task: Optional[asyncio.Task] = None
+    events_scheduler_task: Optional[asyncio.Task] = None
     public_web_runner: Optional[web.AppRunner] = None
     stop_event = asyncio.Event()
     installed_signals: List[signal.Signals] = []
@@ -5162,6 +6107,18 @@ async def main() -> None:
             scheduler_loop(
                 schedule_store,
                 _scheduled_run_callback,
+                poll_interval_seconds=20.0,
+                max_idle_interval_seconds=1800.0,
+            )
+        )
+        events_scheduler_task = asyncio.create_task(
+            events_scheduler_loop(
+                events_store,
+                _scheduled_events_callback,
+                can_run=lambda: (
+                    digest_store.load().target_channel_id is not None
+                    and cfg.has_llm_credentials(dry_run=False)
+                ),
                 poll_interval_seconds=20.0,
                 max_idle_interval_seconds=1800.0,
             )
@@ -5228,12 +6185,24 @@ async def main() -> None:
                 await _active_sync_task
             except asyncio.CancelledError:
                 pass
+        if _active_events_task is not None and not _active_events_task.done():
+            _active_events_task.cancel()
+            try:
+                await _active_events_task
+            except asyncio.CancelledError:
+                pass
         if public_web_runner is not None:
             await public_web_runner.cleanup()
         if scheduler_task is not None and not scheduler_task.done():
             scheduler_task.cancel()
             try:
                 await scheduler_task
+            except asyncio.CancelledError:
+                pass
+        if events_scheduler_task is not None and not events_scheduler_task.done():
+            events_scheduler_task.cancel()
+            try:
+                await events_scheduler_task
             except asyncio.CancelledError:
                 pass
         await gdrive_mgr.close()

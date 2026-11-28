@@ -18,6 +18,9 @@ DEFAULT_OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 DEFAULT_ANTHROPIC_API_BASE = "https://api.anthropic.com/v1"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
+DEFAULT_URUGUAY_API_BASE = "https://uruguayapi.onrender.com"
+DEFAULT_URUGUAY_API_TIMEOUT = 60.0
+DEFAULT_URUGUAY_API_MAX_RETRIES = 2
 DEFAULT_DIGEST_MODEL = "gemini-4-hydrogen"
 DEFAULT_DIGEST_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_DIGEST_FALLBACK_MODELS = (
@@ -200,6 +203,13 @@ class BotConfig:
     DIGEST_CONFIG_PATH: Path = field(
         default_factory=lambda: BASE_DIR / "storage" / "digest_settings.json"
     )
+    EVENTS_CONFIG_PATH: Path = field(
+        default_factory=lambda: BASE_DIR / "storage" / "events_settings.json"
+    )
+    URUGUAY_API_BASE_URL: str = DEFAULT_URUGUAY_API_BASE
+    URUGUAY_API_TIMEOUT: float = DEFAULT_URUGUAY_API_TIMEOUT
+    URUGUAY_API_MAX_RETRIES: int = DEFAULT_URUGUAY_API_MAX_RETRIES
+    URUGUAY_API_REDTICKETS_DETAILS: bool = False
 
     GEMINI_API_KEY: str = field(default="", repr=False)
     GEMINI_FREE_API_KEY: str = field(default="", repr=False)
@@ -398,6 +408,30 @@ class BotConfig:
         raw_port = _parse_int(os.getenv("PORT", ""), 8080)
         port = raw_port if 1 <= raw_port <= 65535 else 8080
 
+        uruguay_api_base = (
+            _normalize_http_url(os.getenv("URUGUAY_API_BASE_URL", "").strip())
+            or DEFAULT_URUGUAY_API_BASE
+        )
+        uruguay_api_timeout = max(
+            10.0,
+            min(
+                120.0,
+                _parse_float(os.getenv("URUGUAY_API_TIMEOUT", ""), DEFAULT_URUGUAY_API_TIMEOUT),
+            ),
+        )
+        uruguay_api_max_retries = max(
+            0,
+            min(
+                5,
+                _parse_int(
+                    os.getenv("URUGUAY_API_MAX_RETRIES", ""), DEFAULT_URUGUAY_API_MAX_RETRIES
+                ),
+            ),
+        )
+        uruguay_api_redtickets_details = _parse_bool(
+            os.getenv("URUGUAY_API_REDTICKETS_DETAILS", ""), default=False
+        )
+
         return cls(
             base_dir=BASE_DIR,
             TELEGRAM_BOT_TOKEN=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
@@ -417,6 +451,11 @@ class BotConfig:
             GDRIVE_CONFIG_PATH=storage_dir / "gdrive_config.json",
             SCHEDULE_CONFIG_PATH=storage_dir / "schedule_settings.json",
             DIGEST_CONFIG_PATH=storage_dir / "digest_settings.json",
+            EVENTS_CONFIG_PATH=storage_dir / "events_settings.json",
+            URUGUAY_API_BASE_URL=uruguay_api_base,
+            URUGUAY_API_TIMEOUT=uruguay_api_timeout,
+            URUGUAY_API_MAX_RETRIES=uruguay_api_max_retries,
+            URUGUAY_API_REDTICKETS_DETAILS=uruguay_api_redtickets_details,
             GEMINI_API_KEY=gemini_api_key,
             GEMINI_FREE_API_KEY=gemini_free_key,
             GEMINI_FALLBACK_API_KEY=gemini_fallback_key,
@@ -588,6 +627,7 @@ class BotConfig:
             self.GDRIVE_CONFIG_PATH,
             self.SCHEDULE_CONFIG_PATH,
             self.DIGEST_CONFIG_PATH,
+            self.EVENTS_CONFIG_PATH,
         ):
             if sensitive_file.exists():
                 try:
