@@ -407,7 +407,7 @@ def _render_card_html(card: VerifiedEventCard) -> str:
 
     price_esc = html.escape(card.price_label)
     if price_esc:
-        meta_parts.append(f"🪙 {price_esc}")
+        meta_parts.append(f"💰 {price_esc}")
 
     venue_esc = html.escape(card.venue)
     if venue_esc:

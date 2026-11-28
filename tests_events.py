@@ -792,8 +792,8 @@ class TestEventsLlmAndRender(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🗓 <b>Суббота, 5 декабря</b>", text)
         self.assertIn("📌 <b>Идёт несколько дней</b>", text)
         self.assertIn('🎵 <b><a href="https://teatrosolis.org.uy/later">Концерт хит</a></b>', text)
-        self.assertIn("🪙 $500", text)
-        self.assertIn("🪙 Бесплатно", text)
+        self.assertIn("💰 $500", text)
+        self.assertIn("💰 Бесплатно", text)
         self.assertIn("https://www.google.com/maps/search/?api=1&amp;query=Teatro+Sol%C3%ADs%2C+Montevideo%2C+Uruguay", text)
         self.assertLessEqual(len(text), TELEGRAM_MAX_EVENTS_POST_LEN)
 
@@ -912,7 +912,7 @@ class TestEventsLlmAndRender(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🗓 <b>Воскресенье, 29 ноября</b>", out)
         self.assertIn("🗓 <b>Понедельник, 30 ноября</b>", out)
         self.assertNotIn("📌 <b>Идёт несколько дней</b>", out)
-        self.assertIn("🪙 от $450", out)
+        self.assertIn("💰 от $450", out)
         self.assertIn("📍 <i>Монтевидео</i>", out)
         self.assertNotIn("query=%D0%9C%D0%BE%D0%BD%D1%82%D0%B5%D0%B2%D0%B8%D0%B4%D0%B5%D0%BE", out)
 
