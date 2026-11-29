@@ -17,12 +17,8 @@ import bot
 from src.bot_views import (
     _format_events_status_short,
     build_events_categories_view,
-    build_events_lookahead_view,
     build_events_panel_view,
     build_events_sources_view,
-    build_events_time_view,
-    build_events_weekday_view,
-    build_events_weekend_time_view,
 )
 from src.config import BotConfig
 from src.digest_llm import GeminiDigestClient
@@ -134,24 +130,53 @@ class TestEventsStoreAndConfig(unittest.TestCase):
                 now_utc=datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc),
             )
             self.assertTrue(wake.is_set())
-            self.assertEqual(s1.weekday, 4)
-            self.assertEqual(s1.run_time, "19:30")
-            self.assertEqual(s1.lookahead_days, 10)
+            self.assertEqual(s1.weekday, 6)
+            self.assertEqual(s1.run_time, "20:00")
+            self.assertEqual(s1.lookahead_days, 7)
+            self.assertEqual(s1.weekend_weekday, 4)
+            self.assertEqual(s1.weekend_run_time, "20:00")
+            self.assertEqual(s1.weekend_lookahead_days, 2)
             self.assertEqual(s1.max_messages, 2)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
-            store.mark_slot_started("weekly_4_19:30_2026-11-20")
+            store.mark_slot_started("weekly_6_20:00_2026-11-22")
             reloaded = EventsStore(path).load()
-            self.assertEqual(reloaded.last_slot_key, "weekly_4_19:30_2026-11-20")
+            self.assertEqual(reloaded.last_slot_key, "weekly_6_20:00_2026-11-22")
 
-            # Changing weekday/run_time/tz resets last_slot_key and fires wake_event
+            # Changing timezone_name resets last_slot_key and fires wake_event
             wake.clear()
             updated = store.update(
-                run_time="20:00",
+                timezone_name="UTC",
                 now_utc=datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc),
             )
             self.assertIsNone(updated.last_slot_key)
             self.assertTrue(wake.is_set())
+
+            # Legacy/custom schedule fields on disk are always pinned to hardcoded schedule
+            path.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "weekday": 2,
+                        "run_time": "10:00",
+                        "lookahead_days": 14,
+                        "weekend_enabled": True,
+                        "weekend_weekday": 3,
+                        "weekend_run_time": "18:00",
+                        "weekend_lookahead_days": 5,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pinned = EventsStore(path).load()
+            self.assertTrue(pinned.enabled)
+            self.assertTrue(pinned.weekend_enabled)
+            self.assertEqual(pinned.weekday, 6)
+            self.assertEqual(pinned.run_time, "20:00")
+            self.assertEqual(pinned.lookahead_days, 7)
+            self.assertEqual(pinned.weekend_weekday, 4)
+            self.assertEqual(pinned.weekend_run_time, "20:00")
+            self.assertEqual(pinned.weekend_lookahead_days, 2)
 
             # Corrupt JSON creates .corrupt.<ts> backup and returns defaults
             path.write_text("{broken json", encoding="utf-8")
@@ -281,6 +306,27 @@ class TestEventsScheduler(unittest.IsolatedAsyncioTestCase):
 
 
 class TestUruguayApiAndRegistry(unittest.IsolatedAsyncioTestCase):
+    async def test_get_json_respects_max_concurrency(self) -> None:
+        in_flight = 0
+        max_in_flight = 0
+
+        async def slow_req(path: str, params: dict) -> tuple[int, str]:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.01)
+                return 200, json.dumps({"path": path})
+            finally:
+                in_flight -= 1
+
+        client = UruguayApiClient(request_fn=slow_req, max_concurrency=2)
+        results = await asyncio.gather(
+            *[client.get_json(f"/api/v1/events/ep{i}") for i in range(6)]
+        )
+        self.assertEqual(len(results), 6)
+        self.assertEqual(max_in_flight, 2)
+
     async def test_retries_and_warmup_and_degradation(self) -> None:
         attempts = {"holidays": 0}
 
@@ -1085,12 +1131,23 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
             # 5) All view builders render cleanly
             ecfg = es.load()
             dcfg = ds.load()
+            panel_txt, panel_markup = build_events_panel_view(ecfg, dcfg, bot_cfg=cfg)
+            panel_callbacks = {
+                btn.callback_data
+                for row in panel_markup.inline_keyboard
+                for btn in row
+                if btn.callback_data
+            }
+            for removed_cb in (
+                "ev:weekday_menu",
+                "ev:time_menu",
+                "ev:lookahead_menu",
+                "ev:weekend_time_menu",
+            ):
+                self.assertNotIn(removed_cb, panel_callbacks)
+
             for txt, markup in (
-                build_events_panel_view(ecfg, dcfg, bot_cfg=cfg),
-                build_events_weekday_view(ecfg),
-                build_events_time_view(ecfg),
-                build_events_weekend_time_view(ecfg),
-                build_events_lookahead_view(ecfg),
+                (panel_txt, panel_markup),
                 build_events_categories_view(ecfg),
                 build_events_sources_view(ecfg),
             ):

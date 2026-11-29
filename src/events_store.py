@@ -85,6 +85,13 @@ LOOKAHEAD_DAYS_PRESETS: Tuple[int, ...] = (3, 5, 7, 10, 14)
 
 EVENTS_TIME_PRESETS: Tuple[str, ...] = ("10:00", "12:00", "18:00", "20:00", "21:00")
 
+HARDCODED_WEEKLY_WEEKDAY = 6
+HARDCODED_WEEKLY_RUN_TIME = "20:00"
+HARDCODED_WEEKLY_LOOKAHEAD_DAYS = 7
+HARDCODED_WEEKEND_WEEKDAY = 4
+HARDCODED_WEEKEND_RUN_TIME = "20:00"
+HARDCODED_WEEKEND_LOOKAHEAD_DAYS = 2
+
 DEFAULT_EVENTS_MAX_MESSAGES = 1
 MIN_EVENTS_MAX_MESSAGES = 1
 MAX_EVENTS_MAX_MESSAGES = 3
@@ -161,10 +168,10 @@ class EventsSettings:
     """Настройки и состояние еженедельной афиши мероприятий Уругвая."""
 
     enabled: bool = False
-    weekday: int = 6
-    run_time: str = "20:00"
+    weekday: int = HARDCODED_WEEKLY_WEEKDAY
+    run_time: str = HARDCODED_WEEKLY_RUN_TIME
     timezone: str = DEFAULT_BOT_TIMEZONE
-    lookahead_days: int = DEFAULT_LOOKAHEAD_DAYS
+    lookahead_days: int = HARDCODED_WEEKLY_LOOKAHEAD_DAYS
     enabled_sources: List[str] = field(default_factory=lambda: list(ALL_EVENT_SOURCES))
     categories_filter: List[str] = field(default_factory=lambda: list(DEFAULT_EVENT_CATEGORIES))
     max_messages: int = DEFAULT_EVENTS_MAX_MESSAGES
@@ -180,9 +187,9 @@ class EventsSettings:
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     weekend_enabled: bool = False
-    weekend_weekday: int = 4
-    weekend_run_time: str = "20:00"
-    weekend_lookahead_days: int = 2
+    weekend_weekday: int = HARDCODED_WEEKEND_WEEKDAY
+    weekend_run_time: str = HARDCODED_WEEKEND_RUN_TIME
+    weekend_lookahead_days: int = HARDCODED_WEEKEND_LOOKAHEAD_DAYS
     weekend_updated_at: Optional[str] = None
     weekend_last_slot_key: Optional[str] = None
     weekend_last_run_at: Optional[str] = None
@@ -190,18 +197,7 @@ class EventsSettings:
     weekend_last_run_summary: Optional[str] = None
 
     def normalized(self, fallback_tz: str = DEFAULT_BOT_TIMEZONE) -> "EventsSettings":
-        raw_weekday = _safe_int(self.weekday, 6)
-        clean_weekday = max(0, min(6, raw_weekday))
-
-        try:
-            clean_run_time = parse_run_time(self.run_time)
-        except ValueError:
-            clean_run_time = "20:00"
-
         clean_tz = normalize_timezone_name(self.timezone, default=fallback_tz)
-
-        raw_lookahead = _safe_int(self.lookahead_days, DEFAULT_LOOKAHEAD_DAYS)
-        clean_lookahead = max(MIN_LOOKAHEAD_DAYS, min(MAX_LOOKAHEAD_DAYS, raw_lookahead))
 
         clean_sources = _normalize_slug_list(
             self.enabled_sources, ALL_EVENT_SOURCES, ALL_EVENT_SOURCES
@@ -215,25 +211,12 @@ class EventsSettings:
 
         instructions = str(self.custom_instructions or "").strip()[:MAX_CUSTOM_INSTRUCTIONS_LEN]
 
-        raw_weekend_weekday = _safe_int(self.weekend_weekday, 4)
-        clean_weekend_weekday = max(0, min(6, raw_weekend_weekday))
-
-        try:
-            clean_weekend_run_time = parse_run_time(self.weekend_run_time)
-        except ValueError:
-            clean_weekend_run_time = "20:00"
-
-        raw_weekend_lookahead = _safe_int(self.weekend_lookahead_days, 2)
-        clean_weekend_lookahead = max(
-            MIN_LOOKAHEAD_DAYS, min(MAX_LOOKAHEAD_DAYS, raw_weekend_lookahead)
-        )
-
         return EventsSettings(
             enabled=bool(self.enabled),
-            weekday=clean_weekday,
-            run_time=clean_run_time,
+            weekday=HARDCODED_WEEKLY_WEEKDAY,
+            run_time=HARDCODED_WEEKLY_RUN_TIME,
             timezone=clean_tz,
-            lookahead_days=clean_lookahead,
+            lookahead_days=HARDCODED_WEEKLY_LOOKAHEAD_DAYS,
             enabled_sources=clean_sources,
             categories_filter=clean_categories,
             max_messages=clean_max_msg,
@@ -249,9 +232,9 @@ class EventsSettings:
             total_input_tokens=max(0, _safe_int(self.total_input_tokens, 0)),
             total_output_tokens=max(0, _safe_int(self.total_output_tokens, 0)),
             weekend_enabled=bool(self.weekend_enabled),
-            weekend_weekday=clean_weekend_weekday,
-            weekend_run_time=clean_weekend_run_time,
-            weekend_lookahead_days=clean_weekend_lookahead,
+            weekend_weekday=HARDCODED_WEEKEND_WEEKDAY,
+            weekend_run_time=HARDCODED_WEEKEND_RUN_TIME,
+            weekend_lookahead_days=HARDCODED_WEEKEND_LOOKAHEAD_DAYS,
             weekend_updated_at=str(self.weekend_updated_at) if self.weekend_updated_at else None,
             weekend_last_slot_key=(
                 str(self.weekend_last_slot_key) if self.weekend_last_slot_key else None
@@ -342,10 +325,10 @@ class EventsStore:
 
             loaded = EventsSettings(
                 enabled=bool(raw.get("enabled", False)),
-                weekday=_safe_int(raw.get("weekday"), 6),
-                run_time=str(raw.get("run_time") or "20:00"),
+                weekday=HARDCODED_WEEKLY_WEEKDAY,
+                run_time=HARDCODED_WEEKLY_RUN_TIME,
                 timezone=str(raw.get("timezone") or self.default_timezone),
-                lookahead_days=_safe_int(raw.get("lookahead_days"), DEFAULT_LOOKAHEAD_DAYS),
+                lookahead_days=HARDCODED_WEEKLY_LOOKAHEAD_DAYS,
                 enabled_sources=(
                     raw["enabled_sources"]
                     if isinstance(raw.get("enabled_sources"), list)
@@ -369,9 +352,9 @@ class EventsStore:
                 total_input_tokens=_safe_int(raw.get("total_input_tokens"), 0),
                 total_output_tokens=_safe_int(raw.get("total_output_tokens"), 0),
                 weekend_enabled=bool(raw.get("weekend_enabled", False)),
-                weekend_weekday=_safe_int(raw.get("weekend_weekday"), 4),
-                weekend_run_time=str(raw.get("weekend_run_time") or "20:00"),
-                weekend_lookahead_days=_safe_int(raw.get("weekend_lookahead_days"), 2),
+                weekend_weekday=HARDCODED_WEEKEND_WEEKDAY,
+                weekend_run_time=HARDCODED_WEEKEND_RUN_TIME,
+                weekend_lookahead_days=HARDCODED_WEEKEND_LOOKAHEAD_DAYS,
                 weekend_updated_at=raw.get("weekend_updated_at"),
                 weekend_last_slot_key=raw.get("weekend_last_slot_key"),
                 weekend_last_run_at=raw.get("weekend_last_run_at"),

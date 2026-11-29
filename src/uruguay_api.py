@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_URUGUAY_API_BASE = "https://uruguayapi.onrender.com"
 DEFAULT_URUGUAY_API_TIMEOUT = 60.0
 DEFAULT_URUGUAY_API_RETRIES = 2
+DEFAULT_URUGUAY_API_MAX_CONCURRENCY = 2
 RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
 
 _URL_SCHEME_RE = re.compile(r"https?://", re.IGNORECASE)
@@ -185,6 +186,7 @@ class UruguayApiClient:
         timeout_seconds: float = DEFAULT_URUGUAY_API_TIMEOUT,
         max_retries: int = DEFAULT_URUGUAY_API_RETRIES,
         retry_base_delay: Optional[float] = None,
+        max_concurrency: int = DEFAULT_URUGUAY_API_MAX_CONCURRENCY,
         request_fn: Optional[Callable[[str, Dict[str, str]], Awaitable[Tuple[int, str]]]] = None,
         session: Optional[aiohttp.ClientSession] = None,
     ) -> None:
@@ -195,6 +197,7 @@ class UruguayApiClient:
             self.retry_base_delay = 0.0 if request_fn is not None else 3.0
         else:
             self.retry_base_delay = max(0.0, float(retry_base_delay))
+        self._semaphore = asyncio.Semaphore(max(1, int(max_concurrency)))
         self.request_fn = request_fn
         self._session = session
         self._owns_session = session is None
@@ -243,15 +246,16 @@ class UruguayApiClient:
             t0 = time.monotonic()
             headers: Any = {}
             try:
-                if self.request_fn is not None:
-                    status, body = await self.request_fn(path, query_params)
-                else:
-                    session = await self._ensure_session()
-                    url = f"{self.base_url}/{path.lstrip('/')}"
-                    async with session.get(url, params=query_params) as resp:
-                        status = resp.status
-                        headers = resp.headers
-                        body = await resp.text()
+                async with self._semaphore:
+                    if self.request_fn is not None:
+                        status, body = await self.request_fn(path, query_params)
+                    else:
+                        session = await self._ensure_session()
+                        url = f"{self.base_url}/{path.lstrip('/')}"
+                        async with session.get(url, params=query_params) as resp:
+                            status = resp.status
+                            headers = resp.headers
+                            body = await resp.text()
 
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 if 200 <= status < 300:

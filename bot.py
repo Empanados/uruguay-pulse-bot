@@ -69,12 +69,8 @@ from src.bot_views import (
     build_digest_test_choice_view,
     build_download_keyboard,
     build_events_categories_view,
-    build_events_lookahead_view,
     build_events_panel_view as _views_build_events_panel_view,
     build_events_sources_view,
-    build_events_time_view,
-    build_events_weekday_view,
-    build_events_weekend_time_view,
     build_gdrive_guide_view as _views_build_gdrive_guide_view,
     build_gdrive_panel_view as _views_build_gdrive_panel_view,
     build_chat_added_keyboard,
@@ -115,9 +111,6 @@ from src.events_store import (
     EventsSettings,
     EventsStore,
     MONTEVIDEO_CATEGORY_LABELS_RU,
-    WEEKDAY_NAMES_RU,
-    parse_lookahead_days,
-    parse_run_time,
 )
 from src.uruguay_api import UruguayApiClient, build_uruguay_source_registry
 from src.gdrive_client import (
@@ -213,9 +206,6 @@ class BotStates(StatesGroup):
     waiting_digest_channel = State()
     waiting_digest_instructions = State()
     waiting_digest_models = State()
-    waiting_events_time = State()
-    waiting_events_weekend_time = State()
-    waiting_events_lookahead = State()
 
 
 def is_user_allowed(
@@ -5510,236 +5500,6 @@ async def cb_events_cycle_max_msg(callback: CallbackQuery) -> None:
     if callback.message:
         await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
     await callback.answer(f"Лимит: до {updated.max_messages} сообщ.")
-
-
-@router.callback_query(F.data == "ev:weekday_menu")
-async def cb_events_weekday_menu(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    text, kb = build_events_weekday_view(events_store.load())
-    if callback.message:
-        await _safe_edit_text(callback.message, text, reply_markup=kb)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("ev:weekday:"))
-async def cb_events_weekday_set(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    raw_wd = (callback.data or "").split(":", 2)[-1]
-    try:
-        wd = int(raw_wd)
-        updated = events_store.update(weekday=wd)
-    except ValueError as exc:
-        await callback.answer(str(exc), show_alert=True)
-        return
-    if callback.message:
-        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
-    await callback.answer(f"День: {WEEKDAY_NAMES_RU[updated.weekday]}")
-
-
-@router.callback_query(F.data == "ev:time_menu")
-async def cb_events_time_menu(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    text, kb = build_events_time_view(events_store.load())
-    if callback.message:
-        await _safe_edit_text(callback.message, text, reply_markup=kb)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("ev:time_preset:"))
-async def cb_events_time_preset(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    raw_time = (callback.data or "").split(":", 2)[-1]
-    try:
-        updated = events_store.update(run_time=raw_time)
-    except ValueError as exc:
-        await callback.answer(str(exc), show_alert=True)
-        return
-    if callback.message:
-        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
-    await callback.answer(f"Время: {updated.run_time}")
-
-
-@router.callback_query(F.data == "ev:time_custom")
-async def cb_events_time_custom(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await state.set_state(BotStates.waiting_events_time)
-    if callback.message:
-        await send_safe_message(
-            callback.message.bot,
-            callback.message.chat.id,
-            "🕒 Отправьте время публикации в формате <code>ЧЧ:ММ</code> (например <code>20:00</code> или <code>19:30</code>).\n"
-            "Для отмены отправьте /cancel.",
-        )
-    await callback.answer()
-
-
-@router.message(BotStates.waiting_events_time)
-async def fsm_events_time(message: Message, state: FSMContext) -> None:
-    if not message.from_user or not is_user_allowed(message.from_user.id):
-        return
-    try:
-        parsed_time = parse_run_time(message.text or "")
-        updated = events_store.update(run_time=parsed_time)
-    except ValueError as exc:
-        await send_safe_message(
-            message.bot,
-            message.chat.id,
-            f"⚠️ {html.escape(str(exc))}\nПопробуйте снова (например <code>20:00</code>) или отправьте /cancel.",
-        )
-        return
-    await state.clear()
-    panel_text, panel_kb = _views_build_events_panel_view(updated, digest_store.load(), bot_cfg=cfg)
-    await send_safe_message(
-        message.bot,
-        message.chat.id,
-        f"✅ Время публикации афиши обновлено: <b>{updated.run_time}</b>.\n\n{panel_text}",
-        reply_markup=panel_kb,
-    )
-
-
-@router.callback_query(F.data == "ev:weekend_time_menu")
-async def cb_events_weekend_time_menu(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    text, kb = build_events_weekend_time_view(events_store.load())
-    if callback.message:
-        await _safe_edit_text(callback.message, text, reply_markup=kb)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("ev:weekend_time_preset:"))
-async def cb_events_weekend_time_preset(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    raw_time = (callback.data or "").split(":", 2)[-1]
-    try:
-        updated = events_store.update(weekend_run_time=raw_time)
-    except ValueError as exc:
-        await callback.answer(str(exc), show_alert=True)
-        return
-    if callback.message:
-        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
-    await callback.answer(f"Время выходных: {updated.weekend_run_time}")
-
-
-@router.callback_query(F.data == "ev:weekend_time_custom")
-async def cb_events_weekend_time_custom(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await state.set_state(BotStates.waiting_events_weekend_time)
-    if callback.message:
-        await send_safe_message(
-            callback.message.bot,
-            callback.message.chat.id,
-            "🕒 Отправьте время публикации афиши выходных в формате <code>ЧЧ:ММ</code> (например <code>20:00</code>).\n"
-            "Для отмены отправьте /cancel.",
-        )
-    await callback.answer()
-
-
-@router.message(BotStates.waiting_events_weekend_time)
-async def fsm_events_weekend_time(message: Message, state: FSMContext) -> None:
-    if not message.from_user or not is_user_allowed(message.from_user.id):
-        return
-    try:
-        parsed_time = parse_run_time(message.text or "")
-        updated = events_store.update(weekend_run_time=parsed_time)
-    except ValueError as exc:
-        await send_safe_message(
-            message.bot,
-            message.chat.id,
-            f"⚠️ {html.escape(str(exc))}\nПопробуйте снова (например <code>20:00</code>) или отправьте /cancel.",
-        )
-        return
-    await state.clear()
-    panel_text, panel_kb = _views_build_events_panel_view(updated, digest_store.load(), bot_cfg=cfg)
-    await send_safe_message(
-        message.bot,
-        message.chat.id,
-        f"✅ Время публикации афиши выходных обновлено: <b>{updated.weekend_run_time}</b>.\n\n{panel_text}",
-        reply_markup=panel_kb,
-    )
-
-
-@router.callback_query(F.data == "ev:lookahead_menu")
-async def cb_events_lookahead_menu(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    text, kb = build_events_lookahead_view(events_store.load())
-    if callback.message:
-        await _safe_edit_text(callback.message, text, reply_markup=kb)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("ev:lookahead:"))
-async def cb_events_lookahead_set(callback: CallbackQuery) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    raw_days = (callback.data or "").split(":", 2)[-1]
-    try:
-        days = parse_lookahead_days(raw_days)
-        updated = events_store.update(lookahead_days=days)
-    except ValueError as exc:
-        await callback.answer(str(exc), show_alert=True)
-        return
-    if callback.message:
-        await _show_events_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
-    await callback.answer(f"Горизонт: {updated.lookahead_days} дн.")
-
-
-@router.callback_query(F.data == "ev:lookahead_custom")
-async def cb_events_lookahead_custom(callback: CallbackQuery, state: FSMContext) -> None:
-    if not callback.from_user or not is_user_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await state.set_state(BotStates.waiting_events_lookahead)
-    if callback.message:
-        await send_safe_message(
-            callback.message.bot,
-            callback.message.chat.id,
-            "🗓 Отправьте горизонт планирования в днях от <code>1</code> до <code>30</code> (например <code>7</code> или <code>14</code>).\n"
-            "Для отмены отправьте /cancel.",
-        )
-    await callback.answer()
-
-
-@router.message(BotStates.waiting_events_lookahead)
-async def fsm_events_lookahead(message: Message, state: FSMContext) -> None:
-    if not message.from_user or not is_user_allowed(message.from_user.id):
-        return
-    try:
-        days = parse_lookahead_days(message.text or "")
-        updated = events_store.update(lookahead_days=days)
-    except ValueError as exc:
-        await send_safe_message(
-            message.bot,
-            message.chat.id,
-            f"⚠️ {html.escape(str(exc))}\nПопробуйте снова (1–30) или отправьте /cancel.",
-        )
-        return
-    await state.clear()
-    panel_text, panel_kb = _views_build_events_panel_view(updated, digest_store.load(), bot_cfg=cfg)
-    await send_safe_message(
-        message.bot,
-        message.chat.id,
-        f"✅ Горизонт афиши обновлён: <b>{updated.lookahead_days} дн.</b>\n\n{panel_text}",
-        reply_markup=panel_kb,
-    )
 
 
 @router.callback_query(F.data == "ev:cats_menu")

@@ -14,10 +14,8 @@ from src.events_scheduler import compute_next_events_run, compute_next_weekend_r
 from src.events_store import (
     ALL_EVENT_SOURCES,
     ALL_MONTEVIDEO_CATEGORIES,
-    EVENTS_TIME_PRESETS,
     EVENT_SOURCE_LABELS,
     EventsSettings,
-    LOOKAHEAD_DAYS_PRESETS,
     MONTEVIDEO_CATEGORY_LABELS_RU,
     WEEKDAY_NAMES_RU,
     WEEKDAY_SHORT_RU,
@@ -1477,9 +1475,7 @@ def build_events_panel_view(
         ch_line = "🟡 <i>не подключён (настраивается в /digest)</i>"
 
     wd_full = WEEKDAY_NAMES_RU[ecfg.weekday]
-    wd_short = WEEKDAY_SHORT_RU[ecfg.weekday]
     wknd_full = WEEKDAY_NAMES_RU[ecfg.weekend_weekday]
-    wknd_short = WEEKDAY_SHORT_RU[ecfg.weekend_weekday]
     now_utc = datetime.now(timezone.utc)
     next_local = compute_next_events_run(ecfg, now_utc=now_utc)
     next_weekend_local = compute_next_weekend_run(ecfg, now_utc=now_utc)
@@ -1554,17 +1550,6 @@ def build_events_panel_view(
     rows.extend(
         [
             [
-                InlineKeyboardButton(text=f"🗓 День нед.: {wd_short}", callback_data="ev:weekday_menu"),
-                InlineKeyboardButton(text=f"🕒 Время нед.: {ecfg.run_time}", callback_data="ev:time_menu"),
-            ],
-            [
-                InlineKeyboardButton(text=f"🗓 Горизонт: {ecfg.lookahead_days} дн.", callback_data="ev:lookahead_menu"),
-                InlineKeyboardButton(
-                    text=f"🕒 Выходные: {wknd_short} {ecfg.weekend_run_time}",
-                    callback_data="ev:weekend_time_menu",
-                ),
-            ],
-            [
                 InlineKeyboardButton(text=f"📏 Лимит: {ecfg.max_messages}", callback_data="ev:cycle_max_msg"),
                 InlineKeyboardButton(text=f"🏷 Категории ({len(ecfg.categories_filter)})", callback_data="ev:cats_menu"),
                 InlineKeyboardButton(text=f"🔌 Источники ({len(ecfg.enabled_sources)})", callback_data="ev:sources_menu"),
@@ -1583,86 +1568,6 @@ def build_events_panel_view(
             ],
         ]
     )
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def build_events_weekday_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
-    ecfg = events_cfg.normalized()
-    lines = [
-        "🗓 <b>День недели публикации афиши</b>",
-        "",
-        f"Текущий выбор: <b>{WEEKDAY_NAMES_RU[ecfg.weekday]}</b>",
-    ]
-    btns = [
-        InlineKeyboardButton(
-            text=f"{'✅ ' if idx == ecfg.weekday else ''}{name}",
-            callback_data=f"ev:weekday:{idx}",
-        )
-        for idx, name in enumerate(WEEKDAY_NAMES_RU)
-    ]
-    rows: List[List[InlineKeyboardButton]] = [btns[i : i + 2] for i in range(0, len(btns), 2)]
-    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def build_events_time_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
-    ecfg = events_cfg.normalized()
-    lines = [
-        "🕒 <b>Время публикации еженедельной афиши</b>",
-        "",
-        f"Текущее время: <b>{ecfg.run_time}</b> (<code>{html.escape(ecfg.timezone)}</code>)",
-    ]
-    preset_btns = [
-        InlineKeyboardButton(
-            text=f"{'✅ ' if t == ecfg.run_time else ''}{t}",
-            callback_data=f"ev:time_preset:{t}",
-        )
-        for t in EVENTS_TIME_PRESETS
-    ]
-    rows: List[List[InlineKeyboardButton]] = [preset_btns[i : i + 3] for i in range(0, len(preset_btns), 3)]
-    rows.append([InlineKeyboardButton(text="✏️ Ввести своё время (ЧЧ:ММ)", callback_data="ev:time_custom")])
-    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def build_events_weekend_time_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
-    ecfg = events_cfg.normalized()
-    wknd_full = WEEKDAY_NAMES_RU[ecfg.weekend_weekday]
-    lines = [
-        "🕒 <b>Время публикации афиши выходных</b>",
-        "",
-        f"День: <b>{wknd_full}</b> · Текущее время: <b>{ecfg.weekend_run_time}</b> (<code>{html.escape(ecfg.timezone)}</code>)",
-    ]
-    preset_btns = [
-        InlineKeyboardButton(
-            text=f"{'✅ ' if t == ecfg.weekend_run_time else ''}{t}",
-            callback_data=f"ev:weekend_time_preset:{t}",
-        )
-        for t in EVENTS_TIME_PRESETS
-    ]
-    rows: List[List[InlineKeyboardButton]] = [preset_btns[i : i + 3] for i in range(0, len(preset_btns), 3)]
-    rows.append([InlineKeyboardButton(text="✏️ Ввести своё время (ЧЧ:ММ)", callback_data="ev:weekend_time_custom")])
-    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def build_events_lookahead_view(events_cfg: EventsSettings) -> tuple[str, InlineKeyboardMarkup]:
-    ecfg = events_cfg.normalized()
-    lines = [
-        "🗓 <b>Горизонт планирования афиши</b>",
-        "",
-        f"Текущий горизонт: <b>{ecfg.lookahead_days} дн.</b>",
-    ]
-    preset_btns = [
-        InlineKeyboardButton(
-            text=f"{'✅ ' if d == ecfg.lookahead_days else ''}{d} дн.",
-            callback_data=f"ev:lookahead:{d}",
-        )
-        for d in LOOKAHEAD_DAYS_PRESETS
-    ]
-    rows: List[List[InlineKeyboardButton]] = [preset_btns[i : i + 3] for i in range(0, len(preset_btns), 3)]
-    rows.append([InlineKeyboardButton(text="✏️ Свой горизонт (1–30 дн.)", callback_data="ev:lookahead_custom")])
-    rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
