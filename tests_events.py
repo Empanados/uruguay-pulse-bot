@@ -1285,7 +1285,7 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome.status, "ok")
             self.assertEqual(outcome.published_messages, 1)
             msg_html = fake_bot.sent[0]["text"]
-            self.assertIn("🎭 <b>Культурные события на выходные (28.11 – 29.11)</b>", msg_html)
+            self.assertIn("🎭 <b>#Афиша на выходные (28.11 – 29.11)</b>", msg_html)
             self.assertIn("🗓 <b>Суббота, 28 ноября</b>", msg_html)
             # Saturday morning misfire catch-up (sat_morning_ok_utc) MUST still cover Sat-Sun (28.11 - 29.11)
             # and manual weekend run (record_stats=True) must update weekend_last_run_* without overwriting weekly last_run_*
@@ -1312,7 +1312,7 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(sat_outcome.status, "ok")
             sat_html = sat_bot.sent[0]["text"]
-            self.assertIn("🎭 <b>Культурные события на выходные (28.11 – 29.11)</b>", sat_html)
+            self.assertIn("🎭 <b>#Афиша на выходные (28.11 – 29.11)</b>", sat_html)
             self.assertIn("🗓 <b>Суббота, 28 ноября</b>", sat_html)
             reloaded = es.load()
             self.assertEqual(reloaded.last_run_summary, "weekly ok")

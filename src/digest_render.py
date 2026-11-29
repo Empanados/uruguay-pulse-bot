@@ -301,7 +301,7 @@ def _format_window_header(
     if dry_run:
         lines.append("🧪 <b>ТЕСТОВЫЙ ДАЙДЖЕСТ</b> <i>(только в личку, в канал не отправлено)</i>")
         lines.append("")
-    lines.append(f"🕒 <b>Сводка за {html.escape(period_str)}</b>")
+    lines.append(f"🕒 <b>#Сводка за {html.escape(period_str)}</b>")
     return "\n".join(lines)
 
 

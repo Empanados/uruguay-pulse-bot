@@ -494,7 +494,7 @@ def render_events_messages(
         )
     if is_weekend:
         header_parts.append(
-            f"🎭 <b>Культурные события на выходные ({window_start_local:%d.%m} – {window_end_local:%d.%m})</b>"
+            f"🎭 <b>#Афиша на выходные ({window_start_local:%d.%m} – {window_end_local:%d.%m})</b>"
         )
     else:
         header_parts.append(

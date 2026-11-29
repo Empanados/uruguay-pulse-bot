@@ -2992,7 +2992,7 @@ class DigestChannelTests(unittest.TestCase):
         )
         self.assertGreaterEqual(len(parts), 2)
         joined = "\n".join(parts)
-        self.assertIn("Сводка за ", joined)
+        self.assertIn("#Сводка за ", joined)
         self.assertNotIn("Пульс Уругвая · Сводки", joined)
         self.assertNotIn("в остальных без значимых обновлений", joined)
         self.assertNotIn("Канал A &lt;Новости&gt;", joined)
@@ -3200,7 +3200,7 @@ class DigestChannelTests(unittest.TestCase):
             # В канал -100555444 ушёл дайджест со ссылкой на пост #11
             channel_msgs = [txt for cid, txt in sent_messages if cid == -100555444]
             self.assertEqual(len(channel_msgs), 1)
-            self.assertIn("Сводка за ", channel_msgs[0])
+            self.assertIn("#Сводка за ", channel_msgs[0])
             self.assertNotIn("Пульс Уругвая · Сводки", channel_msgs[0])
             self.assertIn('href="https://t.me/uruguays/11"', channel_msgs[0])
 
