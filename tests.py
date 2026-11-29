@@ -580,7 +580,7 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertIn("menu:chats", flat_callbacks)
                 self.assertIn("menu:digest", flat_callbacks)
                 self.assertIn("menu:settings", flat_callbacks)
-                self.assertIn("menu:refresh", flat_callbacks)
+                self.assertNotIn("menu:refresh", flat_callbacks)
                 self.assertNotIn("menu:add", flat_callbacks)
                 self.assertNotIn("menu:add_private", flat_callbacks)
                 self.assertNotIn("menu:list:public:0", flat_callbacks)

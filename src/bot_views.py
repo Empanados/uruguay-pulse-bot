@@ -308,7 +308,6 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     rows.append(
         [
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
-            InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:refresh"),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -353,7 +352,6 @@ def build_chat_added_keyboard(
     rows.append(
         [
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
-            InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:refresh"),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
