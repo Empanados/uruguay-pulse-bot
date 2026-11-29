@@ -289,27 +289,25 @@ def build_chats_menu_view(chats: List[Dict]) -> tuple[str, InlineKeyboardMarkup]
 
 
 def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
-    rows: List[List[InlineKeyboardButton]] = []
-    if chats:
-        rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
-
     chats_label = f"💬 Чаты ({len(chats)})" if chats else "💬 Чаты"
-    rows.append(
+    first_row: List[InlineKeyboardButton] = [
+        InlineKeyboardButton(text=chats_label, callback_data="menu:chats"),
+    ]
+    if chats:
+        first_row.append(
+            InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")
+        )
+
+    rows: List[List[InlineKeyboardButton]] = [
+        first_row,
         [
-            InlineKeyboardButton(text=chats_label, callback_data="menu:chats"),
             InlineKeyboardButton(text="📰 Дайджест", callback_data="menu:digest"),
-        ]
-    )
-    rows.append(
-        [
             InlineKeyboardButton(text="🎭 Афиша", callback_data="menu:events"),
-        ]
-    )
-    rows.append(
+        ],
         [
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
-        ]
-    )
+        ],
+    ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -334,26 +332,7 @@ def build_chat_added_keyboard(
                 )
             ]
         )
-    if chats:
-        rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
-
-    chats_label = f"💬 Чаты ({len(chats)})" if chats else "💬 Чаты"
-    rows.append(
-        [
-            InlineKeyboardButton(text=chats_label, callback_data="menu:chats"),
-            InlineKeyboardButton(text="📰 Дайджест", callback_data="menu:digest"),
-        ]
-    )
-    rows.append(
-        [
-            InlineKeyboardButton(text="🎭 Афиша", callback_data="menu:events"),
-        ]
-    )
-    rows.append(
-        [
-            InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
-        ]
-    )
+    rows.extend(build_main_menu_keyboard(chats).inline_keyboard)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

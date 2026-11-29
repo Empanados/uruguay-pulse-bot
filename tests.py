@@ -572,6 +572,10 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 flat_callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
                 flat_texts = [btn.text for row in kb.inline_keyboard for btn in row]
                 flat_btns = [(btn.text, btn.callback_data) for row in kb.inline_keyboard for btn in row]
+                self.assertEqual(
+                    [(btn.text, btn.callback_data) for btn in kb.inline_keyboard[0]],
+                    [("💬 Чаты (1)", "menu:chats"), ("🔄 Синхронизировать все", "dl:__all__")],
+                )
                 self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), flat_btns)
                 self.assertNotIn("dl:uruguays", flat_callbacks)
                 self.assertNotIn("menu:download", flat_callbacks)
