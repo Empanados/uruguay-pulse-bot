@@ -25,6 +25,7 @@ Telegram-бот и CLI-утилита на базе **aiogram 3 + Telethon** д�
 - `/start`, `/menu` — главное меню, статусы Telegram/Google Диска/расписания/дайджеста и кнопки скачивания
 - `/download [username]` — синхронизировать все чаты (или конкретный чат) с Google Диском
 - `/digest` — управление публичным каналом-дайджестом (привязка канала, тест в личку, публикация, фильтр рекламы, инструкции)
+- `/passport_news_test` — проверить сегодняшний отчёт о паспортах в личке
 - `/add [username]` — добавить публичный чат/канал в список
 - `/remove [username]` — удалить чат из списка
 - `/gdrive` — подключить Google Диск и проверить корневую папку выгрузки
@@ -49,6 +50,15 @@ Telegram-бот и CLI-утилита на базе **aiogram 3 + Telethon** д�
 - `LLM_PROVIDER`, `LLM_API_URL`, `LLM_API_KEY`, `LLM_MODEL` — опциональное подключение любого другого LLM API (OpenAI, OpenRouter, DeepSeek, Groq, Anthropic, Ollama, прокси) через переменные окружения; поддерживаются также `LLM_FALLBACK_API_KEY`, `LLM_FALLBACK_MODELS`, `LLM_AUTH_HEADER`, `LLM_AUTH_PREFIX`, `LLM_EXTRA_HEADERS_JSON` и стандартные `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENROUTER_API_KEY` / `ANTHROPIC_API_KEY`
 - `DIGEST_MODEL` / `DIGEST_FALLBACK_MODEL` — основная и резервная модели для дайджеста
 
+## Новости об уругвайских паспортах
+
+1. Включите Google Docs API в проекте Google Cloud. Создайте отдельный сервисный аккаунт и откройте его адресу доступ «Читатель» к документу `uruguay/passport_news`.
+2. Задайте ссылку или ID документа в `PASSPORT_NEWS_DOC_ID` и сохраните JSON ключа в секрете `PASSPORT_NEWS_SERVICE_ACCOUNT_JSON`.
+3. Попросите Gemini начинать каждый отчёт отдельной строкой `Дата отчёта: YYYY-MM-DD` с датой выпуска по Монтевидео. Если в документе сохраняется история, добавляйте свежий отчёт в конец.
+4. Проверьте выпуск командой `/passport_news_test` в личке бота. Для автоматической публикации укажите `PASSPORT_NEWS_CHANNEL_ID` и дайте боту право публиковать сообщения в этом канале.
+
+Планировщик паспортных новостей работает независимо от дайджеста и афиши. По умолчанию он запускается каждые 14 дней в понедельник в 12:00 по Монтевидео. Цикл отсчитывается от 30 ноября 2026 года. Начальную дату и время можно задать через `PASSPORT_NEWS_FIRST_DATE` и `PASSPORT_NEWS_RUN_TIME`. Если последний отчёт пуст или датирован другим днём, плановая проверка завершается без сообщения. После перезапуска бот может проверить ещё не обработанный выпуск до конца его дня.
+
 ## Локальный запуск
 
 ```bash
@@ -59,7 +69,7 @@ uv run python bot.py
 ### Тесты
 
 ```bash
-uv run python -W default -m unittest tests.py -v
+uv run python -W default -m unittest tests tests_events tests_passport_news -v
 ```
 
 ### Необязательный CLI для ручной локальной выгрузки

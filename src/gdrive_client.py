@@ -337,9 +337,12 @@ def _extract_google_doc_metrics(doc_payload: Dict[str, Any]) -> Tuple[int, int]:
     return utf16_len, word_count
 
 
-def _extract_google_doc_text(doc_payload: Dict[str, Any]) -> Tuple[str, int]:
+def _extract_google_doc_text(
+    doc_payload: Dict[str, Any], *, include_links: bool = False
+) -> Tuple[str, int]:
     """Извлекает текст тела Google Документа и оценивает его UTF-16 длину."""
     parts: List[str] = []
+    link_suffixes: Dict[int, Tuple[str, str]] = {}
     max_end_index = 1
 
     def _walk_elements(elements: Any) -> None:
@@ -360,6 +363,12 @@ def _extract_google_doc_text(doc_payload: Dict[str, Any]) -> Tuple[str, int]:
                         if isinstance(text_run, dict):
                             content = text_run.get("content")
                             if isinstance(content, str):
+                                if include_links:
+                                    style = text_run.get("textStyle") or {}
+                                    link = style.get("link") or {}
+                                    url = link.get("url")
+                                    if isinstance(url, str) and url.startswith(("https://", "http://")):
+                                        link_suffixes[len(parts)] = (content, url)
                                 parts.append(content)
             table = el.get("table")
             if isinstance(table, dict):
@@ -378,6 +387,12 @@ def _extract_google_doc_text(doc_payload: Dict[str, Any]) -> Tuple[str, int]:
 
     full_text = "".join(parts)
     utf16_len = max(_google_doc_char_len(full_text), max(0, max_end_index - 1))
+    if link_suffixes:
+        for index, (content, url) in link_suffixes.items():
+            label = content.rstrip()
+            if label and url not in label:
+                parts[index] = f"{label} ({url}){content[len(label):]}"
+        full_text = "".join(parts)
     return full_text, utf16_len
 
 

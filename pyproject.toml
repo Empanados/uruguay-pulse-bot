@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "aiogram>=3.15.0",
+    "google-auth[requests]>=2.29.0",
     "python-dotenv>=1.0.1",
     "segno>=1.6.1",
     "telethon>=1.40.0",

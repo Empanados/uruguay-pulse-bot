@@ -31,6 +31,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     Message,
     ReactionTypeEmoji,
     TelegramObject,
@@ -125,6 +126,12 @@ from src.gdrive_client import (
 )
 from src.memory_utils import release_unused_memory
 from src.notebook_export import export_notebooklm_markdown, render_live_doc_entries
+from src.passport_news import (
+    PASSPORT_TIMEZONE,
+    PassportNewsReadError,
+    passport_news_scheduler_loop,
+    read_latest_passport_report,
+)
 from src.public_web import register_public_routes, start_public_web_server
 from src.scheduler import (
     FIXED_TIME_PRESETS,
@@ -3310,6 +3317,37 @@ async def cmd_events(message: Message, state: FSMContext) -> None:
     await _show_events_panel(message.bot, message.chat.id)
 
 
+async def _send_passport_news(bot: Bot, chat_id: int, text: str) -> None:
+    for part in _split_text_for_telegram(text):
+        if part.strip():
+            await bot.send_message(
+                chat_id,
+                part,
+                parse_mode=None,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+
+
+@router.message(Command("passport_news_test"))
+async def cmd_passport_news_test(message: Message) -> None:
+    if message.chat.type != ChatType.PRIVATE or not message.from_user:
+        return
+    if not is_user_allowed(message.from_user.id):
+        return
+    try:
+        report_date, report = await read_latest_passport_report(cfg)
+    except PassportNewsReadError as exc:
+        await message.answer(str(exc))
+        return
+    today = datetime.now(PASSPORT_TIMEZONE).date()
+    if report_date != today or not report:
+        await message.answer(f"В Google Doc нет готового отчёта за {today.isoformat()} (Монтевидео).")
+        return
+    await _send_passport_news(
+        message.bot, message.chat.id, f"Дата отчёта: {today.isoformat()}\n\n{report}"
+    )
+
+
 @router.message(Command("settings"))
 async def cmd_settings(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
@@ -5735,6 +5773,7 @@ async def configure_bot_commands(bot: Bot) -> None:
         BotCommand(command="settings", description="Настройки (Telegram, Диск, расписание, дайджест)"),
         BotCommand(command="digest", description="Публичный канал-дайджест (сводки)"),
         BotCommand(command="events", description="Афиша мероприятий Уругвая"),
+        BotCommand(command="passport_news_test", description="Проверить отчёт о паспортах в личке"),
         BotCommand(command="gdrive", description="Настройки Google Диска"),
         BotCommand(command="schedule", description="Расписание автовыгрузки"),
         BotCommand(command="auth", description="Войти в Telegram-аккаунт"),
@@ -6045,10 +6084,16 @@ async def main() -> None:
     use_webhook = cfg.BOT_MODE == "webhook" or (cfg.BOT_MODE != "polling" and bool(webhook_base_url))
     scheduler_task: Optional[asyncio.Task] = None
     events_scheduler_task: Optional[asyncio.Task] = None
+    passport_news_task: Optional[asyncio.Task] = None
     public_web_runner: Optional[web.AppRunner] = None
     stop_event = asyncio.Event()
     installed_signals: List[signal.Signals] = []
     loop = asyncio.get_running_loop()
+
+    async def publish_passport_news(text: str) -> None:
+        channel_id = cfg.PASSPORT_NEWS_CHANNEL_ID
+        if channel_id is not None:
+            await _send_passport_news(bot, channel_id, text)
 
     try:
         scheduler_task = asyncio.create_task(
@@ -6071,6 +6116,9 @@ async def main() -> None:
                 poll_interval_seconds=20.0,
                 max_idle_interval_seconds=1800.0,
             )
+        )
+        passport_news_task = asyncio.create_task(
+            passport_news_scheduler_loop(cfg, publish_passport_news)
         )
         if use_webhook and webhook_base_url:
             for sig in (signal.SIGTERM, signal.SIGINT):
@@ -6152,6 +6200,12 @@ async def main() -> None:
             events_scheduler_task.cancel()
             try:
                 await events_scheduler_task
+            except asyncio.CancelledError:
+                pass
+        if passport_news_task is not None and not passport_news_task.done():
+            passport_news_task.cancel()
+            try:
+                await passport_news_task
             except asyncio.CancelledError:
                 pass
         await gdrive_mgr.close()

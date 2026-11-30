@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_BOT_TIMEZONE = "America/Montevideo"
+DEFAULT_PASSPORT_NEWS_FIRST_DATE = "2026-11-30"
+DEFAULT_PASSPORT_NEWS_RUN_TIME = "12:00"
 DEFAULT_GDRIVE_SCOPES = "https://www.googleapis.com/auth/drive.file"
 DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_OPENAI_API_BASE = "https://api.openai.com/v1"
@@ -241,6 +243,11 @@ class BotConfig:
     GOOGLE_SITE_VERIFICATION: str = ""
     PRIVACY_CONTACT_EMAIL: str = ""
     BOT_TIMEZONE: str = DEFAULT_BOT_TIMEZONE
+    PASSPORT_NEWS_DOC_ID: str = ""
+    PASSPORT_NEWS_SERVICE_ACCOUNT_JSON: str = field(default="", repr=False)
+    PASSPORT_NEWS_FIRST_DATE: str = DEFAULT_PASSPORT_NEWS_FIRST_DATE
+    PASSPORT_NEWS_RUN_TIME: str = DEFAULT_PASSPORT_NEWS_RUN_TIME
+    PASSPORT_NEWS_CHANNEL_ID: Optional[int] = None
 
     NOTEBOOKLM_MAX_WORDS: int = 350_000
     NOTEBOOKLM_MAX_BYTES: int = 30 * 1024 * 1024  # 30 MiB (безопасно для NotebookLM и загрузки в Drive)
@@ -485,6 +492,15 @@ class BotConfig:
             GOOGLE_SITE_VERIFICATION=os.getenv("GOOGLE_SITE_VERIFICATION", "").strip(),
             PRIVACY_CONTACT_EMAIL=os.getenv("PRIVACY_CONTACT_EMAIL", "").strip(),
             BOT_TIMEZONE=normalize_timezone_name(os.getenv("BOT_TIMEZONE", DEFAULT_BOT_TIMEZONE)),
+            PASSPORT_NEWS_DOC_ID=os.getenv("PASSPORT_NEWS_DOC_ID", "").strip(),
+            PASSPORT_NEWS_SERVICE_ACCOUNT_JSON=os.getenv("PASSPORT_NEWS_SERVICE_ACCOUNT_JSON", "").strip(),
+            PASSPORT_NEWS_FIRST_DATE=os.getenv(
+                "PASSPORT_NEWS_FIRST_DATE", DEFAULT_PASSPORT_NEWS_FIRST_DATE
+            ).strip(),
+            PASSPORT_NEWS_RUN_TIME=os.getenv(
+                "PASSPORT_NEWS_RUN_TIME", DEFAULT_PASSPORT_NEWS_RUN_TIME
+            ).strip(),
+            PASSPORT_NEWS_CHANNEL_ID=_parse_optional_int(os.getenv("PASSPORT_NEWS_CHANNEL_ID", "")),
             NOTEBOOKLM_MAX_WORDS=max(1_000, _parse_int(os.getenv("NOTEBOOKLM_MAX_WORDS", ""), 350_000)),
             NOTEBOOKLM_MAX_BYTES=max(
                 100_000, _parse_int(os.getenv("NOTEBOOKLM_MAX_BYTES", ""), 30 * 1024 * 1024)
