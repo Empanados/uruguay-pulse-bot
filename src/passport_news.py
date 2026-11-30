@@ -20,7 +20,8 @@ from src.config import (
     DEFAULT_PASSPORT_NEWS_FIRST_DATE,
     DEFAULT_PASSPORT_NEWS_RUN_TIME,
 )
-from src.gdrive_client import _extract_google_doc_text
+from src.digest_store import DigestStore
+from src.gdrive_client import GoogleDriveManager, _extract_google_doc_text
 
 logger = logging.getLogger(__name__)
 PASSPORT_TIMEZONE = ZoneInfo(DEFAULT_BOT_TIMEZONE)
@@ -42,7 +43,7 @@ class PassportNewsSettings:
     channel_id: int | None
 
     def is_ready(self, config: BotConfig) -> bool:
-        return bool(self.doc_id and config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON and self.channel_id)
+        return bool(self.doc_id and (config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON or GoogleDriveManager(config).has_authorized_token()) and self.channel_id)
 
 
 def _parse_report_date(raw: str) -> date:
@@ -97,10 +98,12 @@ def load_passport_news_settings(config: BotConfig) -> PassportNewsSettings:
     except ValueError:
         doc_id = ""
     channel_id = config.PASSPORT_NEWS_CHANNEL_ID
+    if channel_id is None:
+        channel_id = DigestStore(config.DIGEST_CONFIG_PATH).load().target_channel_id
     if not str(channel_id).startswith("-100"):
         channel_id = None
     defaults = PassportNewsSettings(
-        schedule_valid and channel_id is not None, first_date, run_time, doc_id, channel_id
+        schedule_valid and config.PASSPORT_NEWS_CHANNEL_ID is not None, first_date, run_time, doc_id, channel_id
     )
 
     try:
@@ -203,7 +206,18 @@ def _download_passport_doc(doc_ref: str, service_account_json: str) -> str:
     return _extract_google_doc_text(payload, include_links=True)[0]
 
 
-async def read_latest_passport_report(config: BotConfig) -> tuple[date | None, str]:
+async def read_latest_passport_report(config: BotConfig, drive: GoogleDriveManager | None = None) -> tuple[date | None, str]:
+    if not config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON:
+        manager = drive or GoogleDriveManager(config)
+        try:
+            doc_id = parse_passport_doc_id(config.PASSPORT_NEWS_DOC_ID)
+            response = await manager._docs_request("GET", f"/documents/{doc_id}", params={"suggestionsViewMode": "PREVIEW_WITHOUT_SUGGESTIONS"})
+            return latest_passport_report(_extract_google_doc_text(response.json(), include_links=True)[0])
+        except (RuntimeError, ValueError) as exc:
+            raise PassportNewsReadError(f"Чтение через /gdrive: {exc}") from exc
+        finally:
+            if drive is None:
+                await manager.close()
     text = await asyncio.to_thread(
         _download_passport_doc,
         config.PASSPORT_NEWS_DOC_ID,
@@ -219,6 +233,7 @@ async def run_passport_news_tick(
     publish: Callable[[str], Awaitable[None]],
     *,
     now: Callable[[], datetime] = lambda: datetime.now(PASSPORT_TIMEZONE),
+    drive: GoogleDriveManager | None = None,
     settings_current: Callable[[], bool] = lambda: True,
 ) -> None:
     local = now().astimezone(PASSPORT_TIMEZONE)
@@ -231,7 +246,7 @@ async def run_passport_news_tick(
     if state_path.exists():
         return
 
-    report_date, report = await read_latest_passport_report(config)
+    report_date, report = await read_latest_passport_report(config, drive)
     if now().astimezone(PASSPORT_TIMEZONE).date() != today or not settings_current():
         return
 
@@ -247,7 +262,7 @@ async def run_passport_news_tick(
 
 
 async def passport_news_scheduler_loop(
-    config: BotConfig, publish: Callable[[int, str], Awaitable[None]]
+    config: BotConfig, publish: Callable[[int, str], Awaitable[None]], drive: GoogleDriveManager | None = None
 ) -> None:
     while True:
         try:
@@ -259,6 +274,7 @@ async def passport_news_scheduler_loop(
                     settings.first_date,
                     settings.run_time,
                     lambda text: publish(channel_id, text),
+                    drive=drive,
                     settings_current=lambda: load_passport_news_settings(config) == settings,
                 )
         except PassportNewsReadError as exc:

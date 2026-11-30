@@ -135,7 +135,7 @@ class PassportScheduleTests(unittest.IsolatedAsyncioTestCase):
             else:
                 raise TimeoutError("stop test loop")
 
-        async def run_tick(config, first_date, run_time, publish, *, settings_current):
+        async def run_tick(config, first_date, run_time, publish, *, settings_current, drive=None):
             self.assertEqual(config.PASSPORT_NEWS_DOC_ID, "telegram-doc")
             self.assertTrue(settings_current())
             await publish("Отчёт")
@@ -155,7 +155,7 @@ class PassportPanelTests(unittest.IsolatedAsyncioTestCase):
             keyboard = bot.build_main_menu_keyboard([])
             self.assertIn("menu:passport_news", {button.callback_data for row in keyboard.inline_keyboard for button in row})
             text, panel = bot.build_passport_news_panel()
-            self.assertIn("добавьте ключ в Railway", text)
+            self.assertIn("/gdrive", text)
             self.assertIn("12:00 по Монтевидео", text)
             self.assertEqual(
                 {button.callback_data for row in panel.inline_keyboard for button in row},
@@ -205,7 +205,7 @@ class PassportDryRunTests(unittest.IsolatedAsyncioTestCase):
             await bot.cmd_passport_news_test(message)
             message.chat.type = ChatType.SUPERGROUP
             await bot.cmd_passport_news_test(message)
-            read.assert_awaited_once_with(config)
+            read.assert_awaited_once_with(config, bot.gdrive_mgr)
 
         message.bot.send_message.assert_awaited_once()
         args, kwargs = message.bot.send_message.call_args

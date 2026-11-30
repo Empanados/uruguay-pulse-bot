@@ -3348,14 +3348,14 @@ def build_passport_news_panel() -> tuple[str, InlineKeyboardMarkup]:
         f'<a href="https://docs.google.com/document/d/{settings.doc_id}/edit">Открыть документ</a>'
         if settings.doc_id else "укажите ссылку или ID"
     )
-    account = "ключ настроен" if cfg.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON else "добавьте ключ в Railway"
+    account = "ключ настроен" if cfg.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON else ("подключён через /gdrive" if gdrive_mgr.has_authorized_token() else "подключите через /gdrive")
     channel = f"<code>{settings.channel_id}</code>" if settings.channel_id else "укажите канал"
     lines = [
         "🛂 <b>Паспортные новости</b>",
         "",
         f"Автопубликация: {status}",
         f"Документ: {doc}",
-        f"Сервисный аккаунт: {account}",
+        f"Google Диск: {account}",
         f"Канал: {channel}",
         f"Расписание: раз в 14 дней в {settings.run_time:%H:%M} по Монтевидео",
         f"Начало цикла: {settings.first_date:%d.%m.%Y}",
@@ -3404,7 +3404,7 @@ async def _preview_passport_news(bot: Bot, chat_id: int) -> None:
     settings = load_passport_news_settings(cfg)
     try:
         report_date, report = await read_latest_passport_report(
-            replace(cfg, PASSPORT_NEWS_DOC_ID=settings.doc_id)
+            replace(cfg, PASSPORT_NEWS_DOC_ID=settings.doc_id), gdrive_mgr
         )
     except PassportNewsReadError as exc:
         await send_safe_message(bot, chat_id, html.escape(str(exc)))
@@ -5584,7 +5584,7 @@ async def cb_passport_news_action(callback: CallbackQuery, state: FSMContext) ->
     if callback.data == "pn:toggle":
         if not settings.enabled and not settings.is_ready(cfg):
             await _safe_callback_answer(
-                callback, "Укажите документ, канал и ключ сервисного аккаунта.", show_alert=True
+                callback, "Укажите документ, канал и подключите Google Диск через /gdrive.", show_alert=True
             )
             return
         await state.clear()
@@ -6293,7 +6293,7 @@ async def main() -> None:
             )
         )
         passport_news_task = asyncio.create_task(
-            passport_news_scheduler_loop(cfg, publish_passport_news)
+            passport_news_scheduler_loop(cfg, publish_passport_news, gdrive_mgr)
         )
         if use_webhook and webhook_base_url:
             for sig in (signal.SIGTERM, signal.SIGINT):
