@@ -2,11 +2,14 @@ import asyncio
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from email.message import Message as HeaderMessage
+from io import BytesIO
 import json
 import logging
 from pathlib import Path
 import re
 from typing import Awaitable, Callable
+from xml.etree import ElementTree
+from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
 from google.auth.exceptions import GoogleAuthError
@@ -256,19 +259,70 @@ def _download_passport_doc(doc_ref: str, service_account_json: str, *, title_onl
     return _extract_google_doc_text(payload, include_links=True, include_dates=True)[0]
 
 
-def _download_public_passport_doc(doc_id: str) -> tuple[str, str]:
+_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_DOCX_NAMESPACES = {
+    "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+}
+_MAX_PUBLIC_EXPORT_BYTES = 2 * 1024 * 1024
+
+
+def _passport_docx_text(content: bytes) -> str:
+    def read_xml(archive: ZipFile, path: str) -> ElementTree.Element:
+        if archive.getinfo(path).file_size > _MAX_PUBLIC_EXPORT_BYTES:
+            raise PassportNewsReadError("Раздел экспорта Google Docs превышает 2 МБ.")
+        return ElementTree.fromstring(archive.read(path))
+
+    with ZipFile(BytesIO(content)) as archive:
+        document = read_xml(archive, "word/document.xml")
+        targets = {}
+        if "word/_rels/document.xml.rels" in archive.namelist():
+            for relationship in read_xml(archive, "word/_rels/document.xml.rels"):
+                target = relationship.get("Target", "")
+                if relationship.get("TargetMode") == "External" and target.startswith(("https://", "http://")):
+                    targets[relationship.get("Id")] = target
+
+    namespaces = _DOCX_NAMESPACES
+    text_tag = f"{{{namespaces['w']}}}t"
+    link_tag = f"{{{namespaces['w']}}}hyperlink"
+    link_id = f"{{{namespaces['r']}}}id"
+    control_tag = f"{{{namespaces['w']}}}sdt"
+    full_date = f"{{{namespaces['w']}}}fullDate"
+
+    def extract(element: ElementTree.Element) -> str:
+        if element.tag == text_tag:
+            return element.text or ""
+        if element.tag == control_tag:
+            date_field = element.find("w:sdtPr/w:date", namespaces)
+            if date_field is not None:
+                value = date_field.get(full_date, "")[:10]
+                if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                    return value
+        text = "".join(extract(child) for child in element)
+        if element.tag == link_tag:
+            url = targets.get(element.get(link_id))
+            if url and text.strip() and url not in text:
+                label = text.rstrip()
+                return f"{label} ({url}){text[len(label):]}"
+        return text
+
+    return "\n".join(extract(paragraph) for paragraph in document.findall(".//w:body//w:p", namespaces))
+
+
+def _download_public_passport_doc(doc_id: str, *, export_format: str = "txt") -> tuple[str, str]:
     doc_id = parse_passport_doc_id(doc_id)
     try:
         with Session() as session:
             session.trust_env = False
             with session.get(
                 f"https://docs.google.com/document/d/{doc_id}/export",
-                params={"format": "txt"},
+                params={"format": export_format},
                 timeout=(5, 15),
                 stream=True,
             ) as response:
                 media_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-                if response.status_code != 200 or media_type != "text/plain":
+                expected = {_DOCX_MIME, "application/octet-stream"} if export_format == "docx" else {"text/plain"}
+                if response.status_code != 200 or media_type not in expected:
                     raise PassportNewsReadError(
                         "Google не отдаёт публичный экспорт. Проверьте, что документ открывается "
                         "и скачивается по ссылке без входа в аккаунт."
@@ -279,11 +333,24 @@ def _download_public_passport_doc(doc_id: str) -> tuple[str, str]:
                 content = bytearray()
                 for chunk in response.iter_content(chunk_size=65536):
                     content.extend(chunk)
-                    if len(content) > 2 * 1024 * 1024:
+                    if len(content) > _MAX_PUBLIC_EXPORT_BYTES:
                         raise PassportNewsReadError("Публичный экспорт документа превышает 2 МБ.")
-                return filename.removesuffix(".txt"), content.decode("utf-8-sig")
-    except (RequestException, UnicodeError) as exc:
+                text = _passport_docx_text(content) if export_format == "docx" else content.decode("utf-8-sig")
+                return filename.removesuffix(f".{export_format}"), text
+    except (RequestException, UnicodeError, BadZipFile, KeyError, ElementTree.ParseError) as exc:
         raise PassportNewsReadError("Не удалось прочитать публичный экспорт Google Docs.") from exc
+
+
+def _read_public_passport_report(doc_id: str) -> tuple[date | None, str]:
+    try:
+        _, text = _download_public_passport_doc(doc_id, export_format="docx")
+        report_date, report = latest_passport_report(text)
+        if report_date and report:
+            return report_date, report
+    except PassportNewsReadError:
+        logger.info("Публичный экспорт паспортного отчёта в DOCX недоступен.")
+    _, text = _download_public_passport_doc(doc_id)
+    return latest_passport_report(text)
 
 
 async def passport_document_title(config: BotConfig, doc_id: str, drive: GoogleDriveManager) -> str:
@@ -310,8 +377,7 @@ async def read_latest_passport_report(config: BotConfig, drive: GoogleDriveManag
             return latest_passport_report(_extract_google_doc_text(response.json(), include_links=True, include_dates=True)[0])
         except (RuntimeError, ValueError) as exc:
             if isinstance(exc, GDriveApiError) and str(exc).startswith("HTTP 404"):
-                _, content = await asyncio.to_thread(_download_public_passport_doc, doc_id)
-                return latest_passport_report(content)
+                return await asyncio.to_thread(_read_public_passport_report, doc_id)
             raise PassportNewsReadError(f"Чтение через /gdrive: {exc}") from exc
         finally:
             if drive is None:

@@ -3334,7 +3334,15 @@ async def cmd_events(message: Message, state: FSMContext) -> None:
 
 async def _send_passport_news(bot: Bot, chat_id: int, text: str) -> None:
     heading, separator, body = text.partition("\n\n")
-    formatted = f"<b>{html.escape(heading)}</b>{separator}{html.escape(body)}"
+    parts = [f"<b>{html.escape(heading)}</b>{separator}"]
+    cursor = 0
+    for citation in re.finditer(r"(\[[0-9]+\]) \((https?://[^\s]+)\)", body):
+        label, url = citation.groups()
+        parts.append(html.escape(body[cursor:citation.start()]))
+        parts.append(f'<a href="{html.escape(url, quote=True)}">{label}</a>')
+        cursor = citation.end()
+    parts.append(html.escape(body[cursor:]))
+    formatted = "".join(parts)
     for part in _split_text_for_telegram(formatted, html_safe=True):
         if part.strip():
             await bot.send_message(

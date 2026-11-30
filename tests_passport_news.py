@@ -1,9 +1,11 @@
 from datetime import date, datetime, time, timezone
+from io import BytesIO
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
+from zipfile import ZipFile
 
 from aiogram.enums import ChatType, ParseMode
 
@@ -25,6 +27,39 @@ from src.passport_news import (
 
 
 class PassportPublicExportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_public_docx_preserves_link_target(self) -> None:
+        content = BytesIO()
+        with ZipFile(content, "w") as archive:
+            archive.writestr("word/document.xml", """
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                  <w:body>
+                    <w:p><w:r><w:t>#Паспорт Уругвая</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>30 нояб. 2026 г.</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>Источник </w:t></w:r>
+                      <w:hyperlink r:id="rId1"><w:r><w:t>[1]</w:t></w:r></w:hyperlink>
+                    </w:p>
+                  </w:body>
+                </w:document>""".strip())
+            archive.writestr("word/_rels/document.xml.rels", """
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId1" TargetMode="External" Target="https://example.org/?a=1&amp;b=2"/>
+                </Relationships>""".strip())
+        config = BotConfig(PASSPORT_NEWS_DOC_ID="report-id")
+        drive = SimpleNamespace(_docs_request=AsyncMock(side_effect=GDriveApiError("HTTP 404")))
+        with patch("src.passport_news.Session") as session:
+            response = session.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.headers = {"Content-Type": "application/octet-stream"}
+            response.iter_content.return_value = [content.getvalue()]
+            report_date, report = await read_latest_passport_report(config, drive)
+        telegram = SimpleNamespace(send_message=AsyncMock())
+        await bot._send_passport_news(telegram, 123, bot.format_passport_news_message(report_date, report))
+        self.assertIn(
+            '<a href="https://example.org/?a=1&amp;b=2">[1]</a>',
+            telegram.send_message.await_args.args[1],
+        )
+
     async def test_public_export_supplies_report_and_title_after_oauth_404(self) -> None:
         config = BotConfig(PASSPORT_NEWS_DOC_ID="report-id")
         drive = SimpleNamespace(_docs_request=AsyncMock(side_effect=GDriveApiError("HTTP 404")))
