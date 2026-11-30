@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiogram.enums import ChatType
+from aiogram.enums import ChatType, ParseMode
 
 import bot
 from src.config import BotConfig
@@ -249,5 +249,5 @@ class PassportDryRunTests(unittest.IsolatedAsyncioTestCase):
 
         message.bot.send_message.assert_awaited_once()
         args, kwargs = message.bot.send_message.call_args
-        self.assertEqual(args, (123, "#Паспорт Уругвая\n30.11.2026\n\n<отчёт>"))
-        self.assertIsNone(kwargs["parse_mode"])
+        self.assertEqual(args, (123, "<b>#Паспорт Уругвая\n30.11.2026</b>\n\n&lt;отчёт&gt;"))
+        self.assertEqual(kwargs["parse_mode"], ParseMode.HTML)

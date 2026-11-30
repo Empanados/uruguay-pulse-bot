@@ -3333,12 +3333,14 @@ async def cmd_events(message: Message, state: FSMContext) -> None:
 
 
 async def _send_passport_news(bot: Bot, chat_id: int, text: str) -> None:
-    for part in _split_text_for_telegram(text):
+    heading, separator, body = text.partition("\n\n")
+    formatted = f"<b>{html.escape(heading)}</b>{separator}{html.escape(body)}"
+    for part in _split_text_for_telegram(formatted, html_safe=True):
         if part.strip():
             await bot.send_message(
                 chat_id,
                 part,
-                parse_mode=None,
+                parse_mode=ParseMode.HTML,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
 
