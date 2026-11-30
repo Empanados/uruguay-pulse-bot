@@ -31,7 +31,7 @@ _DOC_ID = re.compile(r"[A-Za-z0-9_-]+")
 _DOC_URL = re.compile(r"https://docs\.google\.com/document/d/([A-Za-z0-9_-]+)(?:[/?#].*)?")
 _REPORT_HEADER = re.compile(
     r"^[ \t]*(?:Дата отч[её]та:[ \t]*(?P<explicit>[^\n]*)|"
-    r"(?P<title>Новости:[^\n]*))$",
+    r"(?P<title>(?:Новости:|(?:🪪\ufe0f?[ \t]*)?#Паспорт)[^\n]*))$",
     re.IGNORECASE | re.MULTILINE,
 )
 _RUSSIAN_REPORT_DATE = re.compile(

@@ -35,11 +35,11 @@ class PassportPublicExportTests(unittest.IsolatedAsyncioTestCase):
                 "Content-Type": "text/plain; charset=utf-8",
                 "Content-Disposition": "attachment; filename=passport_news.txt",
             }
-            response.iter_content.return_value = ["Новости: #Паспорт Уругвая\n\n30 нояб. 2026 г.\n\nГотовый отчёт".encode()]
+            response.iter_content.return_value = ["🪪 #Паспорт Уругвая\n\n30 нояб. 2026 г.\n\nГотовый отчёт".encode()]
             self.assertEqual(await passport_document_title(config, "report-id", drive), "passport_news")
             self.assertEqual(
                 await read_latest_passport_report(config, drive),
-                (date(2026, 11, 30), "Новости: #Паспорт Уругвая\n\nГотовый отчёт"),
+                (date(2026, 11, 30), "🪪 #Паспорт Уругвая\n\nГотовый отчёт"),
             )
 
 
@@ -238,7 +238,7 @@ class PassportDryRunTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bot, "cfg", config),
             patch.object(bot, "datetime") as datetime_mock,
             patch.object(
-                bot, "read_latest_passport_report", return_value=(today, "Новости: #Паспорт Уругвая\n\n<отчёт>")
+                bot, "read_latest_passport_report", return_value=(today, "#Паспорт Уругвая\n\n<отчёт>")
             ) as read,
         ):
             datetime_mock.now.return_value.date.return_value = today
@@ -249,5 +249,5 @@ class PassportDryRunTests(unittest.IsolatedAsyncioTestCase):
 
         message.bot.send_message.assert_awaited_once()
         args, kwargs = message.bot.send_message.call_args
-        self.assertEqual(args, (123, "Новости: #Паспорт Уругвая\n30.11.2026\n\n<отчёт>"))
+        self.assertEqual(args, (123, "#Паспорт Уругвая\n30.11.2026\n\n<отчёт>"))
         self.assertIsNone(kwargs["parse_mode"])

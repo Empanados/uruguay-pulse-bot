@@ -3420,8 +3420,11 @@ async def _preview_passport_news(bot: Bot, chat_id: int) -> None:
         await send_safe_message(bot, chat_id, html.escape(str(exc)))
         return
     today = datetime.now(PASSPORT_TIMEZONE).date()
+    if report_date is None:
+        await send_safe_message(bot, chat_id, "Google Doc прочитан, но дату выпуска под заголовком распознать не удалось.")
+        return
     if report_date != today or not report:
-        await send_safe_message(bot, chat_id, f"В Google Doc нет готового отчёта за {today.isoformat()} (Монтевидео).")
+        await send_safe_message(bot, chat_id, f"В Google Doc нет готового отчёта за {today:%d.%m.%Y} (Монтевидео).")
         return
     await _send_passport_news(bot, chat_id, format_passport_news_message(report_date, report))
 
