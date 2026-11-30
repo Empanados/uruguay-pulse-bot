@@ -121,7 +121,7 @@ class PassportScheduleTests(unittest.IsolatedAsyncioTestCase):
         await self.tick(report_date)
         await self.tick(report_date)
         self.read.assert_awaited_once()
-        self.publish.assert_awaited_once_with("Дата отчёта: 2026-12-14\n\nСвежий отчёт")
+        self.publish.assert_awaited_once_with("Паспортные новости\n14.12.2026\n\nСвежий отчёт")
 
     async def test_stale_report_is_silently_skipped(self) -> None:
         self.read.return_value = (date(2026, 11, 29), "Вчерашний отчёт")
@@ -237,7 +237,9 @@ class PassportDryRunTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(bot, "cfg", config),
             patch.object(bot, "datetime") as datetime_mock,
-            patch.object(bot, "read_latest_passport_report", return_value=(today, "<отчёт>")) as read,
+            patch.object(
+                bot, "read_latest_passport_report", return_value=(today, "Новости: #Паспорт Уругвая\n\n<отчёт>")
+            ) as read,
         ):
             datetime_mock.now.return_value.date.return_value = today
             await bot.cmd_passport_news_test(message)
@@ -247,5 +249,5 @@ class PassportDryRunTests(unittest.IsolatedAsyncioTestCase):
 
         message.bot.send_message.assert_awaited_once()
         args, kwargs = message.bot.send_message.call_args
-        self.assertEqual(args, (123, "Дата отчёта: 2026-11-30\n\n<отчёт>"))
+        self.assertEqual(args, (123, "Новости: #Паспорт Уругвая\n30.11.2026\n\n<отчёт>"))
         self.assertIsNone(kwargs["parse_mode"])

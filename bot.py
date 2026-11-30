@@ -129,6 +129,7 @@ from src.notebook_export import export_notebooklm_markdown, render_live_doc_entr
 from src.passport_news import (
     PASSPORT_TIMEZONE,
     PassportNewsReadError,
+    format_passport_news_message,
     load_passport_news_settings,
     next_passport_news_run,
     parse_passport_doc_id,
@@ -3422,7 +3423,7 @@ async def _preview_passport_news(bot: Bot, chat_id: int) -> None:
     if report_date != today or not report:
         await send_safe_message(bot, chat_id, f"В Google Doc нет готового отчёта за {today.isoformat()} (Монтевидео).")
         return
-    await _send_passport_news(bot, chat_id, f"Дата отчёта: {today.isoformat()}\n\n{report}")
+    await _send_passport_news(bot, chat_id, format_passport_news_message(report_date, report))
 
 
 @router.message(Command("passport_news_test"))

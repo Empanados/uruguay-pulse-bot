@@ -210,6 +210,16 @@ def latest_passport_report(text: str) -> tuple[date | None, str]:
     return report_date, body
 
 
+def format_passport_news_message(report_date: date, report: str) -> str:
+    first_line, _, remainder = report.partition("\n")
+    header = _REPORT_HEADER.fullmatch(first_line)
+    if header and header.group("title"):
+        title, body = first_line.strip(), remainder.strip()
+    else:
+        title, body = "Паспортные новости", report
+    return f"{title}\n{report_date:%d.%m.%Y}\n\n{body}"
+
+
 def _download_passport_doc(doc_ref: str, service_account_json: str, *, title_only: bool = False) -> str:
     try:
         doc_id = parse_passport_doc_id(doc_ref)
@@ -346,7 +356,7 @@ async def run_passport_news_tick(
         return
     if report_date != today or not report:
         return
-    await publish(f"Дата отчёта: {today.isoformat()}\n\n{report}")
+    await publish(format_passport_news_message(report_date, report))
 
 
 async def passport_news_scheduler_loop(
