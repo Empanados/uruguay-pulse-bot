@@ -13,7 +13,11 @@ from src.passport_news import (
     PassportNewsReadError,
     _download_passport_doc,
     latest_passport_report,
+    load_passport_news_settings,
+    next_passport_news_run,
+    passport_news_scheduler_loop,
     run_passport_news_tick,
+    update_passport_news_settings,
 )
 
 
@@ -101,6 +105,85 @@ class PassportScheduleTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.read.await_count, 2)
         self.publish.assert_not_awaited()
+
+    async def test_settings_change_during_read_does_not_consume_slot(self) -> None:
+        self.read.return_value = (self.start, "Свежий отчёт")
+        await run_passport_news_tick(
+            self.cfg, self.start, self.run_time, self.publish,
+            now=lambda: datetime(2026, 11, 30, 15, tzinfo=timezone.utc),
+            settings_current=lambda: False,
+        )
+        self.publish.assert_not_awaited()
+        await self.tick(self.start)
+        self.publish.assert_awaited_once()
+        settings = load_passport_news_settings(self.cfg)
+        next_run = next_passport_news_run(
+            self.cfg, settings, datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
+        )
+        self.assertEqual(next_run.date(), date(2026, 12, 14))
+
+    async def test_scheduler_picks_up_settings_while_running(self) -> None:
+        self.cfg.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON = "test"
+        channel_id = -1001234567890
+        iterations = iter((True, False))
+
+        async def sleep(_seconds):
+            if next(iterations):
+                update_passport_news_settings(
+                    self.cfg, enabled=True, channel_id=channel_id, doc_id="telegram-doc"
+                )
+            else:
+                raise TimeoutError("stop test loop")
+
+        async def run_tick(config, first_date, run_time, publish, *, settings_current):
+            self.assertEqual(config.PASSPORT_NEWS_DOC_ID, "telegram-doc")
+            self.assertTrue(settings_current())
+            await publish("Отчёт")
+
+        with (
+            patch("src.passport_news.asyncio.sleep", side_effect=sleep),
+            patch("src.passport_news.run_passport_news_tick", side_effect=run_tick),
+            self.assertRaisesRegex(TimeoutError, "stop test loop"),
+        ):
+            await passport_news_scheduler_loop(self.cfg, self.publish)
+        self.publish.assert_awaited_once_with(channel_id, "Отчёт")
+
+
+class PassportPanelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_main_menu_and_panel_have_controls_without_google_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as storage, patch.object(bot, "cfg", BotConfig(STORAGE_DIR=Path(storage))):
+            keyboard = bot.build_main_menu_keyboard([])
+            self.assertIn("menu:passport_news", {button.callback_data for row in keyboard.inline_keyboard for button in row})
+            text, panel = bot.build_passport_news_panel()
+            self.assertIn("добавьте ключ в Railway", text)
+            self.assertIn("12:00 по Монтевидео", text)
+            self.assertEqual(
+                {button.callback_data for row in panel.inline_keyboard for button in row},
+                {"pn:toggle", "pn:doc", "pn:channel", "pn:schedule", "pn:test", "menu:refresh"},
+            )
+
+    async def test_schedule_input_persists_without_overriding_environment_channel(self) -> None:
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=123),
+            chat=SimpleNamespace(id=123),
+            bot=object(),
+            text="2026-12-07 13:30",
+        )
+        state = AsyncMock()
+        state.get_state.return_value = bot.BotStates.waiting_passport_schedule.state
+        with tempfile.TemporaryDirectory() as storage:
+            config = BotConfig(ADMIN_USER_ID=123, STORAGE_DIR=Path(storage))
+            with (
+                patch.object(bot, "cfg", config),
+                patch.object(bot, "_show_passport_news_panel") as show_panel,
+            ):
+                await bot.fsm_passport_news_settings(message, state)
+                show_panel.assert_awaited_once()
+            config.PASSPORT_NEWS_CHANNEL_ID = -1001234567890
+            settings = load_passport_news_settings(config)
+            self.assertEqual(settings.first_date, date(2026, 12, 7))
+            self.assertEqual(settings.run_time, time(13, 30))
+            self.assertEqual(settings.channel_id, config.PASSPORT_NEWS_CHANNEL_ID)
 
 
 class PassportDryRunTests(unittest.IsolatedAsyncioTestCase):

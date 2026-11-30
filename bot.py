@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import html
 import io
@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -129,8 +129,13 @@ from src.notebook_export import export_notebooklm_markdown, render_live_doc_entr
 from src.passport_news import (
     PASSPORT_TIMEZONE,
     PassportNewsReadError,
+    load_passport_news_settings,
+    next_passport_news_run,
+    parse_passport_doc_id,
+    parse_passport_schedule,
     passport_news_scheduler_loop,
     read_latest_passport_report,
+    update_passport_news_settings,
 )
 from src.public_web import register_public_routes, start_public_web_server
 from src.scheduler import (
@@ -213,6 +218,9 @@ class BotStates(StatesGroup):
     waiting_digest_channel = State()
     waiting_digest_instructions = State()
     waiting_digest_models = State()
+    waiting_passport_doc = State()
+    waiting_passport_schedule = State()
+    waiting_passport_channel = State()
 
 
 def is_user_allowed(
@@ -691,6 +699,8 @@ def build_main_menu_text(
     digest_line = f"📰 <b>Дайджест в канал:</b> {_format_digest_status_short(digest_cfg)}"
     events_cfg = active_events.load()
     events_line = f"🎭 <b>Афиша:</b> {_format_events_status_short(events_cfg, digest_cfg)}"
+    passport_settings = load_passport_news_settings(cfg)
+    passport_status = "🟢 включены" if passport_settings.enabled and passport_settings.is_ready(cfg) else "⚪ выключены"
     last_sync_line = f"🕒 <b>Последняя общая синхронизация:</b> {_format_last_general_sync_line(chats, sched_cfg)}"
 
     lines = [
@@ -701,6 +711,7 @@ def build_main_menu_text(
         sched_line,
         digest_line,
         events_line,
+        f"🛂 <b>Паспортные новости:</b> {passport_status}",
         last_sync_line,
         f"📋 <b>Отслеживаемые публичные источники:</b> {len(chats)}",
     ]
@@ -760,6 +771,7 @@ def build_settings_view(
             [InlineKeyboardButton(text="⏰ Расписание", callback_data="menu:schedule")],
             [InlineKeyboardButton(text="📰 Дайджест в канал", callback_data="menu:digest")],
             [InlineKeyboardButton(text="🎭 Афиша мероприятий", callback_data="menu:events")],
+            [InlineKeyboardButton(text="🛂 Паспортные новости", callback_data="menu:passport_news")],
             [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="menu:refresh")],
         ]
     )
@@ -3328,24 +3340,89 @@ async def _send_passport_news(bot: Bot, chat_id: int, text: str) -> None:
             )
 
 
+def build_passport_news_panel() -> tuple[str, InlineKeyboardMarkup]:
+    settings = load_passport_news_settings(cfg)
+    ready = settings.is_ready(cfg)
+    status = ("включена" if ready else "ожидает настройки") if settings.enabled else "выключена"
+    doc = (
+        f'<a href="https://docs.google.com/document/d/{settings.doc_id}/edit">Открыть документ</a>'
+        if settings.doc_id else "укажите ссылку или ID"
+    )
+    account = "ключ настроен" if cfg.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON else "добавьте ключ в Railway"
+    channel = f"<code>{settings.channel_id}</code>" if settings.channel_id else "укажите канал"
+    lines = [
+        "🛂 <b>Паспортные новости</b>",
+        "",
+        f"Автопубликация: {status}",
+        f"Документ: {doc}",
+        f"Сервисный аккаунт: {account}",
+        f"Канал: {channel}",
+        f"Расписание: раз в 14 дней в {settings.run_time:%H:%M} по Монтевидео",
+        f"Начало цикла: {settings.first_date:%d.%m.%Y}",
+    ]
+    if settings.enabled and ready:
+        upcoming = next_passport_news_run(cfg, settings, datetime.now(PASSPORT_TIMEZONE))
+        lines.append(f"Ближайшая проверка: {upcoming:%d.%m.%Y %H:%M}")
+    buttons = [
+        [InlineKeyboardButton(
+            text="Выключить автопубликацию" if settings.enabled else "Включить автопубликацию",
+            callback_data="pn:toggle",
+        )],
+        [
+            InlineKeyboardButton(text="Документ", callback_data="pn:doc"),
+            InlineKeyboardButton(text="Канал", callback_data="pn:channel"),
+        ],
+        [
+            InlineKeyboardButton(text="Расписание", callback_data="pn:schedule"),
+            InlineKeyboardButton(text="Тест в личку", callback_data="pn:test"),
+        ],
+        [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="menu:refresh")],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def _show_passport_news_panel(
+    bot: Bot, chat_id: int, edit_target: Message | None = None
+) -> None:
+    text, markup = build_passport_news_panel()
+    if edit_target is not None:
+        await _safe_edit_text(edit_target, text, reply_markup=markup)
+    else:
+        await send_safe_message(bot, chat_id, text, reply_markup=markup)
+
+
+@router.message(Command("passport_news"))
+async def cmd_passport_news(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(message.from_user.id)
+    await _show_passport_news_panel(message.bot, message.chat.id)
+
+
+async def _preview_passport_news(bot: Bot, chat_id: int) -> None:
+    settings = load_passport_news_settings(cfg)
+    try:
+        report_date, report = await read_latest_passport_report(
+            replace(cfg, PASSPORT_NEWS_DOC_ID=settings.doc_id)
+        )
+    except PassportNewsReadError as exc:
+        await send_safe_message(bot, chat_id, html.escape(str(exc)))
+        return
+    today = datetime.now(PASSPORT_TIMEZONE).date()
+    if report_date != today or not report:
+        await send_safe_message(bot, chat_id, f"В Google Doc нет готового отчёта за {today.isoformat()} (Монтевидео).")
+        return
+    await _send_passport_news(bot, chat_id, f"Дата отчёта: {today.isoformat()}\n\n{report}")
+
+
 @router.message(Command("passport_news_test"))
 async def cmd_passport_news_test(message: Message) -> None:
     if message.chat.type != ChatType.PRIVATE or not message.from_user:
         return
     if not is_user_allowed(message.from_user.id):
         return
-    try:
-        report_date, report = await read_latest_passport_report(cfg)
-    except PassportNewsReadError as exc:
-        await message.answer(str(exc))
-        return
-    today = datetime.now(PASSPORT_TIMEZONE).date()
-    if report_date != today or not report:
-        await message.answer(f"В Google Doc нет готового отчёта за {today.isoformat()} (Монтевидео).")
-        return
-    await _send_passport_news(
-        message.bot, message.chat.id, f"Дата отчёта: {today.isoformat()}\n\n{report}"
-    )
+    await _preview_passport_news(message.bot, message.chat.id)
 
 
 @router.message(Command("settings"))
@@ -5486,6 +5563,105 @@ async def fsm_digest_models(message: Message, state: FSMContext) -> None:
     await send_safe_message(message.bot, message.chat.id, f"{note}\n\n{text}", reply_markup=kb)
 
 
+@router.callback_query(F.data == "menu:passport_news")
+async def cb_menu_passport_news(callback: CallbackQuery, state: FSMContext) -> None:
+    if not is_user_allowed(callback.from_user.id) or not isinstance(callback.message, Message):
+        await _safe_callback_answer(callback, "Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await _cleanup_all_pending_auth(callback.from_user.id)
+    await _show_passport_news_panel(callback.bot, callback.message.chat.id, edit_target=callback.message)
+    await _safe_callback_answer(callback)
+
+
+@router.callback_query(F.data.startswith("pn:"))
+async def cb_passport_news_action(callback: CallbackQuery, state: FSMContext) -> None:
+    message = callback.message
+    if not is_user_allowed(callback.from_user.id) or not isinstance(message, Message):
+        await _safe_callback_answer(callback, "Нет доступа", show_alert=True)
+        return
+    settings = load_passport_news_settings(cfg)
+    if callback.data == "pn:toggle":
+        if not settings.enabled and not settings.is_ready(cfg):
+            await _safe_callback_answer(
+                callback, "Укажите документ, канал и ключ сервисного аккаунта.", show_alert=True
+            )
+            return
+        await state.clear()
+        update_passport_news_settings(cfg, enabled=not settings.enabled)
+        await _show_passport_news_panel(callback.bot, message.chat.id, edit_target=message)
+        await _safe_callback_answer(callback)
+        return
+    if callback.data == "pn:test":
+        await state.clear()
+        await _safe_callback_answer(callback, "Проверяю Google Документ…")
+        await _preview_passport_news(callback.bot, message.chat.id)
+        return
+
+    prompts = {
+        "pn:doc": (BotStates.waiting_passport_doc, "Пришлите ссылку на Google Документ или его ID."),
+        "pn:schedule": (
+            BotStates.waiting_passport_schedule,
+            "Укажите дату начала 14-дневного цикла и время по Монтевидео в формате "
+            f"<code>YYYY-MM-DD HH:MM</code>.\nТекущее значение "
+            f"<code>{settings.first_date:%Y-%m-%d} {settings.run_time:%H:%M}</code>.",
+        ),
+        "pn:channel": (
+            BotStates.waiting_passport_channel,
+            "Перешлите пост из канала или пришлите его @username либо числовой ID. "
+            "Боту нужно право публиковать сообщения.",
+        ),
+    }
+    selection = prompts.get(callback.data)
+    await _safe_callback_answer(callback)
+    if selection is not None:
+        pending_state, prompt = selection
+        await state.set_state(pending_state)
+        back = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="⬅️ К паспортным новостям", callback_data="menu:passport_news")
+        ]])
+        await send_safe_message(callback.bot, message.chat.id, prompt, reply_markup=back)
+
+
+@router.message(BotStates.waiting_passport_doc)
+@router.message(BotStates.waiting_passport_schedule)
+@router.message(BotStates.waiting_passport_channel)
+async def fsm_passport_news_settings(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_user_allowed(message.from_user.id):
+        return
+    current = await state.get_state()
+    raw_text = (message.text or "").strip()
+    try:
+        if current == BotStates.waiting_passport_doc.state:
+            update_passport_news_settings(cfg, doc_id=parse_passport_doc_id(raw_text))
+        elif current == BotStates.waiting_passport_schedule.state:
+            first_date, run_time = parse_passport_schedule(raw_text)
+            update_passport_news_settings(cfg, first_date=first_date, run_time=run_time)
+        else:
+            channel_ref, error = _parse_digest_channel_input(message)
+            if channel_ref is None:
+                raise ValueError(error)
+            chat = await message.bot.get_chat(channel_ref)
+            if chat.type != ChatType.CHANNEL:
+                raise ValueError("Укажите Telegram-канал.")
+            me = await message.bot.me()
+            member = await message.bot.get_chat_member(chat.id, me.id)
+            if not getattr(member, "can_post_messages", False):
+                raise ValueError("Добавьте бота в администраторы канала с правом публикации.")
+            update_passport_news_settings(cfg, channel_id=chat.id)
+    except ValueError as exc:
+        await send_safe_message(message.bot, message.chat.id, f"⚠️ {html.escape(str(exc))}")
+        return
+    except TelegramAPIError:
+        await send_safe_message(
+            message.bot, message.chat.id, "⚠️ Не удалось проверить канал. Убедитесь, что у бота есть доступ."
+        )
+        return
+
+    await state.clear()
+    await _show_passport_news_panel(message.bot, message.chat.id)
+
+
 @router.callback_query(F.data == "menu:events")
 async def cb_menu_events(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
@@ -5773,6 +5949,7 @@ async def configure_bot_commands(bot: Bot) -> None:
         BotCommand(command="settings", description="Настройки (Telegram, Диск, расписание, дайджест)"),
         BotCommand(command="digest", description="Публичный канал-дайджест (сводки)"),
         BotCommand(command="events", description="Афиша мероприятий Уругвая"),
+        BotCommand(command="passport_news", description="Настройки паспортных новостей"),
         BotCommand(command="passport_news_test", description="Проверить отчёт о паспортах в личке"),
         BotCommand(command="gdrive", description="Настройки Google Диска"),
         BotCommand(command="schedule", description="Расписание автовыгрузки"),
@@ -6090,10 +6267,8 @@ async def main() -> None:
     installed_signals: List[signal.Signals] = []
     loop = asyncio.get_running_loop()
 
-    async def publish_passport_news(text: str) -> None:
-        channel_id = cfg.PASSPORT_NEWS_CHANNEL_ID
-        if channel_id is not None:
-            await _send_passport_news(bot, channel_id, text)
+    async def publish_passport_news(channel_id: int, text: str) -> None:
+        await _send_passport_news(bot, channel_id, text)
 
     try:
         scheduler_task = asyncio.create_task(

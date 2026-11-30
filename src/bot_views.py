@@ -304,6 +304,7 @@ def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📰 Дайджест", callback_data="menu:digest"),
             InlineKeyboardButton(text="🎭 Афиша", callback_data="menu:events"),
         ],
+        [InlineKeyboardButton(text="🛂 Паспортные новости", callback_data="menu:passport_news")],
         [
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
         ],

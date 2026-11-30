@@ -1,7 +1,9 @@
 import asyncio
-from datetime import date, datetime, time
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta
 import json
 import logging
+from pathlib import Path
 import re
 from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
@@ -11,7 +13,13 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 from requests.exceptions import RequestException
 
-from src.config import BotConfig, DEFAULT_BOT_TIMEZONE
+from src.atomic_io import atomic_write_json
+from src.config import (
+    BotConfig,
+    DEFAULT_BOT_TIMEZONE,
+    DEFAULT_PASSPORT_NEWS_FIRST_DATE,
+    DEFAULT_PASSPORT_NEWS_RUN_TIME,
+)
 from src.gdrive_client import _extract_google_doc_text
 
 logger = logging.getLogger(__name__)
@@ -25,10 +33,127 @@ class PassportNewsReadError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class PassportNewsSettings:
+    enabled: bool
+    first_date: date
+    run_time: time
+    doc_id: str
+    channel_id: int | None
+
+    def is_ready(self, config: BotConfig) -> bool:
+        return bool(self.doc_id and config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON and self.channel_id)
+
+
 def _parse_report_date(raw: str) -> date:
     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw):
         raise ValueError("Ожидается дата в формате YYYY-MM-DD.")
     return date.fromisoformat(raw)
+
+
+def parse_passport_schedule(raw: str) -> tuple[date, time]:
+    fields = raw.split()
+    if len(fields) != 2 or not re.fullmatch(r"[0-9]{2}:[0-9]{2}", fields[1]):
+        raise ValueError("Ожидается дата и время в формате YYYY-MM-DD HH:MM.")
+    return _parse_report_date(fields[0]), time.fromisoformat(fields[1])
+
+
+def parse_passport_doc_id(raw: str) -> str:
+    url_match = _DOC_URL.fullmatch(raw)
+    doc_id = url_match.group(1) if url_match else raw
+    if not _DOC_ID.fullmatch(doc_id):
+        raise ValueError("Пришлите ссылку на Google Документ или его ID.")
+    return doc_id
+
+
+def _passport_settings_path(config: BotConfig) -> Path:
+    return config.STORAGE_DIR / "passport_news_settings.json"
+
+
+def _read_passport_overrides(config: BotConfig) -> dict:
+    try:
+        data = json.loads(_passport_settings_path(config).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Expected passport news settings.")
+    return data
+
+
+def load_passport_news_settings(config: BotConfig) -> PassportNewsSettings:
+    try:
+        first_date, run_time = parse_passport_schedule(
+            f"{config.PASSPORT_NEWS_FIRST_DATE} {config.PASSPORT_NEWS_RUN_TIME}"
+        )
+        schedule_valid = True
+    except ValueError:
+        first_date, run_time = parse_passport_schedule(
+            f"{DEFAULT_PASSPORT_NEWS_FIRST_DATE} {DEFAULT_PASSPORT_NEWS_RUN_TIME}"
+        )
+        schedule_valid = False
+
+    try:
+        doc_id = parse_passport_doc_id(config.PASSPORT_NEWS_DOC_ID)
+    except ValueError:
+        doc_id = ""
+    channel_id = config.PASSPORT_NEWS_CHANNEL_ID
+    if not str(channel_id).startswith("-100"):
+        channel_id = None
+    defaults = PassportNewsSettings(
+        schedule_valid and channel_id is not None, first_date, run_time, doc_id, channel_id
+    )
+
+    try:
+        data = _read_passport_overrides(config)
+        first_date, run_time = parse_passport_schedule(
+            f"{data.get('first_date', first_date)} {data.get('run_time', run_time.strftime('%H:%M'))}"
+        )
+        doc_id = data.get("doc_id", doc_id)
+        channel_id = data.get("channel_id", channel_id)
+        return PassportNewsSettings(
+            data.get("enabled", defaults.enabled) is True,
+            first_date,
+            run_time,
+            parse_passport_doc_id(doc_id) if doc_id else "",
+            int(channel_id) if str(channel_id).startswith("-100") else None,
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Не удалось загрузить настройки паспортных новостей: %s", type(exc).__name__)
+        return replace(defaults, enabled=False)
+
+
+def update_passport_news_settings(config: BotConfig, **changes) -> PassportNewsSettings:
+    settings = replace(load_passport_news_settings(config), **changes)
+    try:
+        overrides = _read_passport_overrides(config)
+    except (OSError, ValueError):
+        overrides = {}
+    values = {
+        "enabled": settings.enabled,
+        "first_date": settings.first_date.isoformat(),
+        "run_time": settings.run_time.strftime("%H:%M"),
+        "doc_id": settings.doc_id,
+        "channel_id": settings.channel_id,
+    }
+    overrides.update({key: values[key] for key in changes})
+    atomic_write_json(_passport_settings_path(config), overrides)
+    return settings
+
+
+def _checked_path(config: BotConfig, local_date: date) -> Path:
+    return config.STORAGE_DIR / "passport_news" / local_date.isoformat()
+
+
+def next_passport_news_run(
+    config: BotConfig, settings: PassportNewsSettings, now: datetime
+) -> datetime:
+    local_date = now.astimezone(PASSPORT_TIMEZONE).date()
+    elapsed = max(0, (local_date - settings.first_date).days)
+    periods = (elapsed + 13) // 14
+    slot = settings.first_date + timedelta(days=periods * 14)
+    if _checked_path(config, slot).exists():
+        slot += timedelta(days=14)
+    return datetime.combine(slot, settings.run_time, tzinfo=PASSPORT_TIMEZONE)
 
 
 def latest_passport_report(text: str) -> tuple[date | None, str]:
@@ -45,9 +170,11 @@ def latest_passport_report(text: str) -> tuple[date | None, str]:
 
 
 def _download_passport_doc(doc_ref: str, service_account_json: str) -> str:
-    url_match = _DOC_URL.fullmatch(doc_ref)
-    doc_id = url_match.group(1) if url_match else doc_ref
-    if not _DOC_ID.fullmatch(doc_id) or not service_account_json:
+    try:
+        doc_id = parse_passport_doc_id(doc_ref)
+    except ValueError as exc:
+        raise PassportNewsReadError("Укажите ссылку на Google Документ.") from exc
+    if not service_account_json:
         raise PassportNewsReadError("Укажи Google Doc и сервисный аккаунт в настройках бота.")
 
     try:
@@ -92,6 +219,7 @@ async def run_passport_news_tick(
     publish: Callable[[str], Awaitable[None]],
     *,
     now: Callable[[], datetime] = lambda: datetime.now(PASSPORT_TIMEZONE),
+    settings_current: Callable[[], bool] = lambda: True,
 ) -> None:
     local = now().astimezone(PASSPORT_TIMEZONE)
     today = local.date()
@@ -99,12 +227,12 @@ async def run_passport_news_tick(
     if elapsed_days < 0 or elapsed_days % 14 or local.time() < run_time:
         return
 
-    state_path = config.STORAGE_DIR / "passport_news" / today.isoformat()
+    state_path = _checked_path(config, today)
     if state_path.exists():
         return
 
     report_date, report = await read_latest_passport_report(config)
-    if now().astimezone(PASSPORT_TIMEZONE).date() != today:
+    if now().astimezone(PASSPORT_TIMEZONE).date() != today or not settings_current():
         return
 
     # Claim the slot before sending. A Telegram timeout can leave delivery uncertain.
@@ -119,28 +247,20 @@ async def run_passport_news_tick(
 
 
 async def passport_news_scheduler_loop(
-    config: BotConfig, publish: Callable[[str], Awaitable[None]]
+    config: BotConfig, publish: Callable[[int, str], Awaitable[None]]
 ) -> None:
-    if config.PASSPORT_NEWS_CHANNEL_ID is None:
-        return
-    if not config.PASSPORT_NEWS_DOC_ID or not config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON:
-        logger.error("Паспортные новости отключены: укажите Google Doc и сервисный аккаунт.")
-        return
-    try:
-        first_date = _parse_report_date(config.PASSPORT_NEWS_FIRST_DATE)
-        if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", config.PASSPORT_NEWS_RUN_TIME):
-            raise ValueError("Ожидается время в формате HH:MM.")
-        run_time = time.fromisoformat(config.PASSPORT_NEWS_RUN_TIME)
-    except ValueError:
-        logger.error("Паспортные новости отключены: проверьте дату и время первого выпуска.")
-        return
-    if not str(config.PASSPORT_NEWS_CHANNEL_ID).startswith("-100"):
-        logger.error("Паспортные новости отключены: укажите ID канала в PASSPORT_NEWS_CHANNEL_ID.")
-        return
-
     while True:
         try:
-            await run_passport_news_tick(config, first_date, run_time, publish)
+            settings = load_passport_news_settings(config)
+            channel_id = settings.channel_id
+            if settings.enabled and settings.is_ready(config) and channel_id is not None:
+                await run_passport_news_tick(
+                    replace(config, PASSPORT_NEWS_DOC_ID=settings.doc_id),
+                    settings.first_date,
+                    settings.run_time,
+                    lambda text: publish(channel_id, text),
+                    settings_current=lambda: load_passport_news_settings(config) == settings,
+                )
         except PassportNewsReadError as exc:
             logger.warning("Паспортные новости: %s", exc)
         except Exception:
