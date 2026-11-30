@@ -172,7 +172,7 @@ def latest_passport_report(text: str) -> tuple[date | None, str]:
     return report_date, text[last_header.end():].strip()
 
 
-def _download_passport_doc(doc_ref: str, service_account_json: str) -> str:
+def _download_passport_doc(doc_ref: str, service_account_json: str, *, title_only: bool = False) -> str:
     try:
         doc_id = parse_passport_doc_id(doc_ref)
     except ValueError as exc:
@@ -194,7 +194,7 @@ def _download_passport_doc(doc_ref: str, service_account_json: str) -> str:
         with AuthorizedSession(credentials, refresh_timeout=20) as session:
             response = session.get(
                 f"https://docs.googleapis.com/v1/documents/{doc_id}",
-                params={"suggestionsViewMode": "PREVIEW_WITHOUT_SUGGESTIONS"},
+                params={"fields": "title"} if title_only else {"suggestionsViewMode": "PREVIEW_WITHOUT_SUGGESTIONS"},
                 timeout=25,
                 allow_redirects=False,
             )
@@ -203,7 +203,18 @@ def _download_passport_doc(doc_ref: str, service_account_json: str) -> str:
             payload = response.json()
     except (GoogleAuthError, RequestException, ValueError) as exc:
         raise PassportNewsReadError("Не удалось прочитать Google Doc.") from exc
+    if title_only:
+        return payload.get("title", "")
     return _extract_google_doc_text(payload, include_links=True)[0]
+
+
+async def passport_document_title(config: BotConfig, doc_id: str, drive: GoogleDriveManager) -> str:
+    if config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON:
+        return await asyncio.to_thread(
+            _download_passport_doc, doc_id, config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON, title_only=True
+        )
+    response = await drive._docs_request("GET", f"/documents/{doc_id}", params={"fields": "title"})
+    return response.json().get("title", "")
 
 
 async def read_latest_passport_report(config: BotConfig, drive: GoogleDriveManager | None = None) -> tuple[date | None, str]:

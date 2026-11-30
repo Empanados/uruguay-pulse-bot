@@ -133,6 +133,8 @@ from src.passport_news import (
     next_passport_news_run,
     parse_passport_doc_id,
     parse_passport_schedule,
+    passport_document_title,
+    PassportNewsSettings,
     passport_news_scheduler_loop,
     read_latest_passport_report,
     update_passport_news_settings,
@@ -3340,12 +3342,12 @@ async def _send_passport_news(bot: Bot, chat_id: int, text: str) -> None:
             )
 
 
-def build_passport_news_panel() -> tuple[str, InlineKeyboardMarkup]:
-    settings = load_passport_news_settings(cfg)
+def build_passport_news_panel(settings: PassportNewsSettings | None = None, title: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    settings = settings or load_passport_news_settings(cfg)
     ready = settings.is_ready(cfg)
     status = ("включена" if ready else "ожидает настройки") if settings.enabled else "выключена"
     doc = (
-        f'<a href="https://docs.google.com/document/d/{settings.doc_id}/edit">Открыть документ</a>'
+        f'<a href="https://docs.google.com/document/d/{settings.doc_id}/edit">{html.escape(title or settings.doc_id)}</a>'
         if settings.doc_id else "укажите ссылку или ID"
     )
     account = "ключ настроен" if cfg.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON else ("подключён через /gdrive" if gdrive_mgr.has_authorized_token() else "подключите через /gdrive")
@@ -3384,7 +3386,14 @@ def build_passport_news_panel() -> tuple[str, InlineKeyboardMarkup]:
 async def _show_passport_news_panel(
     bot: Bot, chat_id: int, edit_target: Message | None = None
 ) -> None:
-    text, markup = build_passport_news_panel()
+    settings = load_passport_news_settings(cfg)
+    title = ""
+    if settings.doc_id:
+        try:
+            title = await passport_document_title(cfg, settings.doc_id, gdrive_mgr)
+        except (RuntimeError, ValueError, OSError):
+            logger.info("Название паспортного документа недоступно.")
+    text, markup = build_passport_news_panel(settings, title)
     if edit_target is not None:
         await _safe_edit_text(edit_target, text, reply_markup=markup)
     else:
