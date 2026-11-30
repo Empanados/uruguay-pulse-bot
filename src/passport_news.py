@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
+from email.message import Message as HeaderMessage
 import json
 import logging
 from pathlib import Path
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
+from requests import Session
 from requests.exceptions import RequestException
 
 from src.atomic_io import atomic_write_json
@@ -208,13 +210,49 @@ def _download_passport_doc(doc_ref: str, service_account_json: str, *, title_onl
     return _extract_google_doc_text(payload, include_links=True)[0]
 
 
+def _download_public_passport_doc(doc_id: str) -> tuple[str, str]:
+    doc_id = parse_passport_doc_id(doc_id)
+    try:
+        with Session() as session:
+            session.trust_env = False
+            with session.get(
+                f"https://docs.google.com/document/d/{doc_id}/export",
+                params={"format": "txt"},
+                timeout=(5, 15),
+                stream=True,
+            ) as response:
+                media_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if response.status_code != 200 or media_type != "text/plain":
+                    raise PassportNewsReadError(
+                        "Google не отдаёт публичный экспорт. Проверьте, что документ открывается "
+                        "и скачивается по ссылке без входа в аккаунт."
+                    )
+                headers = HeaderMessage()
+                headers["Content-Disposition"] = response.headers.get("Content-Disposition", "")
+                filename = headers.get_filename() or ""
+                content = bytearray()
+                for chunk in response.iter_content(chunk_size=65536):
+                    content.extend(chunk)
+                    if len(content) > 2 * 1024 * 1024:
+                        raise PassportNewsReadError("Публичный экспорт документа превышает 2 МБ.")
+                return filename.removesuffix(".txt"), content.decode("utf-8-sig")
+    except (RequestException, UnicodeError) as exc:
+        raise PassportNewsReadError("Не удалось прочитать публичный экспорт Google Docs.") from exc
+
+
 async def passport_document_title(config: BotConfig, doc_id: str, drive: GoogleDriveManager) -> str:
     if config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON:
         return await asyncio.to_thread(
             _download_passport_doc, doc_id, config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON, title_only=True
         )
-    response = await drive._docs_request("GET", f"/documents/{doc_id}", params={"fields": "title"})
-    return response.json().get("title", "")
+    try:
+        response = await drive._docs_request("GET", f"/documents/{doc_id}", params={"fields": "title"})
+        return response.json().get("title", "")
+    except GDriveApiError as exc:
+        if not str(exc).startswith("HTTP 404"):
+            raise
+        title, _ = await asyncio.to_thread(_download_public_passport_doc, doc_id)
+        return title
 
 
 async def read_latest_passport_report(config: BotConfig, drive: GoogleDriveManager | None = None) -> tuple[date | None, str]:
@@ -226,10 +264,8 @@ async def read_latest_passport_report(config: BotConfig, drive: GoogleDriveManag
             return latest_passport_report(_extract_google_doc_text(response.json(), include_links=True)[0])
         except (RuntimeError, ValueError) as exc:
             if isinstance(exc, GDriveApiError) and str(exc).startswith("HTTP 404"):
-                raise PassportNewsReadError(
-                    "Google не открыл документ. Проверьте ссылку и доступ аккаунта /gdrive. "
-                    "Разрешение drive.file даёт боту доступ только к файлам, открытым для приложения."
-                ) from exc
+                _, content = await asyncio.to_thread(_download_public_passport_doc, doc_id)
+                return latest_passport_report(content)
             raise PassportNewsReadError(f"Чтение через /gdrive: {exc}") from exc
         finally:
             if drive is None:

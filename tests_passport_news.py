@@ -9,16 +9,35 @@ from aiogram.enums import ChatType
 
 import bot
 from src.config import BotConfig
+from src.gdrive_client import GDriveApiError
 from src.passport_news import (
     PassportNewsReadError,
     _download_passport_doc,
     latest_passport_report,
     load_passport_news_settings,
     next_passport_news_run,
+    passport_document_title,
     passport_news_scheduler_loop,
+    read_latest_passport_report,
     run_passport_news_tick,
     update_passport_news_settings,
 )
+
+
+class PassportPublicExportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_public_export_supplies_report_and_title_after_oauth_404(self) -> None:
+        config = BotConfig(PASSPORT_NEWS_DOC_ID="report-id")
+        drive = SimpleNamespace(_docs_request=AsyncMock(side_effect=GDriveApiError("HTTP 404")))
+        with patch("src.passport_news.Session") as session:
+            response = session.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.headers = {
+                "Content-Type": "text/plain; charset=utf-8",
+                "Content-Disposition": "attachment; filename=passport_news.txt",
+            }
+            response.iter_content.return_value = ["Дата отчёта: 2026-11-30\nГотовый отчёт".encode()]
+            self.assertEqual(await passport_document_title(config, "report-id", drive), "passport_news")
+            self.assertEqual(await read_latest_passport_report(config, drive), (date(2026, 11, 30), "Готовый отчёт"))
 
 
 class PassportReportTests(unittest.TestCase):

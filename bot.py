@@ -3391,7 +3391,7 @@ async def _show_passport_news_panel(
     if settings.doc_id:
         try:
             title = await passport_document_title(cfg, settings.doc_id, gdrive_mgr)
-        except (RuntimeError, ValueError, OSError):
+        except (PassportNewsReadError, RuntimeError, ValueError, OSError):
             logger.info("Название паспортного документа недоступно.")
     text, markup = build_passport_news_panel(settings, title)
     if edit_target is not None:
