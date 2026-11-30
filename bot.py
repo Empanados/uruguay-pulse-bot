@@ -3336,10 +3336,12 @@ async def _send_passport_news(bot: Bot, chat_id: int, text: str) -> None:
     heading, separator, body = text.partition("\n\n")
     parts = [f"<b>{html.escape(heading)}</b>{separator}"]
     cursor = 0
-    for citation in re.finditer(r"(\[[0-9]+\]) \((https?://[^\s]+)\)", body):
-        label, url = citation.groups()
+    # Google Docs can attach the hyperlink to "[1]" or to the digit inside its brackets.
+    citation_pattern = r"\[([0-9]+)(?P<closed>\])?\s*\((https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)(?(closed)|\])"
+    for citation in re.finditer(citation_pattern, body):
+        number, _, url = citation.groups()
         parts.append(html.escape(body[cursor:citation.start()]))
-        parts.append(f'<a href="{html.escape(url, quote=True)}">{label}</a>')
+        parts.append(f'<a href="{html.escape(url, quote=True)}">[{number}]</a>')
         cursor = citation.end()
     parts.append(html.escape(body[cursor:]))
     formatted = "".join(parts)

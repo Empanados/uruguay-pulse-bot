@@ -38,6 +38,9 @@ class PassportPublicExportTests(unittest.IsolatedAsyncioTestCase):
                     <w:p><w:r><w:t>30 нояб. 2026 г.</w:t></w:r></w:p>
                     <w:p><w:r><w:t>Источник </w:t></w:r>
                       <w:hyperlink r:id="rId1"><w:r><w:t>[1]</w:t></w:r></w:hyperlink>
+                      <w:r><w:t> [</w:t></w:r>
+                      <w:hyperlink r:id="rId1"><w:r><w:t>17</w:t></w:r></w:hyperlink>
+                      <w:r><w:t>].</w:t></w:r>
                     </w:p>
                   </w:body>
                 </w:document>""".strip())
@@ -55,10 +58,13 @@ class PassportPublicExportTests(unittest.IsolatedAsyncioTestCase):
             report_date, report = await read_latest_passport_report(config, drive)
         telegram = SimpleNamespace(send_message=AsyncMock())
         await bot._send_passport_news(telegram, 123, bot.format_passport_news_message(report_date, report))
-        self.assertIn(
-            '<a href="https://example.org/?a=1&amp;b=2">[1]</a>',
+        self.assertEqual(
             telegram.send_message.await_args.args[1],
+            "<b>#Паспорт Уругвая\n30.11.2026</b>\n\n"
+            'Источник <a href="https://example.org/?a=1&amp;b=2">[1]</a> '
+            '<a href="https://example.org/?a=1&amp;b=2">[17]</a>.',
         )
+        self.assertEqual(telegram.send_message.await_args.kwargs["parse_mode"], ParseMode.HTML)
 
     async def test_public_export_supplies_report_and_title_after_oauth_404(self) -> None:
         config = BotConfig(PASSPORT_NEWS_DOC_ID="report-id")
