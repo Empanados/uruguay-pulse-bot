@@ -9,7 +9,7 @@ from aiogram.enums import ChatType
 
 import bot
 from src.config import BotConfig
-from src.gdrive_client import GDriveApiError
+from src.gdrive_client import GDriveApiError, _extract_google_doc_text
 from src.passport_news import (
     PassportNewsReadError,
     _download_passport_doc,
@@ -35,9 +35,12 @@ class PassportPublicExportTests(unittest.IsolatedAsyncioTestCase):
                 "Content-Type": "text/plain; charset=utf-8",
                 "Content-Disposition": "attachment; filename=passport_news.txt",
             }
-            response.iter_content.return_value = ["Дата отчёта: 2026-11-30\nГотовый отчёт".encode()]
+            response.iter_content.return_value = ["Новости: #Паспорт Уругвая\n\n30 нояб. 2026 г.\n\nГотовый отчёт".encode()]
             self.assertEqual(await passport_document_title(config, "report-id", drive), "passport_news")
-            self.assertEqual(await read_latest_passport_report(config, drive), (date(2026, 11, 30), "Готовый отчёт"))
+            self.assertEqual(
+                await read_latest_passport_report(config, drive),
+                (date(2026, 11, 30), "Новости: #Паспорт Уругвая\n\nГотовый отчёт"),
+            )
 
 
 class PassportReportTests(unittest.TestCase):
@@ -49,6 +52,22 @@ class PassportReportTests(unittest.TestCase):
         self.assertEqual(latest_passport_report(doc), (date(2026, 11, 30), "Изменение с 2026-12-07."))
         self.assertEqual(latest_passport_report(doc + "Дата отчёта: 2026-11-31\nЧерновик"), (None, ""))
         self.assertEqual(latest_passport_report("Обновлено 2026-11-30"), (None, ""))
+
+    def test_reads_date_chip_and_ignores_dates_in_article_body(self) -> None:
+        paragraphs = [
+            [{"textRun": {"content": "Новости: #Паспорт Уругвая\n"}}],
+            [
+                {"dateElement": {"dateElementProperties": {"displayText": "30 нояб. 2026 г."}}},
+                {"textRun": {"content": "\n"}},
+            ],
+            [{"textRun": {"content": "29 ноября депутат внёс предложение.\n"}}],
+        ]
+        payload = {"body": {"content": [{"paragraph": {"elements": items}} for items in paragraphs]}}
+        text, _ = _extract_google_doc_text(payload, include_dates=True)
+        report_date, report = latest_passport_report(text)
+        self.assertEqual(report_date, date(2026, 11, 30))
+        self.assertIn("29 ноября депутат внёс предложение.", report)
+        self.assertEqual(latest_passport_report(text + "Новости: Черновик\nБез даты"), (None, ""))
 
     def test_google_docs_reader_preserves_hyperlinks(self) -> None:
         elements = [

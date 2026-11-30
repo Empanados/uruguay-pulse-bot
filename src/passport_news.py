@@ -29,7 +29,24 @@ logger = logging.getLogger(__name__)
 PASSPORT_TIMEZONE = ZoneInfo(DEFAULT_BOT_TIMEZONE)
 _DOC_ID = re.compile(r"[A-Za-z0-9_-]+")
 _DOC_URL = re.compile(r"https://docs\.google\.com/document/d/([A-Za-z0-9_-]+)(?:[/?#].*)?")
-_REPORT_HEADER = re.compile(r"^[ \t]*Дата отч[её]та:[ \t]*([^\n]*)$", re.IGNORECASE | re.MULTILINE)
+_REPORT_HEADER = re.compile(
+    r"^[ \t]*(?:Дата отч[её]та:[ \t]*(?P<explicit>[^\n]*)|"
+    r"(?P<title>Новости:[^\n]*))$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_RUSSIAN_REPORT_DATE = re.compile(
+    r"(?P<day>[0-9]{1,2})\s+(?P<month>[а-яё]+)\.?\s+(?P<year>[0-9]{4})(?:\s+г\.?)?",
+    re.IGNORECASE,
+)
+_RUSSIAN_MONTHS = {
+    name: number
+    for number, names in enumerate((
+        "янв января", "фев февраля", "мар марта", "апр апреля", "мая",
+        "июн июня", "июл июля", "авг августа", "сен сент сентября",
+        "окт октября", "ноя нояб ноября", "дек декабря",
+    ), start=1)
+    for name in names.split()
+}
 
 
 class PassportNewsReadError(Exception):
@@ -162,16 +179,35 @@ def next_passport_news_run(
 
 
 def latest_passport_report(text: str) -> tuple[date | None, str]:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     last_header = None
     for header in _REPORT_HEADER.finditer(text):
         last_header = header
     if last_header is None:
         return None, ""
+
+    body = text[last_header.end():].strip()
+    title = last_header.group("title")
+    if title:
+        raw_date, _, body = body.partition("\n")
+    else:
+        raw_date = last_header.group("explicit")
+    raw_date = raw_date.strip()
+
+    localized = _RUSSIAN_REPORT_DATE.fullmatch(raw_date)
     try:
-        report_date = _parse_report_date(last_header.group(1).strip())
+        if localized:
+            month = _RUSSIAN_MONTHS.get(localized["month"].lower(), 0)
+            report_date = date(int(localized["year"]), month, int(localized["day"]))
+        else:
+            report_date = _parse_report_date(raw_date)
     except ValueError:
         return None, ""
-    return report_date, text[last_header.end():].strip()
+
+    body = body.strip()
+    if title and body:
+        body = f"{title.strip()}\n\n{body}"
+    return report_date, body
 
 
 def _download_passport_doc(doc_ref: str, service_account_json: str, *, title_only: bool = False) -> str:
@@ -207,7 +243,7 @@ def _download_passport_doc(doc_ref: str, service_account_json: str, *, title_onl
         raise PassportNewsReadError("Не удалось прочитать Google Doc.") from exc
     if title_only:
         return payload.get("title", "")
-    return _extract_google_doc_text(payload, include_links=True)[0]
+    return _extract_google_doc_text(payload, include_links=True, include_dates=True)[0]
 
 
 def _download_public_passport_doc(doc_id: str) -> tuple[str, str]:
@@ -261,7 +297,7 @@ async def read_latest_passport_report(config: BotConfig, drive: GoogleDriveManag
         try:
             doc_id = parse_passport_doc_id(config.PASSPORT_NEWS_DOC_ID)
             response = await manager._docs_request("GET", f"/documents/{doc_id}", params={"suggestionsViewMode": "PREVIEW_WITHOUT_SUGGESTIONS"})
-            return latest_passport_report(_extract_google_doc_text(response.json(), include_links=True)[0])
+            return latest_passport_report(_extract_google_doc_text(response.json(), include_links=True, include_dates=True)[0])
         except (RuntimeError, ValueError) as exc:
             if isinstance(exc, GDriveApiError) and str(exc).startswith("HTTP 404"):
                 _, content = await asyncio.to_thread(_download_public_passport_doc, doc_id)

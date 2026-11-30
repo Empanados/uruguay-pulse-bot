@@ -338,7 +338,7 @@ def _extract_google_doc_metrics(doc_payload: Dict[str, Any]) -> Tuple[int, int]:
 
 
 def _extract_google_doc_text(
-    doc_payload: Dict[str, Any], *, include_links: bool = False
+    doc_payload: Dict[str, Any], *, include_links: bool = False, include_dates: bool = False
 ) -> Tuple[str, int]:
     """Извлекает текст тела Google Документа и оценивает его UTF-16 длину."""
     parts: List[str] = []
@@ -359,6 +359,12 @@ def _extract_google_doc_text(
             if isinstance(para, dict):
                 for pe in para.get("elements") or []:
                     if isinstance(pe, dict):
+                        if include_dates:
+                            date_element = pe.get("dateElement") or {}
+                            date_properties = date_element.get("dateElementProperties") or {}
+                            display_date = date_properties.get("displayText")
+                            if isinstance(display_date, str):
+                                parts.append(display_date)
                         text_run = pe.get("textRun")
                         if isinstance(text_run, dict):
                             content = text_run.get("content")
