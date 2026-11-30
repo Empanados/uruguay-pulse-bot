@@ -21,7 +21,7 @@ from src.config import (
     DEFAULT_PASSPORT_NEWS_RUN_TIME,
 )
 from src.digest_store import DigestStore
-from src.gdrive_client import GoogleDriveManager, _extract_google_doc_text
+from src.gdrive_client import GDriveApiError, GoogleDriveManager, _extract_google_doc_text
 
 logger = logging.getLogger(__name__)
 PASSPORT_TIMEZONE = ZoneInfo(DEFAULT_BOT_TIMEZONE)
@@ -225,6 +225,11 @@ async def read_latest_passport_report(config: BotConfig, drive: GoogleDriveManag
             response = await manager._docs_request("GET", f"/documents/{doc_id}", params={"suggestionsViewMode": "PREVIEW_WITHOUT_SUGGESTIONS"})
             return latest_passport_report(_extract_google_doc_text(response.json(), include_links=True)[0])
         except (RuntimeError, ValueError) as exc:
+            if isinstance(exc, GDriveApiError) and str(exc).startswith("HTTP 404"):
+                raise PassportNewsReadError(
+                    "Google не открыл документ. Проверьте ссылку и доступ аккаунта /gdrive. "
+                    "Разрешение drive.file даёт боту доступ только к файлам, открытым для приложения."
+                ) from exc
             raise PassportNewsReadError(f"Чтение через /gdrive: {exc}") from exc
         finally:
             if drive is None:
