@@ -5,6 +5,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from aiogram.enums import ChatType, ParseMode
@@ -17,6 +18,7 @@ from src.passport_news import (
     PassportNewsReadError,
     PassportNewsSettings,
     _download_passport_doc,
+    format_passport_news_message,
     latest_passport_report,
     load_passport_news_settings,
     next_passport_news_run,
@@ -142,6 +144,69 @@ class PassportReportTests(unittest.TestCase):
         self.assertEqual(session.get.call_args.args[0], "https://docs.googleapis.com/v1/documents/doc-123")
         self.assertEqual(latest_passport_report(text)[1], "Источник (https://example.org/report)")
 
+    def test_report_marker_single_multiple_invalid_empty_and_priority(self) -> None:
+        single = "=== REPORT 2026-12-01 ===\n\n🪪 #Паспорт Уругвая\n\nТекст отчёта."
+        self.assertEqual(
+            latest_passport_report(single),
+            (date(2026, 12, 1), "🪪 #Паспорт Уругвая\n\nТекст отчёта."),
+        )
+
+        multiple = (
+            "=== REPORT 2026-11-16 ===\nСтарый выпуск\n\n"
+            "  === report 2026-12-01 ===  \nНовый выпуск\n"
+        )
+        self.assertEqual(
+            latest_passport_report(multiple),
+            (date(2026, 12, 1), "Новый выпуск"),
+        )
+
+        invalid_date = "=== REPORT 2026-12-01 ===\nОк\n=== REPORT 2026-11-31 ===\nБитая дата"
+        self.assertEqual(latest_passport_report(invalid_date), (None, ""))
+
+        empty_body = "=== REPORT 2026-12-01 ===\n   \n"
+        self.assertEqual(latest_passport_report(empty_body), (date(2026, 12, 1), ""))
+
+        priority = (
+            "Дата отчёта: 2026-11-16\nСтарый заголовок\n\n"
+            "=== REPORT 2026-12-01 ===\n"
+            "Дата отчёта: 2026-11-20\nТекст внутри маркера"
+        )
+        self.assertEqual(
+            latest_passport_report(priority),
+            (date(2026, 12, 1), "Дата отчёта: 2026-11-20\nТекст внутри маркера"),
+        )
+
+    def test_format_passport_news_message_with_emoji_and_bold_headings(self) -> None:
+        report_date = date(2026, 12, 1)
+        self.assertEqual(
+            format_passport_news_message(
+                report_date,
+                "🪪 #Паспорт Уругвая и графа «национальность»\n\nОсновной текст",
+            ),
+            "🪪 #Паспорт Уругвая и графа «национальность»\n01.12.2026\n\nОсновной текст",
+        )
+        self.assertEqual(
+            format_passport_news_message(
+                report_date,
+                "**🪪 #Паспорт Уругвая**\n\nОсновной текст",
+            ),
+            "🪪 #Паспорт Уругвая\n01.12.2026\n\nОсновной текст",
+        )
+        self.assertEqual(
+            format_passport_news_message(
+                report_date,
+                "**Просто жирный абзац**\n\nОсновной текст",
+            ),
+            "Паспортные новости\n01.12.2026\n\n**Просто жирный абзац**\n\nОсновной текст",
+        )
+        self.assertEqual(
+            format_passport_news_message(
+                report_date,
+                "**#Паспорт** и **Уругвая**\n\nОсновной текст",
+            ),
+            "Паспортные новости\n01.12.2026\n\n**#Паспорт** и **Уругвая**\n\nОсновной текст",
+        )
+
 
 class PassportScheduleTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -254,6 +319,36 @@ class PassportPanelTests(unittest.IsolatedAsyncioTestCase):
             'Текст &lt;тег&gt; <a href="https://example.org/?a=1&amp;b=2">[1]</a> '
             'и <a href="https://example.org/2">[17]</a>.',
         )
+
+    def test_render_passport_news_html_markdown_and_legacy_citations(self) -> None:
+        raw = (
+            "🪪 #Паспорт Уругвая\n01.12.2026\n\n"
+            "**жирным** и *курсивом* с <тег> & знаками, "
+            "[текст ссылки](https://example.com/a*b*c), "
+            "[1](https://example.com), [[1]](https://example.com), "
+            "старый [1] (https://legacy.org/1) и [17 (https://legacy.org/17)]."
+        )
+        rendered = render_passport_news_html(raw)
+        self.assertEqual(
+            rendered,
+            "<b>🪪 #Паспорт Уругвая\n01.12.2026</b>\n\n"
+            "<b>жирным</b> и <i>курсивом</i> с &lt;тег&gt; &amp; знаками, "
+            '<a href="https://example.com/a*b*c">текст ссылки</a>, '
+            '<a href="https://example.com">[1]</a>, <a href="https://example.com">[1]</a>, '
+            'старый <a href="https://legacy.org/1">[1]</a> и <a href="https://legacy.org/17">[17]</a>.',
+        )
+
+    def test_render_passport_news_html_nested_and_overlapping_stars_valid_xml(self) -> None:
+        cases = [
+            ("***жирный курсив***", "<b><i>жирный курсив</i></b>"),
+            ("**жирный *курсив* конец**", "<b>жирный <i>курсив</i> конец</b>"),
+            ("*a **b* c**", "*a <b>b* c</b>"),
+            ("**a *b**x*", "<b>a *b</b>x*"),
+        ]
+        for body, expected_body in cases:
+            rendered = render_passport_news_html(f"#Паспорт\n01.12.2026\n\n{body}")
+            self.assertEqual(rendered, f"<b>#Паспорт\n01.12.2026</b>\n\n{expected_body}")
+            ElementTree.fromstring(f"<root>{rendered}</root>")
 
     def test_status_short_and_panel_view_states(self) -> None:
         with tempfile.TemporaryDirectory() as storage:

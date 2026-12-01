@@ -40,11 +40,24 @@ _MAX_PUBLIC_EXPORT_BYTES = 2 * 1024 * 1024
 _ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _TIME_HHMM_RE = re.compile(r"[0-9]{2}:[0-9]{2}")
 # Google Docs can attach the hyperlink to "[1]" or to the digit inside its brackets.
-_CITATION_RE = re.compile(
-    r"\[([0-9]+)(?P<closed>\])?\s*\((https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)(?(closed)|\])"
+_URL_PATTERN = r"https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*"
+_LINK_RE = re.compile(
+    rf"\[(?P<cit_num>[0-9]+)(?P<cit_closed>\])?\s*\((?P<cit_url>{_URL_PATTERN})\)(?(cit_closed)|\])"
+    rf"|\[(?P<md_label>[^\[\]\n]+|\[\d+\])\]\((?P<md_url>{_URL_PATTERN})\)"
 )
+_ITALIC_RE = re.compile(r"(?<!\*)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\*)")
+_MARKDOWN_STYLE_RE = re.compile(
+    r"\*\*\*(?=\S)(?P<bold_italic>(?:(?!\*\*).)+?)(?<=\S)\*\*\*"
+    r"|\*\*(?=\S)(?P<bold>[^\n]+?)(?<=\S)\*\*"
+    r"|(?<!\*)\*(?=\S)(?P<italic>[^*\n]+?)(?<=\S)\*(?!\*)"
+)
+_FULL_BOLD_LINE_RE = re.compile(r"\*\*(?=\S)(?:(?!\*\*).)+(?<=\S)\*\*")
 _DOC_ID = re.compile(r"[A-Za-z0-9_-]+")
 _DOC_URL = re.compile(r"https://docs\.google\.com/document/d/([A-Za-z0-9_-]+)(?:[/?#].*)?")
+_REPORT_MARKER = re.compile(
+    r"^[ \t]*===[ \t]*REPORT[ \t]+(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[ \t]*===[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 _REPORT_HEADER = re.compile(
     r"^[ \t]*(?:Дата отч[её]та:[ \t]*(?P<explicit>[^\n]*)|"
     r"(?P<title>(?:Новости:|(?:🪪\ufe0f?[ \t]*)?#Паспорт)[^\n]*))$",
@@ -202,6 +215,16 @@ def next_passport_news_run(
 
 def latest_passport_report(text: str) -> tuple[date | None, str]:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    last_marker = None
+    for marker in _REPORT_MARKER.finditer(text):
+        last_marker = marker
+    if last_marker is not None:
+        try:
+            report_date = _parse_report_date(last_marker.group("date"))
+        except ValueError:
+            return None, ""
+        return report_date, text[last_marker.end():].strip()
+
     last_header = None
     for header in _REPORT_HEADER.finditer(text):
         last_header = header
@@ -234,24 +257,56 @@ def latest_passport_report(text: str) -> tuple[date | None, str]:
 
 def format_passport_news_message(report_date: date, report: str) -> str:
     first_line, _, remainder = report.partition("\n")
-    header = _REPORT_HEADER.fullmatch(first_line)
-    if header and header.group("title"):
-        title, body = first_line.strip(), remainder.strip()
+    stripped_first = first_line.strip()
+    if _FULL_BOLD_LINE_RE.fullmatch(stripped_first):
+        candidate = stripped_first[2:-2].strip()
+    else:
+        candidate = stripped_first
+    header = _REPORT_HEADER.fullmatch(candidate)
+    if (
+        candidate.startswith(("#", "🪪"))
+        or candidate.lower().startswith("новости:")
+        or (header and header.group("title"))
+    ):
+        title, body = candidate, remainder.strip()
     else:
         title, body = "Паспортные новости", report
     return f"{title}\n{report_date:%d.%m.%Y}\n\n{body}"
+
+
+def _render_markdown_style_match(match: re.Match[str]) -> str:
+    if (bold_italic := match.group("bold_italic")) is not None:
+        return f"<b><i>{bold_italic}</i></b>"
+    if (bold := match.group("bold")) is not None:
+        return f"<b>{_ITALIC_RE.sub(r'<i>\1</i>', bold)}</b>"
+    return f"<i>{match.group('italic')}</i>"
+
+
+def _render_markdown_text(text: str) -> str:
+    return _MARKDOWN_STYLE_RE.sub(_render_markdown_style_match, html.escape(text))
 
 
 def render_passport_news_html(text: str) -> str:
     heading, separator, body = text.partition("\n\n")
     parts = [f"<b>{html.escape(heading)}</b>{separator}"]
     cursor = 0
-    for citation in _CITATION_RE.finditer(body):
-        number, _, url = citation.groups()
-        parts.append(html.escape(body[cursor:citation.start()]))
-        parts.append(f'<a href="{html.escape(url, quote=True)}">[{number}]</a>')
-        cursor = citation.end()
-    parts.append(html.escape(body[cursor:]))
+    for match in _LINK_RE.finditer(body):
+        parts.append(_render_markdown_text(body[cursor:match.start()]))
+        if match.group("cit_num") is not None:
+            url = match.group("cit_url")
+            label = f"[{match.group('cit_num')}]"
+        else:
+            url = match.group("md_url")
+            raw_label = match.group("md_label")
+            if raw_label.isdigit():
+                label = f"[{raw_label}]"
+            elif re.fullmatch(r"\[\d+\]", raw_label):
+                label = raw_label
+            else:
+                label = html.escape(raw_label)
+        parts.append(f'<a href="{html.escape(url, quote=True)}">{label}</a>')
+        cursor = match.end()
+    parts.append(_render_markdown_text(body[cursor:]))
     return "".join(parts)
 
 
