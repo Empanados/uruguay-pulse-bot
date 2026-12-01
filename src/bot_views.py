@@ -1679,7 +1679,10 @@ def build_passport_news_panel_view(
         ],
         [
             InlineKeyboardButton(text="🗓 Расписание", callback_data="pn:schedule"),
+        ],
+        [
             InlineKeyboardButton(text="🧪 Тест в личку", callback_data="pn:test"),
+            InlineKeyboardButton(text="🚀 Опубликовать", callback_data="pn:publish_now"),
         ],
         [
             InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),

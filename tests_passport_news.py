@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 import tempfile
@@ -9,12 +9,14 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from aiogram.enums import ChatType, ParseMode
+from aiogram.exceptions import TelegramBadRequest
 
 import bot
 from src.bot_views import _format_passport_status_short, build_passport_news_panel_view
 from src.config import BotConfig
 from src.gdrive_client import GDriveApiError, GDriveStatus, _extract_google_doc_text
 from src.passport_news import (
+    PASSPORT_TIMEZONE,
     PassportNewsReadError,
     PassportNewsSettings,
     _download_passport_doc,
@@ -217,9 +219,11 @@ class PassportScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.publish = AsyncMock()
         self.read = self.enterContext(patch("src.passport_news.read_latest_passport_report"))
 
-    async def tick(self, local_date: date, hour_utc: int = 15) -> None:
+    async def tick(self, local_date: date, hour_utc: int = 15, *, notify=None) -> str:
         now = datetime.combine(local_date, time(hour_utc), tzinfo=timezone.utc)
-        await run_passport_news_tick(self.cfg, self.start, self.run_time, self.publish, now=lambda: now)
+        return await run_passport_news_tick(
+            self.cfg, self.start, self.run_time, self.publish, now=lambda: now, notify=notify
+        )
 
     async def test_only_every_other_monday_after_noon_and_only_once(self) -> None:
         report_date = date(2026, 12, 14)
@@ -232,12 +236,101 @@ class PassportScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.read.assert_awaited_once()
         self.publish.assert_awaited_once_with("Паспортные новости\n14.12.2026\n\nСвежий отчёт")
 
-    async def test_stale_report_is_silently_skipped(self) -> None:
-        self.read.return_value = (date(2026, 11, 29), "Вчерашний отчёт")
-        await self.tick(self.start)
-        await self.tick(self.start)
-        self.read.assert_awaited_once()
+    async def test_late_report_within_retry_window_publishes_and_notifies(self) -> None:
+        notify = AsyncMock()
+        self.read.side_effect = [
+            (date(2026, 11, 29), "Вчерашний отчёт"),
+            (self.start, "Запоздавший отчёт"),
+        ]
+        first_status = await self.tick(self.start, hour_utc=15, notify=notify)
+        self.assertEqual(first_status, "waiting")
         self.publish.assert_not_awaited()
+        notify.assert_not_awaited()
+
+        second_status = await self.tick(self.start, hour_utc=16, notify=notify)
+        self.assertEqual(second_status, "published")
+        self.publish.assert_awaited_once_with("Паспортные новости\n30.11.2026\n\nЗапоздавший отчёт")
+        notify.assert_awaited_once_with("✅ <b>Паспортные новости опубликованы</b> за 30.11.2026.")
+
+        third_status = await self.tick(self.start, hour_utc=17, notify=notify)
+        self.assertEqual(third_status, "skipped")
+        self.assertEqual(self.read.await_count, 2)
+
+    async def test_missing_report_closes_slot_after_window_end_and_notifies(self) -> None:
+        notify = AsyncMock()
+        self.read.return_value = (date(2026, 11, 29), "Вчерашний отчёт")
+        self.assertEqual(await self.tick(self.start, hour_utc=15, notify=notify), "waiting")
+        notify.assert_not_awaited()
+
+        self.assertEqual(await self.tick(self.start, hour_utc=19, notify=notify), "missed")
+        self.publish.assert_not_awaited()
+        notify.assert_awaited_once()
+        self.assertIn("Паспортные новости не опубликованы", notify.await_args.args[0])
+
+        self.assertEqual(await self.tick(self.start, hour_utc=20, notify=notify), "skipped")
+        self.assertEqual(self.read.await_count, 2)
+
+    async def test_notify_failure_does_not_abort_or_unclaim_slot(self) -> None:
+        notify = AsyncMock(side_effect=RuntimeError("notify down"))
+        self.read.return_value = (self.start, "Свежий отчёт")
+        status = await self.tick(self.start, hour_utc=15, notify=notify)
+        self.assertEqual(status, "published")
+        self.publish.assert_awaited_once()
+        self.assertTrue((self.cfg.STORAGE_DIR / "passport_news" / self.start.isoformat()).exists())
+
+        # Also test notify failure on missed
+        other_day = self.start + timedelta(days=14)
+        self.read.return_value = (self.start, "Старый отчёт")
+        missed_status = await self.tick(other_day, hour_utc=19, notify=notify)
+        self.assertEqual(missed_status, "missed")
+        self.assertTrue((self.cfg.STORAGE_DIR / "passport_news" / other_day.isoformat()).exists())
+
+    async def test_late_run_time_closes_slot_before_midnight(self) -> None:
+        notify = AsyncMock()
+        self.read.return_value = (date(2026, 11, 29), "Вчерашний отчёт")
+        late_run_time = time(22, 0)
+        at_23_59 = datetime.combine(self.start, time(23, 59), tzinfo=PASSPORT_TIMEZONE)
+        status = await run_passport_news_tick(
+            self.cfg, self.start, late_run_time, self.publish, now=lambda: at_23_59, notify=notify
+        )
+        self.assertEqual(status, "missed")
+        self.assertTrue((self.cfg.STORAGE_DIR / "passport_news" / self.start.isoformat()).exists())
+        notify.assert_awaited_once()
+
+    async def test_scheduler_throttles_retries_and_deduplicates_read_error_notifications(self) -> None:
+        self.cfg.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON = "test"
+        update_passport_news_settings(
+            self.cfg, enabled=True, channel_id=-1001234567890, doc_id="telegram-doc"
+        )
+        notify = AsyncMock()
+        # Three iterations at t=0, t=+2m (throttled), t=+11m (retried)
+        times = iter([
+            datetime(2026, 11, 30, 12, 0, tzinfo=PASSPORT_TIMEZONE),
+            datetime(2026, 11, 30, 12, 2, tzinfo=PASSPORT_TIMEZONE),
+            datetime(2026, 11, 30, 12, 11, tzinfo=PASSPORT_TIMEZONE),
+        ])
+        sleeps = iter([None, None, TimeoutError("stop")])
+
+        async def fake_sleep(_seconds):
+            action = next(sleeps)
+            if isinstance(action, Exception):
+                raise action
+
+        fake_dt = MagicMock(wraps=datetime)
+        fake_dt.now.side_effect = lambda _tz=None: next(times)
+        with (
+            patch("src.passport_news.datetime", fake_dt),
+            patch("src.passport_news.asyncio.sleep", side_effect=fake_sleep),
+            patch("src.passport_news.run_passport_news_tick", side_effect=PassportNewsReadError("boom")) as tick_mock,
+            self.assertRaisesRegex(TimeoutError, "stop"),
+        ):
+            await passport_news_scheduler_loop(self.cfg, self.publish, notify=notify)
+
+        # Called at 12:00 and 12:11, skipped at 12:02 due to PASSPORT_NEWS_RETRY_INTERVAL (10m)
+        self.assertEqual(tick_mock.await_count, 2)
+        # Only 1 error notification per day despite 2 read errors
+        notify.assert_awaited_once()
+        self.assertIn("не удалось прочитать Google Документ", notify.await_args.args[0])
 
     async def test_google_failure_can_retry_but_report_cannot_cross_midnight(self) -> None:
         self.read.side_effect = [PassportNewsReadError("unavailable"), (self.start, "Отчёт")]
@@ -307,7 +400,16 @@ class PassportPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("раз в 14 дней в 12:00", text)
             self.assertEqual(
                 {button.callback_data for row in panel.inline_keyboard for button in row},
-                {"pn:toggle", "pn:doc", "pn:channel", "pn:schedule", "pn:test", "menu:settings", "menu:refresh"},
+                {
+                    "pn:toggle",
+                    "pn:doc",
+                    "pn:channel",
+                    "pn:schedule",
+                    "pn:test",
+                    "pn:publish_now",
+                    "menu:settings",
+                    "menu:refresh",
+                },
             )
 
     def test_render_passport_news_html(self) -> None:
@@ -451,3 +553,109 @@ class PassportDryRunTests(unittest.IsolatedAsyncioTestCase):
         args, kwargs = message.bot.send_message.call_args
         self.assertEqual(args, (123, "<b>#Паспорт Уругвая\n30.11.2026</b>\n\n&lt;отчёт&gt;"))
         self.assertEqual(kwargs["parse_mode"], ParseMode.HTML)
+
+    async def test_publish_now_callback_publishes_to_channel_and_marks_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as storage:
+            config = BotConfig(
+                ADMIN_USER_ID=123,
+                STORAGE_DIR=Path(storage),
+                PASSPORT_NEWS_DOC_ID="doc-1",
+                PASSPORT_NEWS_CHANNEL_ID=-1001234567890,
+                PASSPORT_NEWS_SERVICE_ACCOUNT_JSON='{"type": "service_account"}',
+            )
+            today = date(2026, 11, 30)
+            fake_bot = SimpleNamespace(send_message=AsyncMock())
+            callback_message = MagicMock(spec=bot.Message)
+            callback_message.chat = SimpleNamespace(id=123)
+            callback = SimpleNamespace(
+                data="pn:publish_now",
+                from_user=SimpleNamespace(id=123),
+                message=callback_message,
+                bot=fake_bot,
+                answer=AsyncMock(),
+            )
+            state = AsyncMock()
+            with (
+                patch.object(bot, "cfg", config),
+                patch.object(bot, "datetime") as datetime_mock,
+                patch.object(bot, "send_safe_message", new_callable=AsyncMock) as send_safe,
+                patch.object(
+                    bot, "read_latest_passport_report", return_value=(today, "#Паспорт Уругвая\n\nОтчёт")
+                ),
+            ):
+                datetime_mock.now.return_value.date.return_value = today
+                await bot.cb_passport_news_action(callback, state)
+
+            self.assertTrue((Path(storage) / "passport_news" / today.isoformat()).exists())
+            fake_bot.send_message.assert_awaited_once_with(
+                -1001234567890,
+                "<b>#Паспорт Уругвая\n30.11.2026</b>\n\nОтчёт",
+                parse_mode=ParseMode.HTML,
+                link_preview_options=bot.LinkPreviewOptions(is_disabled=True),
+            )
+            send_safe.assert_awaited_once_with(
+                fake_bot,
+                123,
+                "✅ <b>Паспортные новости опубликованы в канал</b> за 30.11.2026.",
+            )
+
+    async def test_publish_now_callback_handles_telegram_and_read_errors_and_stale_date(self) -> None:
+        with tempfile.TemporaryDirectory() as storage:
+            config = BotConfig(
+                ADMIN_USER_ID=123,
+                STORAGE_DIR=Path(storage),
+                PASSPORT_NEWS_DOC_ID="doc-1",
+                PASSPORT_NEWS_CHANNEL_ID=-1001234567890,
+                PASSPORT_NEWS_SERVICE_ACCOUNT_JSON='{"type": "service_account"}',
+            )
+            today = date(2026, 11, 30)
+            fake_bot = SimpleNamespace(
+                send_message=AsyncMock(side_effect=TelegramBadRequest(method=MagicMock(), message="chat not found"))
+            )
+            callback_message = MagicMock(spec=bot.Message)
+            callback_message.chat = SimpleNamespace(id=123)
+            callback = SimpleNamespace(
+                data="pn:publish_now",
+                from_user=SimpleNamespace(id=123),
+                message=callback_message,
+                bot=fake_bot,
+                answer=AsyncMock(),
+            )
+            state = AsyncMock()
+            with (
+                patch.object(bot, "cfg", config),
+                patch.object(bot, "datetime") as datetime_mock,
+                patch.object(bot, "send_safe_message", new_callable=AsyncMock) as send_safe,
+                patch.object(
+                    bot, "read_latest_passport_report", return_value=(today, "#Паспорт Уругвая\n\nОтчёт")
+                ),
+            ):
+                datetime_mock.now.return_value.date.return_value = today
+                await bot.cb_passport_news_action(callback, state)
+
+            self.assertFalse((Path(storage) / "passport_news" / today.isoformat()).exists())
+            self.assertIn("Не удалось опубликовать паспортные новости", send_safe.await_args.args[2])
+
+            with (
+                patch.object(bot, "cfg", config),
+                patch.object(bot, "datetime") as datetime_mock,
+                patch.object(bot, "send_safe_message", new_callable=AsyncMock) as send_safe,
+                patch.object(
+                    bot, "read_latest_passport_report", side_effect=PassportNewsReadError("no access")
+                ),
+            ):
+                datetime_mock.now.return_value.date.return_value = today
+                await bot.cb_passport_news_action(callback, state)
+            self.assertIn("Не удалось прочитать Google Документ", send_safe.await_args.args[2])
+
+            with (
+                patch.object(bot, "cfg", config),
+                patch.object(bot, "datetime") as datetime_mock,
+                patch.object(bot, "send_safe_message", new_callable=AsyncMock) as send_safe,
+                patch.object(
+                    bot, "read_latest_passport_report", return_value=(date(2026, 11, 29), "Старый отчёт")
+                ),
+            ):
+                datetime_mock.now.return_value.date.return_value = today
+                await bot.cb_passport_news_action(callback, state)
+            self.assertIn("нет готового отчёта за <b>30.11.2026</b>", send_safe.await_args.args[2])

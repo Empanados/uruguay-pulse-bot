@@ -133,6 +133,7 @@ from src.passport_news import (
     PassportNewsReadError,
     format_passport_news_message,
     load_passport_news_settings,
+    mark_passport_news_published,
     parse_passport_doc_id,
     parse_passport_schedule,
     passport_document_title,
@@ -5607,6 +5608,53 @@ async def cb_passport_news_action(callback: CallbackQuery, state: FSMContext) ->
         await _safe_callback_answer(callback, "Проверяю Google Документ…")
         await _preview_passport_news(callback.bot, message.chat.id)
         return
+    if callback.data == "pn:publish_now":
+        drive_authorized = gdrive_mgr.has_authorized_token()
+        if not settings.is_ready(cfg, drive_authorized=drive_authorized) or settings.channel_id is None:
+            await _safe_callback_answer(
+                callback, "Укажите документ, канал и подключите Google Диск через /gdrive.", show_alert=True
+            )
+            return
+        await state.clear()
+        await _safe_callback_answer(callback, "Публикую в канал…")
+        try:
+            report_date, report = await read_latest_passport_report(
+                replace(cfg, PASSPORT_NEWS_DOC_ID=settings.doc_id), gdrive_mgr
+            )
+        except PassportNewsReadError as exc:
+            await send_safe_message(
+                callback.bot, message.chat.id, f"⚠️ <b>Не удалось прочитать Google Документ:</b> {html.escape(str(exc))}"
+            )
+            return
+        today = datetime.now(PASSPORT_TIMEZONE).date()
+        if report_date is None or not report:
+            await send_safe_message(
+                callback.bot, message.chat.id, "⚠️ Google Документ прочитан, но готовый отчёт распознать не удалось."
+            )
+            return
+        if report_date != today:
+            await send_safe_message(
+                callback.bot,
+                message.chat.id,
+                f"ℹ️ В Google Документе нет готового отчёта за <b>{today:%d.%m.%Y}</b> (Монтевидео).",
+            )
+            return
+        try:
+            await _send_passport_news(callback.bot, settings.channel_id, format_passport_news_message(report_date, report))
+        except TelegramAPIError as exc:
+            await send_safe_message(
+                callback.bot,
+                message.chat.id,
+                f"⚠️ <b>Не удалось опубликовать паспортные новости:</b> {html.escape(str(exc))}",
+            )
+            return
+        mark_passport_news_published(cfg, today)
+        await send_safe_message(
+            callback.bot,
+            message.chat.id,
+            f"✅ <b>Паспортные новости опубликованы в канал</b> за {today:%d.%m.%Y}.",
+        )
+        return
 
     prompts = {
         "pn:doc": (
@@ -6285,6 +6333,9 @@ async def main() -> None:
     async def publish_passport_news(channel_id: int, text: str) -> None:
         await _send_passport_news(bot, channel_id, text)
 
+    async def notify_passport_admins(text: str) -> None:
+        await _notify_events_admins(bot, sorted(cfg.get_allowed_user_ids()), text)
+
     try:
         scheduler_task = asyncio.create_task(
             scheduler_loop(
@@ -6308,7 +6359,7 @@ async def main() -> None:
             )
         )
         passport_news_task = asyncio.create_task(
-            passport_news_scheduler_loop(cfg, publish_passport_news, gdrive_mgr)
+            passport_news_scheduler_loop(cfg, publish_passport_news, gdrive_mgr, notify=notify_passport_admins)
         )
         if use_webhook and webhook_base_url:
             for sig in (signal.SIGTERM, signal.SIGINT):

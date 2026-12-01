@@ -31,6 +31,8 @@ from src.gdrive_client import GDriveApiError, GoogleDriveManager, _extract_googl
 
 logger = logging.getLogger(__name__)
 PASSPORT_TIMEZONE = ZoneInfo(DEFAULT_BOT_TIMEZONE)
+PASSPORT_NEWS_RETRY_WINDOW = timedelta(hours=4)
+PASSPORT_NEWS_RETRY_INTERVAL = timedelta(minutes=10)
 _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _DOCX_NAMESPACES = {
     "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
@@ -199,6 +201,12 @@ def update_passport_news_settings(config: BotConfig, **changes) -> PassportNewsS
 
 def _checked_path(config: BotConfig, local_date: date) -> Path:
     return config.STORAGE_DIR / "passport_news" / local_date.isoformat()
+
+
+def mark_passport_news_published(config: BotConfig, local_date: date) -> None:
+    state_path = _checked_path(config, local_date)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.touch(mode=0o600, exist_ok=True)
 
 
 def next_passport_news_run(
@@ -469,6 +477,15 @@ async def read_latest_passport_report(config: BotConfig, drive: GoogleDriveManag
     return latest_passport_report(text)
 
 
+async def _safe_notify(notify: Callable[[str], Awaitable[None]] | None, text: str) -> None:
+    if notify is None:
+        return
+    try:
+        await notify(text)
+    except Exception:
+        logger.exception("Не удалось отправить уведомление о паспортных новостях.")
+
+
 async def run_passport_news_tick(
     config: BotConfig,
     first_date: date,
@@ -478,50 +495,101 @@ async def run_passport_news_tick(
     now: Callable[[], datetime] = lambda: datetime.now(PASSPORT_TIMEZONE),
     drive: GoogleDriveManager | None = None,
     settings_current: Callable[[], bool] = lambda: True,
-) -> None:
+    notify: Callable[[str], Awaitable[None]] | None = None,
+    retry_window: timedelta = PASSPORT_NEWS_RETRY_WINDOW,
+) -> str:
     local = now().astimezone(PASSPORT_TIMEZONE)
     today = local.date()
     elapsed_days = (today - first_date).days
     if elapsed_days < 0 or elapsed_days % 14 or local.time() < run_time:
-        return
+        return "skipped"
 
     state_path = _checked_path(config, today)
     if state_path.exists():
-        return
+        return "skipped"
+
+    scheduled_at = datetime.combine(today, run_time, tzinfo=PASSPORT_TIMEZONE)
+    window_end = min(
+        scheduled_at + retry_window,
+        datetime.combine(today, time(23, 59), tzinfo=PASSPORT_TIMEZONE),
+    )
 
     report_date, report = await read_latest_passport_report(config, drive)
-    if now().astimezone(PASSPORT_TIMEZONE).date() != today or not settings_current():
-        return
+    current_local = now().astimezone(PASSPORT_TIMEZONE)
+    if current_local.date() != today or not settings_current():
+        return "skipped"
 
-    # Claim the slot before sending. A Telegram timeout can leave delivery uncertain.
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        state_path.touch(mode=0o600, exist_ok=False)
-    except FileExistsError:
-        return
-    if report_date != today or not report:
-        return
-    await publish(format_passport_news_message(report_date, report))
+    if report_date == today and report:
+        # Claim the slot before sending. A Telegram timeout can leave delivery uncertain.
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            state_path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            return "skipped"
+        await publish(format_passport_news_message(report_date, report))
+        await _safe_notify(notify, f"✅ <b>Паспортные новости опубликованы</b> за {today:%d.%m.%Y}.")
+        return "published"
+
+    if current_local >= window_end:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            state_path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            return "skipped"
+        await _safe_notify(
+            notify,
+            f"⚠️ <b>Паспортные новости не опубликованы:</b> за {today:%d.%m.%Y} "
+            "отчёт не появился в Google Документе за отведённое время.",
+        )
+        return "missed"
+    return "waiting"
 
 
 async def passport_news_scheduler_loop(
-    config: BotConfig, publish: Callable[[int, str], Awaitable[None]], drive: GoogleDriveManager | None = None
+    config: BotConfig,
+    publish: Callable[[int, str], Awaitable[None]],
+    drive: GoogleDriveManager | None = None,
+    notify: Callable[[str], Awaitable[None]] | None = None,
 ) -> None:
+    last_attempt_at: datetime | None = None
+    error_notified_date: date | None = None
     while True:
+        now_local = datetime.now(PASSPORT_TIMEZONE)
+        today = now_local.date()
         try:
             settings = load_passport_news_settings(config)
             channel_id = settings.channel_id
-            if settings.enabled and settings.is_ready(config) and channel_id is not None:
-                await run_passport_news_tick(
+            should_attempt = (
+                last_attempt_at is None
+                or last_attempt_at.date() != today
+                or (now_local - last_attempt_at) >= PASSPORT_NEWS_RETRY_INTERVAL
+            )
+            if settings.enabled and settings.is_ready(config) and channel_id is not None and should_attempt:
+                tick_kwargs: dict = {
+                    "drive": drive,
+                    "settings_current": lambda: load_passport_news_settings(config) == settings,
+                }
+                if notify is not None:
+                    tick_kwargs["notify"] = notify
+                result = await run_passport_news_tick(
                     replace(config, PASSPORT_NEWS_DOC_ID=settings.doc_id),
                     settings.first_date,
                     settings.run_time,
                     lambda text: publish(channel_id, text),
-                    drive=drive,
-                    settings_current=lambda: load_passport_news_settings(config) == settings,
+                    **tick_kwargs,
                 )
+                if result in ("waiting", "published", "missed"):
+                    last_attempt_at = now_local
         except PassportNewsReadError as exc:
+            last_attempt_at = now_local
             logger.warning("Паспортные новости: %s", exc)
+            if error_notified_date != today:
+                error_notified_date = today
+                await _safe_notify(
+                    notify,
+                    f"⚠️ <b>Паспортные новости:</b> не удалось прочитать Google Документ "
+                    f"({html.escape(str(exc))}). Повторю проверку позже.",
+                )
         except Exception:
             logger.exception("Ошибка при обработке выпуска паспортных новостей.")
         await asyncio.sleep(60)
