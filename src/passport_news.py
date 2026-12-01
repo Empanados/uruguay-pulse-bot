@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from email.message import Message as HeaderMessage
+import html
 from io import BytesIO
 import json
 import logging
@@ -30,6 +31,18 @@ from src.gdrive_client import GDriveApiError, GoogleDriveManager, _extract_googl
 
 logger = logging.getLogger(__name__)
 PASSPORT_TIMEZONE = ZoneInfo(DEFAULT_BOT_TIMEZONE)
+_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_DOCX_NAMESPACES = {
+    "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+}
+_MAX_PUBLIC_EXPORT_BYTES = 2 * 1024 * 1024
+_ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_TIME_HHMM_RE = re.compile(r"[0-9]{2}:[0-9]{2}")
+# Google Docs can attach the hyperlink to "[1]" or to the digit inside its brackets.
+_CITATION_RE = re.compile(
+    r"\[([0-9]+)(?P<closed>\])?\s*\((https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)(?(closed)|\])"
+)
 _DOC_ID = re.compile(r"[A-Za-z0-9_-]+")
 _DOC_URL = re.compile(r"https://docs\.google\.com/document/d/([A-Za-z0-9_-]+)(?:[/?#].*)?")
 _REPORT_HEADER = re.compile(
@@ -64,19 +77,25 @@ class PassportNewsSettings:
     doc_id: str
     channel_id: int | None
 
-    def is_ready(self, config: BotConfig) -> bool:
-        return bool(self.doc_id and (config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON or GoogleDriveManager(config).has_authorized_token()) and self.channel_id)
+    def is_ready(self, config: BotConfig, *, drive_authorized: bool | None = None) -> bool:
+        if not self.doc_id or not self.channel_id:
+            return False
+        if config.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON:
+            return True
+        if drive_authorized is not None:
+            return drive_authorized
+        return GoogleDriveManager(config).has_authorized_token()
 
 
 def _parse_report_date(raw: str) -> date:
-    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw):
+    if not _ISO_DATE_RE.fullmatch(raw):
         raise ValueError("Ожидается дата в формате YYYY-MM-DD.")
     return date.fromisoformat(raw)
 
 
 def parse_passport_schedule(raw: str) -> tuple[date, time]:
     fields = raw.split()
-    if len(fields) != 2 or not re.fullmatch(r"[0-9]{2}:[0-9]{2}", fields[1]):
+    if len(fields) != 2 or not _TIME_HHMM_RE.fullmatch(fields[1]):
         raise ValueError("Ожидается дата и время в формате YYYY-MM-DD HH:MM.")
     return _parse_report_date(fields[0]), time.fromisoformat(fields[1])
 
@@ -223,13 +242,26 @@ def format_passport_news_message(report_date: date, report: str) -> str:
     return f"{title}\n{report_date:%d.%m.%Y}\n\n{body}"
 
 
+def render_passport_news_html(text: str) -> str:
+    heading, separator, body = text.partition("\n\n")
+    parts = [f"<b>{html.escape(heading)}</b>{separator}"]
+    cursor = 0
+    for citation in _CITATION_RE.finditer(body):
+        number, _, url = citation.groups()
+        parts.append(html.escape(body[cursor:citation.start()]))
+        parts.append(f'<a href="{html.escape(url, quote=True)}">[{number}]</a>')
+        cursor = citation.end()
+    parts.append(html.escape(body[cursor:]))
+    return "".join(parts)
+
+
 def _download_passport_doc(doc_ref: str, service_account_json: str, *, title_only: bool = False) -> str:
     try:
         doc_id = parse_passport_doc_id(doc_ref)
     except ValueError as exc:
         raise PassportNewsReadError("Укажите ссылку на Google Документ.") from exc
     if not service_account_json:
-        raise PassportNewsReadError("Укажи Google Doc и сервисный аккаунт в настройках бота.")
+        raise PassportNewsReadError("Укажите Google Документ и сервисный аккаунт в настройках бота.")
 
     try:
         info = json.loads(service_account_json)
@@ -257,14 +289,6 @@ def _download_passport_doc(doc_ref: str, service_account_json: str, *, title_onl
     if title_only:
         return payload.get("title", "")
     return _extract_google_doc_text(payload, include_links=True, include_dates=True)[0]
-
-
-_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-_DOCX_NAMESPACES = {
-    "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
-    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-}
-_MAX_PUBLIC_EXPORT_BYTES = 2 * 1024 * 1024
 
 
 def _passport_docx_text(content: bytes) -> str:
@@ -296,7 +320,7 @@ def _passport_docx_text(content: bytes) -> str:
             date_field = element.find("w:sdtPr/w:date", namespaces)
             if date_field is not None:
                 value = date_field.get(full_date, "")[:10]
-                if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                if _ISO_DATE_RE.fullmatch(value):
                     return value
         text = "".join(extract(child) for child in element)
         if element.tag == link_tag:

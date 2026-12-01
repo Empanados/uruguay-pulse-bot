@@ -53,6 +53,7 @@ from src.bot_views import (
     _format_chat_list_entry_line,
     _format_digest_status_short as _views_format_digest_status_short,
     _format_events_status_short as _views_format_events_status_short,
+    _format_passport_status_short as _views_format_passport_status_short,
     _format_last_general_sync_line,
     _format_remove_prompt,
     _is_channel_entry,
@@ -74,6 +75,7 @@ from src.bot_views import (
     build_events_sources_view,
     build_gdrive_guide_view as _views_build_gdrive_guide_view,
     build_gdrive_panel_view as _views_build_gdrive_panel_view,
+    build_passport_news_panel_view as _views_build_passport_news_panel_view,
     build_chat_added_keyboard,
     build_main_menu_keyboard,
     build_remove_keyboard,
@@ -131,13 +133,13 @@ from src.passport_news import (
     PassportNewsReadError,
     format_passport_news_message,
     load_passport_news_settings,
-    next_passport_news_run,
     parse_passport_doc_id,
     parse_passport_schedule,
     passport_document_title,
     PassportNewsSettings,
     passport_news_scheduler_loop,
     read_latest_passport_report,
+    render_passport_news_html,
     update_passport_news_settings,
 )
 from src.public_web import register_public_routes, start_public_web_server
@@ -663,6 +665,16 @@ def _format_events_status_short(
     return _views_format_events_status_short(ecfg, dcfg, bot_cfg or cfg)
 
 
+def _format_passport_status_short(
+    settings: PassportNewsSettings,
+    bot_cfg: Optional[BotConfig] = None,
+    *,
+    drive_authorized: Optional[bool] = None,
+) -> str:
+    resolved_auth = gdrive_mgr.has_authorized_token() if drive_authorized is None else drive_authorized
+    return _views_format_passport_status_short(settings, bot_cfg or cfg, drive_authorized=resolved_auth)
+
+
 def build_main_menu_text(
     chats: List[Dict],
     mgr: TelethonManager,
@@ -703,7 +715,7 @@ def build_main_menu_text(
     events_cfg = active_events.load()
     events_line = f"🎭 <b>Афиша:</b> {_format_events_status_short(events_cfg, digest_cfg)}"
     passport_settings = load_passport_news_settings(cfg)
-    passport_status = "🟢 включены" if passport_settings.enabled and passport_settings.is_ready(cfg) else "⚪ выключены"
+    passport_status = _format_passport_status_short(passport_settings, drive_authorized=gd_status.authorized)
     last_sync_line = f"🕒 <b>Последняя общая синхронизация:</b> {_format_last_general_sync_line(chats, sched_cfg)}"
 
     lines = [
@@ -758,13 +770,18 @@ def build_settings_view(
     digest_cfg = active_digest.load()
     digest_line = _format_digest_status_short(digest_cfg)
     events_line = _format_events_status_short(active_events.load(), digest_cfg)
+    passport_line = _format_passport_status_short(
+        load_passport_news_settings(cfg),
+        drive_authorized=gd_status.authorized,
+    )
     text = (
         "⚙️ <b>Настройки бота</b>\n\n"
         f"• 🔑 Telegram-аккаунт: {tg_status}\n"
         f"• ☁️ Google Диск: {gd_line}\n"
         f"• ⏰ Автовыгрузка: {sched_line}\n"
         f"• 📰 Дайджест в канал: {digest_line}\n"
-        f"• 🎭 Афиша мероприятий: {events_line}\n\n"
+        f"• 🎭 Афиша мероприятий: {events_line}\n"
+        f"• 🛂 Паспортные новости: {passport_line}\n\n"
         "Выберите раздел:"
     )
     kb = InlineKeyboardMarkup(
@@ -3333,18 +3350,7 @@ async def cmd_events(message: Message, state: FSMContext) -> None:
 
 
 async def _send_passport_news(bot: Bot, chat_id: int, text: str) -> None:
-    heading, separator, body = text.partition("\n\n")
-    parts = [f"<b>{html.escape(heading)}</b>{separator}"]
-    cursor = 0
-    # Google Docs can attach the hyperlink to "[1]" or to the digit inside its brackets.
-    citation_pattern = r"\[([0-9]+)(?P<closed>\])?\s*\((https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)(?(closed)|\])"
-    for citation in re.finditer(citation_pattern, body):
-        number, _, url = citation.groups()
-        parts.append(html.escape(body[cursor:citation.start()]))
-        parts.append(f'<a href="{html.escape(url, quote=True)}">[{number}]</a>')
-        cursor = citation.end()
-    parts.append(html.escape(body[cursor:]))
-    formatted = "".join(parts)
+    formatted = render_passport_news_html(text)
     for part in _split_text_for_telegram(formatted, html_safe=True):
         if part.strip():
             await bot.send_message(
@@ -3356,44 +3362,13 @@ async def _send_passport_news(bot: Bot, chat_id: int, text: str) -> None:
 
 
 def build_passport_news_panel(settings: PassportNewsSettings | None = None, title: str = "") -> tuple[str, InlineKeyboardMarkup]:
-    settings = settings or load_passport_news_settings(cfg)
-    ready = settings.is_ready(cfg)
-    status = ("включена" if ready else "ожидает настройки") if settings.enabled else "выключена"
-    doc = (
-        f'<a href="https://docs.google.com/document/d/{settings.doc_id}/edit">{html.escape(title or settings.doc_id)}</a>'
-        if settings.doc_id else "укажите ссылку или ID"
+    resolved_settings = settings or load_passport_news_settings(cfg)
+    return _views_build_passport_news_panel_view(
+        resolved_settings,
+        bot_cfg=cfg,
+        drive_authorized=gdrive_mgr.has_authorized_token(),
+        doc_title=title,
     )
-    account = "ключ настроен" if cfg.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON else ("подключён через /gdrive" if gdrive_mgr.has_authorized_token() else "подключите через /gdrive")
-    channel = f"<code>{settings.channel_id}</code>" if settings.channel_id else "укажите канал"
-    lines = [
-        "🛂 <b>Паспортные новости</b>",
-        "",
-        f"Автопубликация: {status}",
-        f"Документ: {doc}",
-        f"Google Диск: {account}",
-        f"Канал: {channel}",
-        f"Расписание: раз в 14 дней в {settings.run_time:%H:%M} по Монтевидео",
-        f"Начало цикла: {settings.first_date:%d.%m.%Y}",
-    ]
-    if settings.enabled and ready:
-        upcoming = next_passport_news_run(cfg, settings, datetime.now(PASSPORT_TIMEZONE))
-        lines.append(f"Ближайшая проверка: {upcoming:%d.%m.%Y %H:%M}")
-    buttons = [
-        [InlineKeyboardButton(
-            text="Выключить автопубликацию" if settings.enabled else "Включить автопубликацию",
-            callback_data="pn:toggle",
-        )],
-        [
-            InlineKeyboardButton(text="Документ", callback_data="pn:doc"),
-            InlineKeyboardButton(text="Канал", callback_data="pn:channel"),
-        ],
-        [
-            InlineKeyboardButton(text="Расписание", callback_data="pn:schedule"),
-            InlineKeyboardButton(text="Тест в личку", callback_data="pn:test"),
-        ],
-        [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="menu:refresh")],
-    ]
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 async def _show_passport_news_panel(
@@ -3429,14 +3404,20 @@ async def _preview_passport_news(bot: Bot, chat_id: int) -> None:
             replace(cfg, PASSPORT_NEWS_DOC_ID=settings.doc_id), gdrive_mgr
         )
     except PassportNewsReadError as exc:
-        await send_safe_message(bot, chat_id, html.escape(str(exc)))
+        await send_safe_message(
+            bot, chat_id, f"⚠️ <b>Не удалось прочитать Google Документ:</b> {html.escape(str(exc))}"
+        )
         return
     today = datetime.now(PASSPORT_TIMEZONE).date()
     if report_date is None:
-        await send_safe_message(bot, chat_id, "Google Doc прочитан, но дату выпуска под заголовком распознать не удалось.")
+        await send_safe_message(
+            bot, chat_id, "⚠️ Google Документ прочитан, но дату выпуска под заголовком распознать не удалось."
+        )
         return
     if report_date != today or not report:
-        await send_safe_message(bot, chat_id, f"В Google Doc нет готового отчёта за {today:%d.%m.%Y} (Монтевидео).")
+        await send_safe_message(
+            bot, chat_id, f"ℹ️ В Google Документе нет готового отчёта за <b>{today:%d.%m.%Y}</b> (Монтевидео)."
+        )
         return
     await _send_passport_news(bot, chat_id, format_passport_news_message(report_date, report))
 
@@ -5607,15 +5588,19 @@ async def cb_passport_news_action(callback: CallbackQuery, state: FSMContext) ->
         return
     settings = load_passport_news_settings(cfg)
     if callback.data == "pn:toggle":
-        if not settings.enabled and not settings.is_ready(cfg):
+        drive_authorized = gdrive_mgr.has_authorized_token()
+        if not settings.enabled and not settings.is_ready(cfg, drive_authorized=drive_authorized):
             await _safe_callback_answer(
                 callback, "Укажите документ, канал и подключите Google Диск через /gdrive.", show_alert=True
             )
             return
         await state.clear()
-        update_passport_news_settings(cfg, enabled=not settings.enabled)
+        new_enabled = not settings.enabled
+        update_passport_news_settings(cfg, enabled=new_enabled)
         await _show_passport_news_panel(callback.bot, message.chat.id, edit_target=message)
-        await _safe_callback_answer(callback)
+        await _safe_callback_answer(
+            callback, "Автопубликация включена" if new_enabled else "Автопубликация выключена"
+        )
         return
     if callback.data == "pn:test":
         await state.clear()
@@ -5624,17 +5609,22 @@ async def cb_passport_news_action(callback: CallbackQuery, state: FSMContext) ->
         return
 
     prompts = {
-        "pn:doc": (BotStates.waiting_passport_doc, "Пришлите ссылку на Google Документ или его ID."),
+        "pn:doc": (
+            BotStates.waiting_passport_doc,
+            "📄 <b>Google Документ для паспортных новостей</b>\n\nПришлите ссылку на Google Документ или его ID.",
+        ),
         "pn:schedule": (
             BotStates.waiting_passport_schedule,
+            "🗓 <b>Расписание паспортных новостей</b>\n\n"
             "Укажите дату начала 14-дневного цикла и время по Монтевидео в формате "
-            f"<code>YYYY-MM-DD HH:MM</code>.\nТекущее значение "
-            f"<code>{settings.first_date:%Y-%m-%d} {settings.run_time:%H:%M}</code>.",
+            "<code>YYYY-MM-DD HH:MM</code>.\n"
+            f"Текущее значение: <code>{settings.first_date:%Y-%m-%d} {settings.run_time:%H:%M}</code>.",
         ),
         "pn:channel": (
             BotStates.waiting_passport_channel,
-            "Перешлите пост из канала или пришлите его @username либо числовой ID. "
-            "Боту нужно право публиковать сообщения.",
+            "📢 <b>Канал для паспортных новостей</b>\n\n"
+            "Перешлите пост из канала или пришлите его <code>@username</code> либо числовой ID (<code>-100...</code>).\n"
+            "<i>Боту нужно право публиковать сообщения.</i>",
         ),
     }
     selection = prompts.get(callback.data)

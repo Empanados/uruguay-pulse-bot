@@ -21,6 +21,11 @@ from src.events_store import (
     WEEKDAY_SHORT_RU,
 )
 from src.gdrive_client import GDriveLiveSyncResult, GDriveStatus, GDriveUploadResult
+from src.passport_news import (
+    PASSPORT_TIMEZONE,
+    PassportNewsSettings,
+    next_passport_news_run,
+)
 from src.scheduler import (
     FIXED_TIME_PRESETS,
     INTERVAL_PRESETS_HOURS,
@@ -118,6 +123,19 @@ def _format_events_status_short(
     if norm.weekend_enabled:
         return f"🟢 вых. {wknd_short} {norm.weekend_run_time}"
     return "⏸ выключена"
+
+
+def _format_passport_status_short(
+    settings: PassportNewsSettings,
+    bot_cfg: BotConfig,
+    *,
+    drive_authorized: bool,
+) -> str:
+    if not settings.enabled:
+        return "⏸ выключены"
+    if not settings.is_ready(bot_cfg, drive_authorized=drive_authorized):
+        return "🟡 ожидают настройки"
+    return f"🟢 раз в 14 дн. в {settings.run_time:%H:%M}"
 
 
 def _is_channel_entry(entry: Dict[str, Any]) -> bool:
@@ -1595,3 +1613,77 @@ def build_events_sources_view(events_cfg: EventsSettings) -> tuple[str, InlineKe
     rows.append([InlineKeyboardButton(text="☑️ Включить все", callback_data="ev:srcs_all")])
     rows.append([InlineKeyboardButton(text="⬅️ К афише", callback_data="menu:events")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_passport_news_panel_view(
+    settings: PassportNewsSettings,
+    *,
+    bot_cfg: BotConfig,
+    drive_authorized: bool,
+    doc_title: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Строит панель управления паспортными новостями (/passport_news)."""
+    ready = settings.is_ready(bot_cfg, drive_authorized=drive_authorized)
+    if not settings.enabled:
+        status_line = "⏸ <b>Выключены</b>"
+    elif ready:
+        status_line = "🟢 <b>Активны</b>"
+    else:
+        status_line = "🟡 <b>Ожидают настройки</b>"
+
+    if settings.doc_id:
+        doc_label = html.escape(doc_title or settings.doc_id)
+        doc_line = (
+            f'📄 <a href="https://docs.google.com/document/d/{html.escape(settings.doc_id, quote=True)}/edit">'
+            f"{doc_label}</a>"
+        )
+    else:
+        doc_line = "🟡 <i>не указан</i>"
+
+    if bot_cfg.PASSPORT_NEWS_SERVICE_ACCOUNT_JSON:
+        drive_line = "🟢 ключ сервисного аккаунта"
+    elif drive_authorized:
+        drive_line = "🟢 подключён (/gdrive)"
+    else:
+        drive_line = "🟡 <i>не подключён (/gdrive)</i>"
+
+    channel_line = f"📢 <code>{settings.channel_id}</code>" if settings.channel_id else "🟡 <i>не указан</i>"
+    schedule_line = (
+        f"<b>раз в 14 дней в {settings.run_time:%H:%M}</b> "
+        f"(начало цикла: <b>{settings.first_date:%d.%m.%Y}</b>)"
+    )
+
+    lines = [
+        "🛂 <b>Паспортные новости</b>",
+        "",
+        f"• Статус: {status_line} (<code>{html.escape(PASSPORT_TIMEZONE.key)}</code>)",
+        f"• Документ: {doc_line}",
+        f"• Google Диск: {drive_line}",
+        f"• Канал: {channel_line}",
+        f"• Расписание: {schedule_line}",
+    ]
+    if settings.enabled and ready:
+        upcoming = next_passport_news_run(bot_cfg, settings, datetime.now(PASSPORT_TIMEZONE))
+        lines.append(f"  └ ближайшая проверка: <b>{upcoming:%d.%m.%Y %H:%M}</b>")
+
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text="⏸ Выключить автопубликацию" if settings.enabled else "▶️ Включить автопубликацию",
+                callback_data="pn:toggle",
+            )
+        ],
+        [
+            InlineKeyboardButton(text="📄 Документ", callback_data="pn:doc"),
+            InlineKeyboardButton(text="📢 Канал", callback_data="pn:channel"),
+        ],
+        [
+            InlineKeyboardButton(text="🗓 Расписание", callback_data="pn:schedule"),
+            InlineKeyboardButton(text="🧪 Тест в личку", callback_data="pn:test"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+            InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+        ],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)

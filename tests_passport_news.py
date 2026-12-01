@@ -10,10 +10,12 @@ from zipfile import ZipFile
 from aiogram.enums import ChatType, ParseMode
 
 import bot
+from src.bot_views import _format_passport_status_short, build_passport_news_panel_view
 from src.config import BotConfig
-from src.gdrive_client import GDriveApiError, _extract_google_doc_text
+from src.gdrive_client import GDriveApiError, GDriveStatus, _extract_google_doc_text
 from src.passport_news import (
     PassportNewsReadError,
+    PassportNewsSettings,
     _download_passport_doc,
     latest_passport_report,
     load_passport_news_settings,
@@ -21,6 +23,7 @@ from src.passport_news import (
     passport_document_title,
     passport_news_scheduler_loop,
     read_latest_passport_report,
+    render_passport_news_html,
     run_passport_news_tick,
     update_passport_news_settings,
 )
@@ -235,10 +238,71 @@ class PassportPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("menu:passport_news", {button.callback_data for row in keyboard.inline_keyboard for button in row})
             text, panel = bot.build_passport_news_panel()
             self.assertIn("/gdrive", text)
-            self.assertIn("12:00 по Монтевидео", text)
+            self.assertIn("America/Montevideo", text)
+            self.assertIn("раз в 14 дней в 12:00", text)
             self.assertEqual(
                 {button.callback_data for row in panel.inline_keyboard for button in row},
-                {"pn:toggle", "pn:doc", "pn:channel", "pn:schedule", "pn:test", "menu:refresh"},
+                {"pn:toggle", "pn:doc", "pn:channel", "pn:schedule", "pn:test", "menu:settings", "menu:refresh"},
+            )
+
+    def test_render_passport_news_html(self) -> None:
+        raw = "#Паспорт & <тест>\n30.11.2026\n\nТекст <тег> [1](https://example.org/?a=1&b=2) и [17](https://example.org/2)."
+        rendered = render_passport_news_html(raw)
+        self.assertEqual(
+            rendered,
+            "<b>#Паспорт &amp; &lt;тест&gt;\n30.11.2026</b>\n\n"
+            'Текст &lt;тег&gt; <a href="https://example.org/?a=1&amp;b=2">[1]</a> '
+            'и <a href="https://example.org/2">[17]</a>.',
+        )
+
+    def test_status_short_and_panel_view_states(self) -> None:
+        with tempfile.TemporaryDirectory() as storage:
+            config = BotConfig(STORAGE_DIR=Path(storage))
+            disabled = PassportNewsSettings(False, date(2026, 11, 30), time(12, 0), "", None)
+            self.assertEqual(_format_passport_status_short(disabled, config, drive_authorized=False), "⏸ выключены")
+
+            awaiting = PassportNewsSettings(True, date(2026, 11, 30), time(12, 0), "doc-1", None)
+            self.assertEqual(
+                _format_passport_status_short(awaiting, config, drive_authorized=False),
+                "🟡 ожидают настройки",
+            )
+            awaiting_text, _ = build_passport_news_panel_view(awaiting, bot_cfg=config, drive_authorized=False)
+            self.assertIn("🟡 <b>Ожидают настройки</b>", awaiting_text)
+            self.assertIn("🟡 <i>не подключён (/gdrive)</i>", awaiting_text)
+
+            active = PassportNewsSettings(True, date(2026, 11, 30), time(12, 0), "doc-1", -1001234567890)
+            self.assertEqual(
+                _format_passport_status_short(active, config, drive_authorized=True),
+                "🟢 раз в 14 дн. в 12:00",
+            )
+            active_text, active_kb = build_passport_news_panel_view(
+                active, bot_cfg=config, drive_authorized=True, doc_title="Отчёты <2026>"
+            )
+            self.assertIn("🟢 <b>Активны</b>", active_text)
+            self.assertIn("Отчёты &lt;2026&gt;", active_text)
+            self.assertIn("ближайшая проверка:", active_text)
+            self.assertEqual(active_kb.inline_keyboard[0][0].text, "⏸ Выключить автопубликацию")
+
+    def test_main_menu_and_settings_view_show_passport_status(self) -> None:
+        with tempfile.TemporaryDirectory() as storage:
+            storage_dir = Path(storage)
+            config = BotConfig(STORAGE_DIR=storage_dir, PASSPORT_NEWS_DOC_ID="doc-1", PASSPORT_NEWS_CHANNEL_ID=-1001234567890)
+            update_passport_news_settings(config, enabled=True)
+            fake_mgr = MagicMock()
+            fake_mgr.has_credentials.return_value = True
+            fake_mgr.has_saved_session.return_value = True
+            fake_gdrive = MagicMock()
+            fake_gdrive.get_cached_status.return_value = GDriveStatus(
+                configured=True, authorized=True, root_folder_name="TG"
+            )
+            with patch.object(bot, "cfg", config):
+                menu_text = bot.build_main_menu_text([], fake_mgr, gdrive=fake_gdrive)
+                settings_text, settings_kb = bot.build_settings_view(fake_mgr, gdrive=fake_gdrive)
+            self.assertIn("🛂 <b>Паспортные новости:</b> 🟢 раз в 14 дн. в 12:00", menu_text)
+            self.assertIn("• 🛂 Паспортные новости: 🟢 раз в 14 дн. в 12:00", settings_text)
+            self.assertIn(
+                "menu:passport_news",
+                {button.callback_data for row in settings_kb.inline_keyboard for button in row},
             )
 
     async def test_schedule_input_persists_without_overriding_environment_channel(self) -> None:
