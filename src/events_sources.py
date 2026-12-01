@@ -35,6 +35,9 @@ class SourceFetchResult:
     error: Optional[str] = None
     warnings: List[str] = field(default_factory=list)
     latency_ms: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    model_used: str = ""
 
 
 @dataclass
@@ -47,6 +50,8 @@ class AggregatedFetchResult:
     holidays_ok: bool = False
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
 
     @property
     def any_source_ok(self) -> bool:
@@ -168,4 +173,6 @@ class EventSourceRegistry:
             holidays_ok=holidays_ok,
             warnings=warnings,
             errors=errors,
+            input_tokens=sum(result.input_tokens for result in source_results),
+            output_tokens=sum(result.output_tokens for result in source_results),
         )

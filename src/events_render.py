@@ -5,6 +5,8 @@ import re
 from typing import Any, Dict, List, Sequence, Set, Tuple
 import urllib.parse
 
+from src.events_store import WEEKDAY_SHORT_RU
+
 TELEGRAM_MAX_EVENTS_POST_LEN = 3950
 MAX_SUB_LINKS_PER_CARD = 5
 
@@ -14,6 +16,7 @@ EVENT_TOPICS: Tuple[Tuple[str, str, str], ...] = (
     ("cinema_art", "🎬", "Кино и выставки"),
     ("city_festivals", "🚶", "Городские прогулки и фестивали"),
     ("sports", "⚽", "Спорт"),
+    ("community", "🤝", "Мероприятия комьюнити"),
 )
 _TOPIC_ORDER = tuple(k for k, _, _ in EVENT_TOPICS)
 _TOPIC_META: Dict[str, Tuple[str, str]] = {k: (emoji, title) for k, emoji, title in EVENT_TOPICS}
@@ -63,6 +66,11 @@ _RU_MONTHS_GENITIVE = {
     11: "ноября",
     12: "декабря",
 }
+_DATE_WITH_TIME_RE = re.compile(
+    rf"(?:\b\d{{1,2}}\s+(?:{'|'.join(_RU_MONTHS_SHORT.values())})\b"
+    r"|\b\d{1,2}[./]\d{1,2}\b|\b\d{4}-\d{2}-\d{2}\b).*\b\d{1,2}:\d{2}\b",
+    re.IGNORECASE,
+)
 
 _GENERIC_VENUES = frozenset(
     {
@@ -152,6 +160,31 @@ def _format_day_short(dt: datetime) -> str:
     return f"{dt.day} {mon}"
 
 
+def _format_community_date(
+    start: datetime, matched_pairs: Sequence[Tuple[str, Any]], is_multiday: bool
+) -> str:
+    first_day = f"{WEEKDAY_SHORT_RU[start.weekday()]} {_format_day_short(start)}"
+    if is_multiday:
+        end = max(
+            (
+                dt for _, ev in matched_pairs
+                for dt in (getattr(ev, "start_local", None), getattr(ev, "end_local", None))
+                if isinstance(dt, datetime)
+            ),
+            default=start,
+        )
+        if end.date() > start.date():
+            last_day = f"{WEEKDAY_SHORT_RU[end.weekday()]} {_format_day_short(end)}"
+            first_day += f" – {last_day}"
+    return f"{first_day}, {start:%H:%M}"
+
+
+def _ordered_section_keys(buckets: Dict[str, List[VerifiedEventCard]]) -> List[str]:
+    trailing = ("multi", "community")
+    keys = sorted(key for key, cards in buckets.items() if cards and key not in trailing)
+    return keys + [key for key in trailing if buckets.get(key)]
+
+
 def _resolve_day_key(
     *,
     is_multiday_flag: bool,
@@ -159,6 +192,7 @@ def _resolve_day_key(
     sort_dt: datetime,
     win_start: Any,
     win_end: Any,
+    is_community: bool = False,
 ) -> Tuple[str, bool]:
     start_dates: Set[date] = set()
     spans_multiple_days = False
@@ -170,7 +204,10 @@ def _resolve_day_key(
             if isinstance(e_dt, datetime) and e_dt.date() > s_dt.date():
                 spans_multiple_days = True
 
-    if is_multiday_flag and (len(start_dates) >= 2 or spans_multiple_days):
+    is_multiday = is_multiday_flag and (len(start_dates) >= 2 or spans_multiple_days)
+    if is_community:
+        return "community", is_multiday
+    if is_multiday:
         return "multi", True
 
     target_date = sort_dt.date() if sort_dt != datetime.min else (
@@ -189,7 +226,7 @@ def verify_events_items(
 ) -> Tuple[Dict[str, List[VerifiedEventCard]], int]:
     """
     Жёстко верифицирует карточки афиши по batch.index_map и группирует по дням недели:
-    - Ключи результата: 'YYYY-MM-DD' в хронологическом порядке, затем 'multi' (если есть).
+    - Ключи результата: 'YYYY-MM-DD' по порядку, затем 'multi' и 'community'.
     - Отбрасывает пункты без валидных event_ids (возвращает dropped_count).
     - Очищает утекшие теги [E1] и markdown **.
     - Подставляет проверенные URL (primary_link и sub_links) и price_info (если price_label пуст).
@@ -202,7 +239,7 @@ def verify_events_items(
     buckets: Dict[str, List[VerifiedEventCard]] = {}
     dropped_count = 0
     seen_id_sets: Set[frozenset] = set()
-    seen_titles: Set[str] = set()
+    seen_titles: Set[Tuple[str, ...]] = set()
 
     for item in raw_items or ():
         if not isinstance(item, dict):
@@ -235,6 +272,24 @@ def verify_events_items(
             dropped_count += 1
             continue
 
+        community_pairs = [
+            (eid, ev) for eid, ev in matched_pairs if getattr(ev, "source", None) == "community"
+        ]
+        is_community = bool(community_pairs) and (
+            topic == "community" or len(community_pairs) == len(matched_pairs)
+        )
+        if is_community:
+            topic = "community"
+        elif topic == "community":
+            topic = "city_festivals"
+        primary_pairs = community_pairs if is_community else matched_pairs
+        start_dts = [
+            ev.start_local
+            for _, ev in primary_pairs
+            if isinstance(getattr(ev, "start_local", None), datetime)
+        ]
+        sort_dt = min(start_dts) if start_dts else datetime.min
+
         title = _clean_text(item.get("title"))
         if not title:
             dropped_count += 1
@@ -253,16 +308,16 @@ def verify_events_items(
 
         ids_key = frozenset(eid for eid, _ in matched_pairs)
         norm_title = re.sub(r"\s+", " ", title.lower()).strip()
-        if ids_key in seen_id_sets or (norm_title and norm_title in seen_titles):
+        title_key = ("community", norm_title, sort_dt.isoformat()) if is_community else (norm_title,)
+        if ids_key in seen_id_sets or title_key in seen_titles:
             continue
         seen_id_sets.add(ids_key)
-        if norm_title:
-            seen_titles.add(norm_title)
+        seen_titles.add(title_key)
 
-        first_ev = matched_pairs[0][1]
+        first_ev = primary_pairs[0][1]
         primary_url = _event_primary_url(first_ev)
         if not primary_url:
-            for _, ev in matched_pairs[1:]:
+            for _, ev in primary_pairs[1:]:
                 cand = _event_primary_url(ev)
                 if cand:
                     primary_url = cand
@@ -282,20 +337,16 @@ def verify_events_items(
                 break
         sub_links = distinct_sub_links if len(distinct_sub_links) >= 2 else []
 
-        start_dts = [
-            ev.start_local
-            for _, ev in matched_pairs
-            if isinstance(getattr(ev, "start_local", None), datetime)
-        ]
-        sort_dt = min(start_dts) if start_dts else datetime.min
-
         day_key, is_multiday = _resolve_day_key(
             is_multiday_flag=bool(item.get("is_multiday")),
             matched_pairs=matched_pairs,
             sort_dt=sort_dt,
             win_start=win_start,
             win_end=win_end,
+            is_community=is_community,
         )
+        if is_community and sort_dt != datetime.min:
+            time_label = _format_community_date(sort_dt, matched_pairs, is_multiday)
 
         buckets.setdefault(day_key, []).append(
             VerifiedEventCard(
@@ -313,12 +364,8 @@ def verify_events_items(
             )
         )
 
-    day_keys = sorted(k for k in buckets if k != "multi")
-    if "multi" in buckets:
-        day_keys.append("multi")
-
     ordered_by_day: Dict[str, List[VerifiedEventCard]] = {}
-    for k in day_keys:
+    for k in _ordered_section_keys(buckets):
         cards = buckets[k]
         cards.sort(key=lambda c: (c.sort_dt, c.title.lower()))
         ordered_by_day[k] = cards
@@ -389,7 +436,7 @@ def format_holiday_banner_html(holidays: Sequence[Any]) -> str:
     return f"🇺🇾 <i>На этой неделе: {'; '.join(entries)}.</i>"
 
 
-def _render_card_html(card: VerifiedEventCard) -> str:
+def _render_card_html(card: VerifiedEventCard, section_key: str = "") -> str:
     topic_emoji = _TOPIC_META.get(card.topic, ("🎭", ""))[0]
     title_esc = html.escape(card.title)
     if card.primary_url:
@@ -402,7 +449,8 @@ def _render_card_html(card: VerifiedEventCard) -> str:
     meta_parts: List[str] = []
     time_esc = html.escape(card.date_label)
     if time_esc:
-        time_icon = "🗓" if card.is_multiday else "🕒"
+        has_date = card.is_multiday or section_key == "community" or _DATE_WITH_TIME_RE.search(card.date_label)
+        time_icon = "🗓" if has_date else "🕒"
         meta_parts.append(f"{time_icon} {time_esc}")
 
     price_esc = html.escape(card.price_label)
@@ -463,24 +511,17 @@ def render_events_messages(
 ) -> List[str]:
     """
     Собирает готовые Telegram HTML-сообщения с афишей, сгруппированной по дням недели
-    (и блоком 'Идёт несколько дней' внизу).
+    с отдельными блоками многодневных событий и мероприятий комьюнити.
     Строго соблюдает лимит max_len, не разрывает карточки и при необходимости
     равномерно урезает длинные секции под max_messages.
     """
-    date_keys = sorted(
-        k for k, cards in (verified_by_day or {}).items() if cards and k != "multi"
-    )
-    ordered_keys = list(date_keys)
-    if (verified_by_day or {}).get("multi"):
-        ordered_keys.append("multi")
-
     active_sections: List[Tuple[str, str, List[str]]] = []
-    for sec_key in ordered_keys:
+    for sec_key in _ordered_section_keys(verified_by_day or {}):
         cards = verified_by_day.get(sec_key) or []
         if not cards:
             continue
         sec_hdr = _format_section_header(sec_key)
-        rendered_cards = [_render_card_html(c) for c in cards]
+        rendered_cards = [_render_card_html(c, sec_key) for c in cards]
         active_sections.append((sec_key, sec_hdr, rendered_cards))
 
     if not active_sections:

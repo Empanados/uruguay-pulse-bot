@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_BOT_TIMEZONE = "America/Montevideo"
+DEFAULT_COMMUNITY_EVENTS_LOOKBACK_DAYS = 7
 DEFAULT_PASSPORT_NEWS_FIRST_DATE = "2026-11-30"
 DEFAULT_PASSPORT_NEWS_RUN_TIME = "12:00"
 DEFAULT_GDRIVE_SCOPES = "https://www.googleapis.com/auth/drive.file"
@@ -235,6 +236,7 @@ class BotConfig:
     )
     DIGEST_DEFAULT_HOURS: int = 8
     DIGEST_RETENTION_HOURS: int = 48
+    COMMUNITY_EVENTS_LOOKBACK_DAYS: int = DEFAULT_COMMUNITY_EVENTS_LOOKBACK_DAYS
 
     GOOGLE_CLIENT_ID: str = ""
     GOOGLE_CLIENT_SECRET: str = field(default="", repr=False)
@@ -483,6 +485,16 @@ class BotConfig:
             DIGEST_FALLBACK_MODELS=fallback_models,
             DIGEST_DEFAULT_HOURS=max(1, _parse_int(os.getenv("DIGEST_DEFAULT_HOURS", ""), 8)),
             DIGEST_RETENTION_HOURS=max(8, _parse_int(os.getenv("DIGEST_RETENTION_HOURS", ""), 48)),
+            COMMUNITY_EVENTS_LOOKBACK_DAYS=max(
+                1,
+                min(
+                    DEFAULT_COMMUNITY_EVENTS_LOOKBACK_DAYS,
+                    _parse_int(
+                        os.getenv("COMMUNITY_EVENTS_LOOKBACK_DAYS", ""),
+                        DEFAULT_COMMUNITY_EVENTS_LOOKBACK_DAYS,
+                    ),
+                ),
+            ),
             GOOGLE_CLIENT_ID=os.getenv("GOOGLE_CLIENT_ID", "").strip(),
             GOOGLE_CLIENT_SECRET=os.getenv("GOOGLE_CLIENT_SECRET", "").strip(),
             GOOGLE_DRIVE_SCOPES=os.getenv("GOOGLE_DRIVE_SCOPES", DEFAULT_GDRIVE_SCOPES).strip()

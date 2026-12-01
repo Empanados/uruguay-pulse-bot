@@ -369,6 +369,9 @@ def serialize_message(
         "link": msg_link,
         "text": text,
     }
+    sender_username = getattr(getattr(message, "sender", None), "username", None)
+    if isinstance(sender_username, str) and (sender_username := sender_username.strip().lstrip("@")):
+        payload["from_username"] = sender_username
     if has_rich_entities:
         payload["text_entities"] = text_entities
     if topic_id is not None:

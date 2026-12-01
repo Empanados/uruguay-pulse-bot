@@ -21,7 +21,8 @@ _HOLIDAY_LINE_RE = re.compile(
     r"^(.+?):\s*(\d{1,2})\s+de\s+([a-záéíóúñ]+)\s*$",
     re.IGNORECASE,
 )
-_ALNUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_UNICODE_ALNUM_TOKEN_RE = re.compile(r"[^\W_]+")
+_EXPLICIT_START_TIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}")
 
 _SPANISH_MONTHS: Dict[str, int] = {
     "enero": 1,
@@ -148,7 +149,7 @@ def _strip_accents_lower(text: str) -> str:
 
 def _norm_tokens(text: str) -> str:
     cleaned = _strip_accents_lower(text.replace("\xa0", " "))
-    return " ".join(_ALNUM_TOKEN_RE.findall(cleaned))
+    return " ".join(_UNICODE_ALNUM_TOKEN_RE.findall(cleaned))
 
 
 def _sanitize_text(text: str, *, fix_glued_venue: bool = False) -> str:
@@ -341,7 +342,7 @@ def _is_utc_midnight(iso_str: Optional[str]) -> bool:
     return bool(iso_str and iso_str.strip().upper().endswith("T00:00:00Z"))
 
 
-def _resolve_event_datetimes(ev: RawEvent, tz: ZoneInfo) -> Optional[Tuple[datetime, datetime]]:
+def _resolve_event_datetimes(ev: RawEvent, tz: ZoneInfo) -> Optional[Tuple[datetime, datetime, bool]]:
     start_iso = (ev.start_iso or "").strip() or None
     end_iso = (ev.end_iso or "").strip() or None
 
@@ -360,25 +361,27 @@ def _resolve_event_datetimes(ev: RawEvent, tz: ZoneInfo) -> Optional[Tuple[datet
                         end_local = datetime(e_utc.year, e_utc.month, e_utc.day, 23, 59, 59, tzinfo=tz)
                         if end_local < start_local:
                             end_local = start_local
-                        return start_local, end_local
-                return start_local, start_local
+                        return start_local, end_local, False
+                return start_local, start_local, False
 
         start_local = _parse_iso_to_local(start_iso, tz)
         if start_local is not None:
             end_local = _parse_iso_to_local(end_iso, tz) if end_iso else None
             if end_local is None or end_local < start_local:
                 end_local = start_local
-            return start_local, end_local
+            return start_local, end_local, bool(_EXPLICIT_START_TIME_RE.match(start_iso))
 
     if ev.date_local_hint is not None:
         d = ev.date_local_hint
         dt = datetime(d.year, d.month, d.day, 0, 0, tzinfo=tz)
-        return dt, dt
+        return dt, dt, False
 
     return None
 
 
 def _infer_theme_hint(ev: RawEvent, title: str, description: str) -> str:
+    if ev.source == "community":
+        return "community"
     slug = (ev.category_slug or "").strip().lower()
     if slug == "deportes" or "deporte" in slug:
         return "sports"
@@ -412,12 +415,14 @@ def _venues_match(v1_norm: str, v2_norm: str) -> bool:
     return v1_norm == v2_norm or v1_norm in v2_norm or v2_norm in v1_norm
 
 
-def _has_explicit_time(dt: datetime) -> bool:
-    return (dt.hour, dt.minute, dt.second) != (0, 0, 0)
+def _has_explicit_time(dt: datetime, *, explicit_midnight: bool = False) -> bool:
+    return explicit_midnight or (dt.hour, dt.minute, dt.second) != (0, 0, 0)
 
 
 def _merge_event_into(existing: NormalizedEvent, incoming: NormalizedEvent) -> None:
-    if not existing.event_link and incoming.event_link:
+    if not existing.event_link and incoming.event_link and not (
+        existing.source != "community" and incoming.source == "community" and existing.buy_tickets
+    ):
         existing.event_link = incoming.event_link
     if not existing.buy_tickets and incoming.buy_tickets:
         existing.buy_tickets = incoming.buy_tickets
@@ -464,7 +469,10 @@ def _build_formatted_block(
 
     lines.append("События:")
     for ev in events:
-        if ev.start_local.hour == 0 and ev.start_local.minute == 0 and ev.end_local.date() == ev.start_local.date():
+        if (
+            ev.source != "community" and ev.start_local.hour == 0
+            and ev.start_local.minute == 0 and ev.end_local.date() == ev.start_local.date()
+        ):
             dt_str = ev.start_local.strftime("%Y-%m-%d")
         elif ev.end_local.date() != ev.start_local.date():
             dt_str = f"{ev.start_local.strftime('%Y-%m-%d %H:%M')}..{ev.end_local.strftime('%Y-%m-%d %H:%M')}"
@@ -519,10 +527,12 @@ def prepare_events_batch(
     deduped_count = 0
 
     deduped: List[NormalizedEvent] = []
-    url_index: Dict[str, int] = {}
-    fuzzy_index: Dict[Tuple[str, str], List[int]] = {}
+    url_index: Dict[Tuple[str, date], List[int]] = {}
+    fuzzy_index: Dict[Tuple[str, date], List[int]] = {}
+    untimed_sessions: Set[int] = set()
 
-    for raw in raw_events:
+    # Merge reposts into the official records, preserving their source and theme.
+    for raw in sorted(raw_events, key=lambda event: event.source == "community"):
         if raw.source == "montevideo" and allowed_cats is not None:
             if raw.category_slug not in allowed_cats:
                 dropped_category += 1
@@ -532,7 +542,14 @@ def prepare_events_batch(
         if resolved is None:
             dropped_undated += 1
             continue
-        start_local, end_local = resolved
+        start_local, end_local, has_time = resolved
+        is_community = raw.source == "community"
+        if is_community and (
+            not has_time
+            or not _has_explicit_time(start_local, explicit_midnight=raw.raw_date_text == "00:00")
+        ):
+            dropped_undated += 1
+            continue
 
         if not (start_local.date() <= window_end and end_local.date() >= window_start):
             dropped_out_of_window += 1
@@ -564,37 +581,48 @@ def prepare_events_batch(
             buy_tickets=(raw.buy_tickets or "").strip(),
         )
 
-        # Level 1: Exact normalized URL deduplication
-        norm_url = _normalize_url_key(candidate.event_link)
-        if norm_url and norm_url in url_index:
-            _merge_event_into(deduped[url_index[norm_url]], candidate)
-            deduped_count += 1
-            continue
-
-        # Level 2: Normalized (title, start_date_iso, venue_match)
+        date_key = start_local.date()
         norm_title = _norm_tokens(title)
-        date_key = start_local.date().isoformat()
-        norm_venue = _norm_tokens(venue)
-        bucket = fuzzy_index.get((norm_title, date_key), [])
-        matched_idx: Optional[int] = None
-        for idx in bucket:
-            existing_venue_norm = _norm_tokens(deduped[idx].venue)
-            if _venues_match(norm_venue, existing_venue_norm):
-                matched_idx = idx
-                break
+        event_key = (norm_title, date_key)
+        url_keys = [
+            (url, date_key) for url in dict.fromkeys(
+                _normalize_url_key(link) for link in (candidate.event_link, candidate.buy_tickets)
+            ) if url
+        ]
+        matched_idx = next((
+            idx for key in url_keys for idx in url_index.get(key, [])
+            if (not has_time or idx in untimed_sessions or deduped[idx].start_local == start_local)
+            # A single Telegram post can announce several distinct community events.
+            and (
+                not (is_community and deduped[idx].source == "community")
+                or norm_title == _norm_tokens(deduped[idx].title)
+            )
+        ), None)
 
-        if matched_idx is not None:
+        if matched_idx is None:
+            norm_venue = _norm_tokens(venue)
+            matched_idx = next((
+                idx for idx in fuzzy_index.get(event_key, [])
+                if (not has_time or idx in untimed_sessions or deduped[idx].start_local == start_local)
+                and _venues_match(norm_venue, _norm_tokens(deduped[idx].venue))
+            ), None)
+
+        if matched_idx is None:
+            matched_idx = len(deduped)
+            deduped.append(candidate)
+            fuzzy_index.setdefault(event_key, []).append(matched_idx)
+            if not has_time:
+                untimed_sessions.add(matched_idx)
+        else:
             _merge_event_into(deduped[matched_idx], candidate)
-            if norm_url and norm_url not in url_index:
-                url_index[norm_url] = matched_idx
+            if has_time:
+                untimed_sessions.discard(matched_idx)
             deduped_count += 1
-            continue
 
-        new_idx = len(deduped)
-        deduped.append(candidate)
-        if norm_url:
-            url_index[norm_url] = new_idx
-        fuzzy_index.setdefault((norm_title, date_key), []).append(new_idx)
+        for key in url_keys:
+            bucket = url_index.setdefault(key, [])
+            if matched_idx not in bucket:
+                bucket.append(matched_idx)
 
     deduped.sort(key=lambda e: (e.start_local, e.title.lower()))
 

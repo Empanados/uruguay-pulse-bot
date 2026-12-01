@@ -85,13 +85,14 @@ from src.bot_views import (
     build_schedule_timezone_keyboard,
     format_chat_sync_report,
 )
-from src.chat_downloader import load_chat_archive, prune_chat_archive
+from src.chat_downloader import is_private_chat_key, load_chat_archive, prune_chat_archive
 from src.chat_store import (
     ChatListStore,
     clean_chat_reference,
     is_private_chat_entry,
     split_chat_references,
 )
+from src.community_events import CommunityEventsProvider
 from src.config import BotConfig, config as default_config
 from src.digest_llm import DigestApiError, DigestNotConfiguredError, GeminiDigestClient
 from src.digest_prep import prepare_public_digest_input
@@ -1131,14 +1132,15 @@ def _prune_archive_safely(
     committed_id: int,
     *,
     active_digest_store: Optional[DigestStore] = None,
+    active_events_store: Optional[EventsStore] = None,
     active_cfg: Optional[BotConfig] = None,
     now_ts: Optional[int] = None,
 ) -> bool:
     """
     Безопасно сжимает локальный архив после выгрузки на Google Диск.
     Для публичных чатов при подключённом дайджесте сохраняет сообщения, ещё не обработанные
-    дайджестом (id > last_digested_msg_id), а также короткий контекстный хвост (DIGEST_RETENTION_HOURS)
-    для склейки reply-тредов и тестового прогона.
+    дайджестом (id > last_digested_msg_id), и контекстный хвост. При активном источнике
+    комьюнити срок хранения покрывает и окно поиска анонсов.
     """
     if committed_id <= 0 or not archive_path.exists():
         return False
@@ -1146,11 +1148,28 @@ def _prune_archive_safely(
     acfg = active_cfg or cfg
     clean_uname = username.lstrip("@").strip().lower()
     dcfg = ds.load()
-    if dcfg.should_retain_tail() and not dcfg.matches_target_channel(username=clean_uname):
-        cursor_id = int(dcfg.cursors.get(clean_uname, 0))
+    if not dcfg.matches_target_channel(username=clean_uname):
+        retain_digest = dcfg.should_retain_tail()
+        es = active_events_store or (
+            EventsStore(acfg.EVENTS_CONFIG_PATH, default_timezone=acfg.BOT_TIMEZONE)
+            if acfg is not cfg else events_store
+        )
+        ecfg = es.load()
+        retain_community = (
+            "community" in ecfg.enabled_sources
+            and not is_private_chat_key(clean_uname)
+        )
+        if not (retain_digest or retain_community):
+            return prune_chat_archive(archive_path, committed_id)
+        cursor_id = int(dcfg.cursors.get(clean_uname, 0)) if retain_digest else 0
         keep_after_id = cursor_id if cursor_id > 0 else None
         ref_ts = int(now_ts if now_ts is not None else time.time())
-        keep_after_ts = ref_ts - max(1, int(acfg.DIGEST_RETENTION_HOURS)) * 3600
+        effective_retention_hours = max(1, acfg.DIGEST_RETENTION_HOURS)
+        if retain_community:
+            effective_retention_hours = max(
+                effective_retention_hours, acfg.COMMUNITY_EVENTS_LOOKBACK_DAYS * 24
+            )
+        keep_after_ts = ref_ts - effective_retention_hours * 3600
         return prune_chat_archive(
             archive_path,
             committed_id,
@@ -1749,7 +1768,7 @@ async def perform_digest_generation(
             window_end_ts=prepared.window_end_ts,
             now_utc=now_utc,
         )
-        # Безопасно подрезаем уже переваренные дайджестом сообщения (с сохранением хвоста 48ч).
+        # Подрезаем обработанные сообщения с учётом срока хранения дайджеста и афиши.
         # Если Google Диск подключён — режем не дальше выгруженного в Drive; в digest-only режиме — по курсору дайджеста.
         chats_by_name = {c["username"]: c for c in cs.list_chats()}
         has_gdrive = bool(acfg.GOOGLE_CLIENT_ID and acfg.GOOGLE_CLIENT_SECRET)
@@ -1842,6 +1861,7 @@ async def perform_events_digest_run(
     record_stats: bool = True,
     active_events_store: Optional[EventsStore] = None,
     active_digest_store: Optional[DigestStore] = None,
+    active_chat_store: Optional[ChatListStore] = None,
     active_cfg: Optional[BotConfig] = None,
     active_llm_client: Optional[GeminiDigestClient] = None,
     active_api_client: Optional[UruguayApiClient] = None,
@@ -1926,16 +1946,34 @@ async def perform_events_digest_run(
             timeout_seconds=acfg.URUGUAY_API_TIMEOUT,
             max_retries=acfg.URUGUAY_API_MAX_RETRIES,
         )
-        registry = active_registry or build_uruguay_source_registry(
-            api_client,
-            redtickets_details=acfg.URUGUAY_API_REDTICKETS_DETAILS,
-        )
         model_chain = acfg.get_digest_model_chain(dcfg.model_chain)
         llm_client = active_llm_client or _build_llm_client(
             acfg,
             dry_run=dry_run,
             model_chain=model_chain,
         )
+        registry = active_registry
+        if registry is None:
+            registry = build_uruguay_source_registry(
+                api_client, redtickets_details=acfg.URUGUAY_API_REDTICKETS_DETAILS
+            )
+            cs = active_chat_store or (
+                ChatListStore(acfg.CHATS_LIST_PATH, acfg.CHATS_ARCHIVE_DIR, acfg.CHATS_SEED_PATH)
+                if acfg is not cfg else chat_store
+            )
+            registry.register(CommunityEventsProvider(
+                cs,
+                acfg.CHATS_ARCHIVE_DIR,
+                ds,
+                llm_client,
+                timezone_name=ecfg.timezone,
+                lookback_days=acfg.COMMUNITY_EVENTS_LOOKBACK_DAYS,
+                window_start_override=weekend_start_date,
+                window_end_override=(
+                    weekend_start_date + timedelta(days=effective_lookahead - 1)
+                    if weekend_start_date is not None else None
+                ),
+            ))
 
         try:
             if stage_callback is not None:
@@ -1947,6 +1985,8 @@ async def perform_events_digest_run(
                 now_local=now_local,
                 warmup_fn=api_client.fetch_holidays,
             )
+            input_tokens = fetch_res.input_tokens
+            output_tokens = fetch_res.output_tokens
 
             if fetch_res.all_sources_failed:
                 err_summary = "все источники мероприятий недоступны"
@@ -1956,6 +1996,8 @@ async def perform_events_digest_run(
                     es.record_manual_run(
                         status="error",
                         summary=err_summary,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
                         count_run=False,
                         now_utc=ref_utc,
                         weekend=is_weekend,
@@ -1979,6 +2021,8 @@ async def perform_events_digest_run(
                 return EventsRunOutcome(
                     status="error",
                     summary=err_summary,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
                     warnings=list(fetch_res.warnings),
                     error=err_detail,
                 )
@@ -1999,6 +2043,8 @@ async def perform_events_digest_run(
                     es.record_manual_run(
                         status="skipped",
                         summary=skip_summary,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
                         count_run=False,
                         now_utc=ref_utc,
                         weekend=is_weekend,
@@ -2007,6 +2053,8 @@ async def perform_events_digest_run(
                     f"всего сырых: {batch.total_raw}, без дат: {batch.dropped_undated}, "
                     f"вне окна: {batch.dropped_out_of_window}, по категориям: {batch.dropped_category}"
                 )
+                if input_tokens or output_tokens:
+                    diag += f", токены: in {input_tokens} / out {output_tokens}"
                 if dry_run and preview_chat_id is not None:
                     await send_safe_message(
                         bot,
@@ -2025,6 +2073,8 @@ async def perform_events_digest_run(
                     status="skipped",
                     summary=skip_summary,
                     total_raw_events=batch.total_raw,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
                     warnings=list(fetch_res.warnings),
                 )
 
@@ -2046,6 +2096,8 @@ async def perform_events_digest_run(
                     es.record_manual_run(
                         status="error",
                         summary=err_msg[:200],
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
                         count_run=False,
                         now_utc=ref_utc,
                         weekend=is_weekend,
@@ -2069,10 +2121,14 @@ async def perform_events_digest_run(
                     summary=err_msg[:200],
                     total_raw_events=batch.total_raw,
                     prepared_events=len(batch.events),
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
                     warnings=list(fetch_res.warnings),
                     error=err_msg,
                 )
 
+            input_tokens += gen.input_tokens
+            output_tokens += gen.output_tokens
             verified_by_day, dropped_unverified = verify_events_items(gen.raw_items, batch)
             rendered_cards = sum(len(cards) for cards in verified_by_day.values())
             rendered_parts = render_events_messages(
@@ -2092,8 +2148,8 @@ async def perform_events_digest_run(
                         status="skipped",
                         summary=skip_summary,
                         model_used=gen.model_used,
-                        input_tokens=gen.input_tokens,
-                        output_tokens=gen.output_tokens,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
                         count_run=False,
                         now_utc=ref_utc,
                         weekend=is_weekend,
@@ -2117,8 +2173,8 @@ async def perform_events_digest_run(
                     prepared_events=len(batch.events),
                     dropped_unverified=dropped_unverified,
                     model_used=gen.model_used,
-                    input_tokens=gen.input_tokens,
-                    output_tokens=gen.output_tokens,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
                     warnings=list(fetch_res.warnings),
                 )
 
@@ -2140,8 +2196,8 @@ async def perform_events_digest_run(
                         status="error",
                         summary=err_msg[:200],
                         model_used=gen.model_used,
-                        input_tokens=gen.input_tokens,
-                        output_tokens=gen.output_tokens,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
                         count_run=False,
                         now_utc=ref_utc,
                         weekend=is_weekend,
@@ -2167,8 +2223,8 @@ async def perform_events_digest_run(
                     rendered_cards=rendered_cards,
                     dropped_unverified=dropped_unverified,
                     model_used=gen.model_used,
-                    input_tokens=gen.input_tokens,
-                    output_tokens=gen.output_tokens,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
                     warnings=list(fetch_res.warnings),
                     rendered_messages=rendered_parts,
                     error=err_msg,
@@ -2181,8 +2237,8 @@ async def perform_events_digest_run(
                     status=final_status,
                     summary=summary_short,
                     model_used=gen.model_used,
-                    input_tokens=gen.input_tokens,
-                    output_tokens=gen.output_tokens,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
                     count_run=True,
                     now_utc=ref_utc,
                     weekend=is_weekend,
@@ -2198,7 +2254,7 @@ async def perform_events_digest_run(
                     preview_chat_id,
                     f"🧪 <b>Тест афиши завершён</b> ({batch.window_start_local:%d.%m}–{batch.window_end_local:%d.%m})\n"
                     f"Событий: <b>{len(batch.events)}</b> (сырых: {batch.total_raw}), карточек: <b>{rendered_cards}</b>, сообщ.: <b>{published_count}</b>\n"
-                    f"Модель: <code>{html.escape(gen.model_used or '—')}</code> · токены: in {gen.input_tokens} / out {gen.output_tokens}"
+                    f"Модель: <code>{html.escape(gen.model_used or '—')}</code> · токены: in {input_tokens} / out {output_tokens}"
                     f"{warn_block}",
                 )
             elif not dry_run and notify_chat_ids:
@@ -2207,7 +2263,7 @@ async def perform_events_digest_run(
                     notify_chat_ids,
                     f"🎭 <b>Афиша опубликована</b> ({batch.window_start_local:%d.%m}–{batch.window_end_local:%d.%m})\n"
                     f"Событий: <b>{len(batch.events)}</b>, карточек: <b>{rendered_cards}</b>, сообщ.: <b>{published_count}</b> · "
-                    f"<code>{html.escape(gen.model_used or '—')}</code> (in {gen.input_tokens} / out {gen.output_tokens})"
+                    f"<code>{html.escape(gen.model_used or '—')}</code> (in {input_tokens} / out {output_tokens})"
                     f"{warn_block}",
                 )
 
@@ -2216,8 +2272,8 @@ async def perform_events_digest_run(
                 "dry-run" if dry_run else "live",
                 summary_short,
                 gen.model_used,
-                gen.input_tokens,
-                gen.output_tokens,
+                input_tokens,
+                output_tokens,
             )
             return EventsRunOutcome(
                 status=final_status,
@@ -2228,8 +2284,8 @@ async def perform_events_digest_run(
                 rendered_cards=rendered_cards,
                 dropped_unverified=dropped_unverified,
                 model_used=gen.model_used,
-                input_tokens=gen.input_tokens,
-                output_tokens=gen.output_tokens,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
                 warnings=list(fetch_res.warnings),
                 rendered_messages=rendered_parts,
             )
@@ -5884,7 +5940,7 @@ async def cb_events_srcs_all(callback: CallbackQuery) -> None:
     if callback.message:
         text, kb = build_events_sources_view(updated)
         await _safe_edit_text(callback.message, text, reply_markup=kb)
-    await callback.answer("Включены все 6 источников")
+    await callback.answer(f"Включены все {len(ALL_EVENT_SOURCES)} источников")
 
 
 async def _launch_events_test_callback(callback: CallbackQuery, *, mode: str) -> None:

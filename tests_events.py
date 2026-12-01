@@ -3,12 +3,13 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -21,6 +22,9 @@ from src.bot_views import (
     build_events_sources_view,
 )
 from src.config import BotConfig
+from src.chat_downloader import load_chat_archive, save_chat_archive_atomic, serialize_message
+from src.chat_store import ChatListStore
+from src.community_events import CommunityEventsProvider, _Candidate, _clock_times, _date_anchors, _verify_event
 from src.digest_llm import GeminiDigestClient
 from src.digest_store import DigestSettings, DigestStore
 from src.events_llm import generate_events_digest
@@ -91,7 +95,7 @@ class TestEventsStoreAndConfig(unittest.TestCase):
         self.assertNotIn("institucional", settings.categories_filter)
         self.assertEqual(len(settings.categories_filter), 10)
         self.assertEqual(tuple(settings.enabled_sources), ALL_EVENT_SOURCES)
-        self.assertEqual(len(settings.enabled_sources), 6)
+        self.assertEqual(len(settings.enabled_sources), 7)
 
         with tempfile.TemporaryDirectory() as tmp:
             env = {
@@ -101,6 +105,7 @@ class TestEventsStoreAndConfig(unittest.TestCase):
                 "URUGUAY_API_TIMEOUT": "999",
                 "URUGUAY_API_MAX_RETRIES": "99",
                 "URUGUAY_API_REDTICKETS_DETAILS": "true",
+                "COMMUNITY_EVENTS_LOOKBACK_DAYS": "99",
             }
             with patch.dict(os.environ, env, clear=False):
                 cfg = BotConfig.from_env()
@@ -109,11 +114,35 @@ class TestEventsStoreAndConfig(unittest.TestCase):
                 self.assertEqual(cfg.URUGUAY_API_TIMEOUT, 120.0)
                 self.assertEqual(cfg.URUGUAY_API_MAX_RETRIES, 5)
                 self.assertTrue(cfg.URUGUAY_API_REDTICKETS_DETAILS)
+                self.assertEqual(cfg.COMMUNITY_EVENTS_LOOKBACK_DAYS, 7)
+                with patch.dict(os.environ, {"COMMUNITY_EVENTS_LOOKBACK_DAYS": "0"}):
+                    self.assertEqual(BotConfig.from_env().COMMUNITY_EVENTS_LOOKBACK_DAYS, 1)
+                with patch.dict(os.environ, {"COMMUNITY_EVENTS_LOOKBACK_DAYS": ""}):
+                    self.assertEqual(BotConfig.from_env().COMMUNITY_EVENTS_LOOKBACK_DAYS, 7)
                 cfg.EVENTS_CONFIG_PATH.write_text("{}", encoding="utf-8")
                 os.chmod(cfg.EVENTS_CONFIG_PATH, 0o644)
                 cfg.ensure_dirs()
                 mode = stat.S_IMODE(cfg.EVENTS_CONFIG_PATH.stat().st_mode)
                 self.assertEqual(mode, 0o600)
+
+    def test_community_migration_runs_once_and_preserves_admin_choice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events_settings.json"
+            store = EventsStore(path)
+            self.assertTrue(store.load().community_source_migrated)
+            self.assertIn("community", store.load().enabled_sources)
+            wake = asyncio.Event()
+            store.attach_wake_event(wake)
+
+            path.write_text(json.dumps({"enabled_sources": ["sodre", "montevideo"], "total_runs": 4}))
+            migrated = store.load()
+            self.assertEqual(migrated.enabled_sources, ["montevideo", "sodre", "community"])
+            self.assertEqual(migrated.total_runs, 4)
+            self.assertTrue(json.loads(path.read_text())["community_source_migrated"])
+            self.assertFalse(wake.is_set())
+
+            store.update(enabled_sources=["sodre"])
+            self.assertEqual(EventsStore(path).load().enabled_sources, ["sodre"])
 
     def test_persistence_permissions_corrupt_backup_and_wake_event(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1318,6 +1347,485 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reloaded.last_run_summary, "weekly ok")
             self.assertEqual(reloaded.weekend_last_run_status, "ok")
             self.assertIn("карточек: 1", reloaded.weekend_last_run_summary or "")
+
+
+def _community_event(**changes) -> dict:
+    return {
+        "source_msg_tag": "M1", "title": "Клуб настольных игр", "start_date": "2026-12-05",
+        "start_time": "19:00", "end_time": "", "venue": "Montevideo", "price_info": "",
+        "description": "Игры для всех.", "organizer_name": "", "event_url": "",
+        "organizer_link_or_handle": "", **changes,
+    }
+
+
+class TestCommunityEvents(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.archive_dir = self.root / "archives"
+        self.archive_dir.mkdir()
+        self.tz = ZoneInfo("America/Montevideo")
+        self.now = datetime(2026, 11, 29, 20, 0, tzinfo=self.tz)
+        self.chats = ChatListStore(self.root / "chats.json", self.archive_dir)
+        self.digest = DigestStore(self.root / "digest.json")
+
+    def message(self, msg_id: int, text: str, *, age: timedelta = timedelta(), **extra) -> dict:
+        return {
+            "id": msg_id, "text": text, "from": "Ana",
+            "date_unixtime": str(int((self.now - age).timestamp())), **extra,
+        }
+
+    def archive(
+        self, username: str, messages: list[dict], *, chat_id: int = 10, chat_type: str = "public_group"
+    ) -> Path:
+        path = self.archive_dir / f"{username}.json"
+        save_chat_archive_atomic(
+            path, chat_id, username, chat_type, username, messages[-1]["id"], messages,
+        )
+        self.chats.add_chats([username])
+        return path
+
+    def provider(self, llm: AsyncMock, **kwargs) -> CommunityEventsProvider:
+        return CommunityEventsProvider(
+            self.chats, self.archive_dir, self.digest,
+            SimpleNamespace(generate_structured_json=llm), **kwargs,
+        )
+
+    async def test_local_window_privacy_ads_noise_replies_and_cursor_isolation(self) -> None:
+        self.digest.save(DigestSettings(
+            target_channel_id=-1000000000789, filter_ads=True, cursors={"public_chat": 900},
+        ))
+        announcement = (
+            "В субботу в 19 приглашаем в клуб настольных игр и знакомимся с новичками. "
+            "Можно прийти со своей игрой!"
+        )
+        self.archive("public_chat", [
+            self.message(1, "Старый анонс: клуб в субботу в 19:00", age=timedelta(days=7, seconds=1)),
+            self.message(2, "Пограничный митап в субботу в 19:00", age=timedelta(days=7)),
+            self.message(3, "Привет!"),
+            self.message(4, "Субботняя встреча 5 декабря. Ссылка https://events.example/meet"),
+            self.message(5, "Начинаем в 19:00", reply_to_message_id=4, from_username="ana_uy"),
+            self.message(6, "#реклама Лекция в субботу в 19:00"),
+            self.message(7, announcement),
+            self.message(8, "Будущий лог: субботняя лекция в 19:00", age=timedelta(seconds=-1)),
+        ])
+        self.archive("private_chat", [self.message(1, "Приватная лекция в 19:00")], chat_type="private_group")
+        self.archive("digest_channel", [self.message(1, "Целевой канал: ярмарка в 19:00")], chat_id=789)
+        self.archive("crosspost_chat", [self.message(1, announcement)])
+        self.archive("inactive_chat", [
+            self.message(1, "Неактивный чат: лекция в 19:00", age=timedelta(days=10))
+        ])
+        previous_digest = self.digest.path.read_bytes()
+
+        async def extract(**kwargs):
+            prompt = kwargs["user_text"]
+            self.assertIn("Окно афиши: 2026-11-30 .. 2026-12-06 (America/Montevideo)", prompt)
+            self.assertIn("2026-11-22 20:00", prompt)
+            self.assertIn("Пограничный митап", prompt)
+            self.assertIn("Ana (@ana_uy)", prompt)
+            self.assertIn("Контекст ответа:", prompt)
+            self.assertEqual(prompt.count(announcement), 1)
+            for text in ("Старый анонс", "Привет", "#реклама", "Будущий лог", "Приватная лекция",
+                         "Целевой канал", "Неактивный чат"):
+                self.assertNotIn(text, prompt)
+            self.assertRegex(prompt, r"(?s)<(community_data_[a-f0-9]+)>.*</\1>")
+            tag = re.search(r"\[(M\d+)\][^\n]*ana_uy", prompt).group(1)
+            return {"events": [_community_event(
+                source_msg_tag=tag, event_url="https://events.example/meet"
+            )]}, "extractor", 31, 13
+
+        llm = AsyncMock(side_effect=extract)
+        result = await self.provider(llm, lookback_days=30).fetch(lookahead_days=7, now_local=self.now)
+        self.assertTrue(result.ok, result.warnings)
+        self.assertEqual([event.event_link for event in result.events], ["https://events.example/meet"])
+        self.assertEqual((result.input_tokens, result.output_tokens, result.model_used), (31, 13, "extractor"))
+        self.assertEqual(self.digest.path.read_bytes(), previous_digest)
+        llm.assert_awaited_once()
+
+    async def test_no_candidates_make_no_llm_request(self) -> None:
+        self.archive("public_chat", [
+            self.message(1, "Лекция 05.12, начало уточним"),
+            self.message(2, "Турнир завтра, окончание в 21:00"),
+            self.message(3, "Встреча завтра примерно в 19:00"),
+            self.message(4, "Йога в 19 декабря"),
+            self.message(5, "Митап в 20:00", age=timedelta(days=2)),
+            self.message(6, "18.30"),
+        ])
+        llm = AsyncMock()
+        result = await self.provider(llm, lookback_days=1).fetch(lookahead_days=7, now_local=self.now)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.events, [])
+        llm.assert_not_awaited()
+
+    async def test_relative_crossposts_keep_announcements_published_on_different_days(self) -> None:
+        announcement = (
+            "Завтра в 19:00 приглашаем в клуб настольных игр. "
+            "Познакомимся с новичками и сыграем несколько партий. Можно прийти со своей игрой!"
+        )
+        self.archive("public_chat", [
+            self.message(1, announcement, age=timedelta(days=1)),
+            self.message(2, announcement),
+            self.message(3, announcement),
+        ])
+        llm = AsyncMock(return_value=({"events": [
+            _community_event(source_msg_tag="M1", start_date="2026-11-29"),
+            _community_event(source_msg_tag="M2", start_date="2026-11-30"),
+        ]}, "extractor", 3, 2))
+        result = await self.provider(llm).fetch(lookahead_days=7, now_local=self.now)
+        llm.assert_awaited_once()
+        self.assertEqual(llm.call_args.kwargs["user_text"].count(announcement), 2)
+        self.assertEqual([ev.event_link for ev in result.events], ["https://t.me/public_chat/2"])
+        self.assertEqual(result.events[0].start_iso, "2026-11-30T19:00:00-03:00")
+
+    def test_clock_ranges_with_shared_meridiem(self) -> None:
+        for text, start in [
+            ("Workshop Saturday, 7–9 pm", "19:00"),
+            ("Workshop Saturday, 7:30-9:00 pm", "19:30"),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(_clock_times(text, start_only=True), {start})
+                self.assertEqual(_clock_times(text), {start, "21:00"})
+
+    def test_clock_ranges_with_shared_hour_suffix(self) -> None:
+        for text, start in [
+            ("Taller sábado de 19 a 21 hs", "19:00"),
+            ("Taller 19–21 hs el sábado", "19:00"),
+            ("Taller 19:30-21 h", "19:30"),
+            ("Клуб 19–21 часов", "19:00"),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(_clock_times(text, start_only=True), {start})
+                self.assertEqual(_clock_times(text), {start, "21:00"})
+
+    def test_dotted_dates_and_clocks_follow_context(self) -> None:
+        for text, clocks, month_days in [
+            ("Клуб в 05.12", set(), {(12, 5)}),
+            ("Клуб на 05.12 в 19.30", {"19:30"}, {(12, 5)}),
+            ("Workshop December 5 at 7.05", {"07:05"}, {(12, 5)}),
+            ("Workshop December 5, 7.05–9.05 pm", {"19:05"}, {(12, 5)}),
+            ("Taller a las 7.05", {"07:05"}, set()),
+            ("Taller 7.05 hs", {"07:05"}, set()),
+            ("Клуб с 7.05", {"07:05"}, set()),
+            ("Workshop from 7.05", {"07:05"}, set()),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(_clock_times(text, start_only=True), clocks)
+                self.assertEqual(_date_anchors(text, self.now.date())[1], month_days)
+
+    async def test_weekday_confirms_explicit_date_and_can_anchor_a_different_day(self) -> None:
+        for announcement in (
+            "Клуб в субботу 28 ноября в 19:00, ещё встречаемся в воскресенье",
+            "Клуб в субботу 28.11.2026 в 19:00, ещё встречаемся в воскресенье",
+        ):
+            with self.subTest(announcement=announcement):
+                self.archive("public_chat", [self.message(1, announcement)])
+                llm = AsyncMock(return_value=({"events": [
+                    _community_event(start_date=day)
+                    for day in ("2026-11-28", "2026-12-05", "2026-12-06")
+                ]}, "extractor", 3, 2))
+                result = await self.provider(llm, window_start_override=date(2026, 11, 28)).fetch(
+                    lookahead_days=9, now_local=self.now,
+                )
+                self.assertEqual([ev.start_iso for ev in result.events], [
+                    "2026-11-28T19:00:00-03:00", "2026-12-06T19:00:00-03:00",
+                ])
+
+    async def test_extracted_dates_must_match_message_or_parent_anchors(self) -> None:
+        for announcement, expected in [
+            ("Клуб в субботу", "2026-12-05"),
+            ("Workshop Saturday", "2026-12-05"),
+            ("Taller el sábado", "2026-12-05"),
+            ("Клуб в сб", "2026-12-05"),
+            ("Клуб 5 декабря", "2026-12-05"),
+            ("Taller 5 de diciembre de 2026", "2026-12-05"),
+            ("Клуб 05.12", "2026-12-05"),
+            ("Клуб 05/12", "2026-12-05"),
+            ("Клуб 2026-12-05", "2026-12-05"),
+            ("Клуб послезавтра", "2026-11-30"),
+            ("Workshop tomorrow", "2026-11-29"),
+            ("Taller mañana", "2026-11-29"),
+            ("Клуб", None),
+        ]:
+            with self.subTest(announcement=announcement):
+                self.archive("public_chat", [
+                    self.message(1, announcement, age=timedelta(days=1)),
+                    self.message(2, "Начинаем в 19:00", reply_to_message_id=1),
+                ])
+                other_day = "2026-12-06"
+                llm = AsyncMock(return_value=({"events": [
+                    _community_event(start_date=other_day),
+                    *([_community_event(start_date=expected)] if expected else []),
+                ]}, "extractor", 3, 2))
+                result = await self.provider(llm, window_start_override=date(2026, 11, 29)).fetch(
+                    lookahead_days=8, now_local=self.now,
+                )
+                self.assertEqual([ev.start_iso for ev in result.events], [
+                    f"{expected or other_day}T19:00:00-03:00",
+                ])
+
+    async def test_dotted_clock_with_meridiem_is_not_a_date_anchor(self) -> None:
+        self.archive("public_chat", [self.message(1, "Workshop at 7.05 pm")])
+        llm = AsyncMock(return_value=({"events": [_community_event(start_time="19:05")]}, "extractor", 3, 2))
+        result = await self.provider(llm).fetch(lookahead_days=7, now_local=self.now)
+        self.assertEqual([ev.start_iso for ev in result.events], ["2026-12-05T19:05:00-03:00"])
+
+    async def test_strict_start_date_time_and_link_priority(self) -> None:
+        self.archive("public_chat", [self.message(
+            1, "Клуб 5 декабря с 19h до 21:00. Регистрация @our_club. Билеты",
+            from_username="ana_uy",
+            text_entities=[
+                {"type": "plain", "text": "Клуб 5 декабря с 19h до 21:00. Регистрация "},
+                {"type": "mention", "text": "@our_club"},
+                {"type": "plain", "text": ". "},
+                {"type": "text_link", "text": "Билеты", "href": "https://events.example/tickets"},
+            ],
+        )])
+        events = [
+            _community_event(title="Билеты", end_time="21:00", event_url="https://events.example/tickets",
+                             organizer_link_or_handle="@our_club"),
+            _community_event(title="Пост", event_url="https://fake.example/tickets",
+                             organizer_link_or_handle="https://t.me/our_club"),
+            _community_event(title="Профиль", event_url="https://t.me/ana_uy", organizer_link_or_handle="@ana_uy"),
+            _community_event(start_time=""),
+            _community_event(start_time="19"),
+            _community_event(start_time="20:00"),
+            _community_event(start_time="21:00"),
+            _community_event(start_date="2026-12-5"),
+            _community_event(start_date="2026-11-31"),
+            _community_event(start_date="2026-12-07"),
+            _community_event(source_msg_tag="M999"),
+        ]
+        llm = AsyncMock(return_value=({"events": events}, "extractor", 3, 2))
+        result = await self.provider(llm).fetch(lookahead_days=7, now_local=self.now)
+        self.assertEqual([ev.title for ev in result.events], ["Билеты", "Пост", "Профиль"])
+        self.assertEqual(result.events[0].end_iso, "2026-12-05T21:00:00-03:00")
+        self.assertEqual(
+            [event.event_link for event in result.events],
+            ["https://events.example/tickets", "https://t.me/public_chat/1", "https://t.me/public_chat/1"],
+        )
+
+        # The provider normally has the public post URL. Exercise its defensive fallback separately.
+        source = _Candidate("", "", {"https://club.example"}, {"our_club", "ana_uy"}, "ana_uy",
+                            {"19:00"}, {"19:00"})
+        for organizer, expected in [
+            ("@Our_Club", "https://t.me/our_club"),
+            ("https://club.example", "https://club.example"),
+            ("https://evil.example", "https://t.me/ana_uy"),
+        ]:
+            with self.subTest(organizer=organizer):
+                raw = _verify_event(
+                    _community_event(organizer_link_or_handle=organizer),
+                    {"M1": source}, date(2026, 12, 5), date(2026, 12, 6), self.tz,
+                )
+                self.assertEqual(raw.event_link, expected)
+
+    async def test_batches_continue_after_failure_and_release_large_archive(self) -> None:
+        self.archive("public_chat", [
+            self.message(i, "Спасибо", age=timedelta(days=2)) for i in range(1, 2999)
+        ] + [
+            self.message(2999, "Субботняя встреча в 19:00. " + "Первая программа. " * 20),
+            self.message(3000, "Субботний воркшоп в 19:00. " + "Вторая программа. " * 20),
+        ])
+        llm = AsyncMock(side_effect=[
+            RuntimeError("batch failed"),
+            ({"events": [_community_event(source_msg_tag="M2")]}, "extractor", 11, 7),
+        ])
+        with (
+            patch("src.community_events._MAX_BATCH_TOKENS", 190),
+            patch("src.community_events.release_unused_memory") as release,
+            self.assertLogs("src.community_events", level="WARNING"),
+        ):
+            result = await self.provider(llm).fetch(lookahead_days=7, now_local=self.now)
+        self.assertTrue(result.ok)
+        self.assertIsNone(result.error)
+        self.assertEqual(len(result.warnings), 1)
+        self.assertEqual((result.input_tokens, result.output_tokens), (11, 7))
+        self.assertEqual([ev.event_link for ev in result.events], ["https://t.me/public_chat/3000"])
+        self.assertEqual(llm.await_count, 2)
+        release.assert_called_once()
+
+    async def test_all_failed_batches_return_last_error(self) -> None:
+        self.archive("public_chat", [
+            self.message(1, "Клуб в субботу в 19:00"),
+            self.message(2, "Лекция в воскресенье в 20:00"),
+        ])
+        llm = AsyncMock(side_effect=[RuntimeError("first batch failed"), RuntimeError("last batch failed")])
+        with patch("src.community_events._MAX_BATCH_TOKENS", 1), self.assertLogs(
+            "src.community_events", level="WARNING",
+        ):
+            result = await self.provider(llm).fetch(lookahead_days=7, now_local=self.now)
+        self.assertEqual(llm.await_count, 2)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error, "last batch failed")
+        self.assertEqual(result.events, [])
+
+    def test_archive_pruning_retains_community_window_then_digest_window(self) -> None:
+        config = BotConfig()
+        es = EventsStore(self.root / "events.json")
+        es.update(enabled=False, weekend_enabled=False, enabled_sources=["community"])
+        messages = [
+            self.message(i, "Текст", age=timedelta(hours=age))
+            for i, age in enumerate((169, 168, 72, 48, 24), 1)
+        ]
+        archive = self.archive("public_chat", messages)
+        prune_args = dict(
+            active_cfg=config, active_events_store=es, active_digest_store=self.digest,
+            now_ts=int(self.now.timestamp()),
+        )
+        self.assertTrue(bot._prune_archive_safely(archive, "public_chat", 5, **prune_args))
+        self.assertEqual([msg["id"] for msg in load_chat_archive(archive)[1]], [2, 3, 4, 5])
+        self.digest.save(DigestSettings(target_channel_id=-100789, cursors={"public_chat": 5}))
+        es.update(enabled_sources=[])
+        self.assertTrue(bot._prune_archive_safely(archive, "public_chat", 5, **prune_args))
+        self.assertEqual([msg["id"] for msg in load_chat_archive(archive)[1]], [4, 5])
+
+    def test_serialize_message_stores_optional_cached_username(self) -> None:
+        message = SimpleNamespace(
+            id=42, message="В субботу в 19:00", date=self.now,
+            sender=SimpleNamespace(first_name="Ana", username="ana_uy", id=100),
+        )
+        self.assertEqual(serialize_message(message, "public_chat", "Chat", 10)["from_username"], "ana_uy")
+        message.sender = None
+        self.assertNotIn("from_username", serialize_message(message, "public_chat", "Chat", 10))
+
+    def test_prepare_deduplicates_official_events_and_reposts_by_url_or_title_and_venue(self) -> None:
+        link = "https://redtickets.uy/event/taller"
+        batch = prepare_events_batch([
+            RawEvent("community", "Taller recomendado", event_link=link + "?utm_source=chat",
+                     start_iso="2026-12-05T19:00:00"),
+            RawEvent("community", "Cine en el parque", venue="Parque Rodó",
+                     event_link="https://t.me/public_chat/2", start_iso="2026-12-05T21:00:00"),
+            RawEvent("montevideo", "Cine en el parque", venue="Parque Rodó",
+                     event_link="https://montevideo.gub.uy/cine", date_local_hint=date(2026, 12, 5)),
+            *[
+                RawEvent("redtickets", "Taller de cerámica", buy_tickets=link, start_iso=start)
+                for start in (
+                    "2026-12-05T00:00:00-03:00", "2026-12-05T19:00:00",
+                    "2026-12-05T20:00:00", "2026-12-06T19:00:00",
+                )
+            ],
+        ], [], lookahead_days=7, now_utc=self.now)
+
+        self.assertEqual(batch.deduped_count, 2)
+        self.assertEqual(
+            [(ev.source, ev.title, ev.start_local.strftime("%d %H:%M")) for ev in batch.events],
+            [
+                ("redtickets", "Taller de cerámica", "05 00:00"),
+                ("redtickets", "Taller de cerámica", "05 19:00"),
+                ("redtickets", "Taller de cerámica", "05 20:00"),
+                ("montevideo", "Cine en el parque", "05 21:00"),
+                ("redtickets", "Taller de cerámica", "06 19:00"),
+            ],
+        )
+        self.assertEqual(batch.events[1].primary_link, link)
+        self.assertEqual(batch.events[3].primary_link, "https://montevideo.gub.uy/cine")
+        self.assertTrue(all(ev.theme_hint != "community" for ev in batch.events))
+
+    def test_prepare_and_render_community_dates_and_shared_links(self) -> None:
+        common = "https://t.me/public_chat/1"
+        batch = prepare_events_batch([
+            RawEvent("community", "Без времени", date_local_hint=date(2026, 12, 5)),
+            RawEvent("community", "Неявная полночь", start_iso="2026-12-05T00:00:00Z"),
+            RawEvent("community", "Неполное время", start_iso="2026-12-05T19"),
+            RawEvent("community", "Клуб", event_link=common, start_iso="2026-12-05T19:00:00"),
+            RawEvent("community", "Клуб", event_link=common, start_iso="2026-12-06T19:00:00"),
+            RawEvent("community", "Митап", event_link=common, start_iso="2026-12-05T19:00:00"),
+            RawEvent("community", "Ночной показ", start_iso="2026-12-05T00:00:00-03:00",
+                     raw_date_text="00:00"),
+            RawEvent("sodre", "Опера", start_iso="2026-12-05T17:00:00"),
+            RawEvent("sodre", "Выставка", start_iso="2026-12-04T17:00:00", end_iso="2026-12-06T17:00:00"),
+        ], [], lookahead_days=7, now_utc=self.now)
+        self.assertEqual(batch.dropped_undated, 3)
+        self.assertEqual([ev.theme_hint for ev in batch.events].count("community"), 4)
+        items = [{
+            "event_ids": [ev.event_id],
+            "topic": "community" if ev.title == "Опера" else "sports",
+            "title": ev.title,
+            "is_multiday": ev.title == "Выставка",
+            "time_label": "11:00",
+        } for ev in batch.events]
+        sections, dropped = verify_events_items(items, batch)
+        self.assertEqual(dropped, 0)
+        self.assertEqual(list(sections), ["2026-12-05", "multi", "community"])
+        self.assertEqual([card.date_label for card in sections["community"]],
+                         ["Сб 5 дек, 00:00", "Сб 5 дек, 19:00", "Сб 5 дек, 19:00", "Вс 6 дек, 19:00"])
+
+        rendered = render_events_messages(
+            sections, window_start_local=batch.window_start_local, window_end_local=batch.window_end_local,
+        )
+        html = rendered[0]
+        self.assertLess(html.index("Идёт несколько дней"), html.index("Мероприятия комьюнити"))
+        self.assertIn("🤝 <b>Мероприятия комьюнити</b>", html)
+        self.assertIn("🗓 Сб 5 дек, 19:00", html)
+
+        clubs = [ev.event_id for ev in batch.events if ev.title == "Клуб"]
+        opera = next(ev.event_id for ev in batch.events if ev.title == "Опера")
+        mixed_sections, _ = verify_events_items([{
+            "event_ids": [opera, clubs[0]], "title": "Клуб и опера", "topic": "community",
+        }], batch)
+        self.assertEqual(mixed_sections["community"][0].primary_url, common)
+        self.assertEqual(mixed_sections["community"][0].date_label, "Сб 5 дек, 19:00")
+
+        trimmed = render_events_messages(
+            sections, window_start_local=batch.window_start_local,
+            window_end_local=batch.window_end_local, max_len=350, max_messages=1,
+        )
+        self.assertEqual(len(trimmed), 1)
+        self.assertLessEqual(len(trimmed[0]), 350)
+        self.assertIn("Мероприятия комьюнити", trimmed[0])
+
+        sections, _ = verify_events_items([{
+            "event_ids": clubs, "title": "Клуб по выходным", "topic": "community",
+            "is_multiday": True, "time_label": "Вт–Ср 1–2 дек, 11:00",
+        }], batch)
+        self.assertEqual(sections["community"][0].date_label, "Сб 5 дек – Вс 6 дек, 19:00")
+        rendered = render_events_messages(
+            sections, window_start_local=batch.window_start_local, window_end_local=batch.window_end_local,
+        )
+        self.assertIn("Сб 5 дек – Вс 6 дек, 19:00", rendered[0])
+        self.assertNotIn("11:00", rendered[0])
+
+    async def test_weekly_and_weekend_pipeline_account_for_both_model_calls(self) -> None:
+        self.archive("public_chat", [self.message(
+            1, "В субботу 5 декабря в 19:00 собираемся на настольные игры!"
+        )])
+        self.digest.save(DigestSettings(target_channel_id=-100789, cursors={"public_chat": 200}))
+        es = EventsStore(self.root / "events.json")
+        es.update(enabled_sources=["community"])
+        config = BotConfig(CHATS_ARCHIVE_DIR=self.archive_dir)
+        no_holidays = AsyncMock(side_effect=AssertionError("community should not warm up UruguayAPI"))
+        for mode, expected_start in (("weekly", "2026-11-30"), ("weekend", "2026-12-05")):
+            with self.subTest(mode=mode):
+                async def generate(**kwargs):
+                    if "events" in kwargs["schema"]["properties"]:
+                        self.assertIn(f"{expected_start} .. 2026-12-06", kwargs["user_text"])
+                        return {"events": [_community_event()]}, "extractor", 31, 13
+                    self.assertIn("источник=community", kwargs["user_text"])
+                    return {"items": [{
+                        "event_ids": ["E1"], "topic": "community", "title": "Клуб настольных игр",
+                        "time_label": "", "venue": "", "price_label": "", "summary": "Открытая встреча.",
+                        "is_multiday": False,
+                    }]}, "curator", 51, 17
+
+                fake_bot = _FakeBot()
+                llm = AsyncMock(side_effect=generate)
+                outcome = await bot.perform_events_digest_run(
+                    fake_bot, mode=mode, notify_chat_ids=[123], active_events_store=es,
+                    active_digest_store=self.digest, active_chat_store=self.chats, active_cfg=config,
+                    active_llm_client=SimpleNamespace(generate_structured_json=llm),
+                    active_api_client=SimpleNamespace(fetch_holidays=no_holidays), now_utc=self.now,
+                )
+                self.assertEqual(outcome.status, "ok", outcome.error)
+                self.assertEqual((outcome.input_tokens, outcome.output_tokens), (82, 30))
+                self.assertIn("🤝 <b>Мероприятия комьюнити</b>", fake_bot.sent[0]["text"])
+                self.assertIn("🗓 Сб 5 дек, 19:00", fake_bot.sent[0]["text"])
+                self.assertIn("https://t.me/public_chat/1", fake_bot.sent[0]["text"])
+                self.assertIn("in 82 / out 30", fake_bot.sent[1]["text"])
+                self.assertEqual(llm.await_count, 2)
+        no_holidays.assert_not_awaited()
+        self.assertEqual((es.load().total_input_tokens, es.load().total_output_tokens), (164, 60))
+        self.assertEqual(self.digest.load().cursors, {"public_chat": 200})
 
 
 if __name__ == "__main__":
