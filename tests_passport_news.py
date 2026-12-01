@@ -403,7 +403,6 @@ class PassportPanelTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "pn:toggle",
                     "pn:doc",
-                    "pn:channel",
                     "pn:schedule",
                     "pn:test",
                     "pn:publish_now",
@@ -659,3 +658,65 @@ class PassportDryRunTests(unittest.IsolatedAsyncioTestCase):
                 datetime_mock.now.return_value.date.return_value = today
                 await bot.cb_passport_news_action(callback, state)
             self.assertIn("нет готового отчёта за <b>30.11.2026</b>", send_safe.await_args.args[2])
+
+    async def test_shared_channel_moved_to_general_settings(self) -> None:
+        from src.digest_store import DigestStore
+        from src.events_store import EventsSettings
+        from src.scheduler import ScheduleSettings
+
+        with tempfile.TemporaryDirectory() as storage:
+            storage_dir = Path(storage)
+            config = BotConfig(
+                STORAGE_DIR=storage_dir,
+                DIGEST_CONFIG_PATH=storage_dir / "digest.json",
+                SCHEDULE_CONFIG_PATH=storage_dir / "schedule.json",
+                EVENTS_CONFIG_PATH=storage_dir / "events.json",
+                ALLOWED_USER_IDS={1},
+            )
+            ds = DigestStore(config.DIGEST_CONFIG_PATH)
+            # Legacy passport channel override should yield to shared channel in DigestStore
+            update_passport_news_settings(config, channel_id=-1009999999999)
+            ds.set_target_channel(chat_id=-1001112223334, title="Shared News", username="shared_news", auto_enable=True)
+
+            loaded_pn = load_passport_news_settings(config)
+            self.assertEqual(loaded_pn.channel_id, -1001112223334)
+
+            mgr = bot.TelethonManager(config)
+            gdrive = MagicMock()
+            gdrive.get_cached_status.return_value = SimpleNamespace(configured=False, authorized=False, root_folder_name="")
+            sched = MagicMock()
+            sched.load.return_value = ScheduleSettings()
+            ev = MagicMock()
+            ev.load.return_value = EventsSettings()
+
+            with (
+                patch.object(bot, "cfg", config),
+                patch.object(bot, "digest_store", ds),
+                patch.object(bot, "gdrive_mgr", gdrive),
+            ):
+                settings_text, settings_kb = bot.build_settings_view(mgr, gdrive, sched, ds, ev)
+                settings_cbs = {btn.callback_data for row in settings_kb.inline_keyboard for btn in row}
+                self.assertIn("Канал публикаций:", settings_text)
+                self.assertIn("settings:channel", settings_cbs)
+                self.assertIn("settings:clear_channel", settings_cbs)
+
+                _, digest_kb = bot.build_digest_panel_view(ds.load(), ScheduleSettings(), [], bot_cfg=config)
+                digest_cbs = {btn.callback_data for row in digest_kb.inline_keyboard for btn in row}
+                self.assertNotIn("digest:set_channel", digest_cbs)
+                self.assertNotIn("digest:clear_channel", digest_cbs)
+
+                pn_text, pn_kb = bot.build_passport_news_panel(loaded_pn)
+                pn_cbs = {btn.callback_data for row in pn_kb.inline_keyboard for btn in row}
+                self.assertIn("Shared News", pn_text)
+                self.assertNotIn("pn:channel", pn_cbs)
+
+                clear_cb = SimpleNamespace(
+                    data="settings:clear_channel",
+                    from_user=SimpleNamespace(id=1),
+                    message=SimpleNamespace(bot=MagicMock(), chat=SimpleNamespace(id=1)),
+                    answer=AsyncMock(),
+                )
+                with patch.object(bot, "_show_settings_panel", new_callable=AsyncMock):
+                    await bot.cb_digest_clear_channel(clear_cb)
+                self.assertIsNone(ds.load().target_channel_id)
+                self.assertIsNone(load_passport_news_settings(config).channel_id)

@@ -125,6 +125,23 @@ def _format_events_status_short(
     return "⏸ выключена"
 
 
+def _format_target_channel_line(
+    dcfg: DigestSettings,
+    *,
+    fallback_channel_id: Optional[int] = None,
+    not_connected_hint: str = "🟡 <i>не подключён (настраивается в /settings)</i>",
+) -> str:
+    """Форматирует строку с общим целевым каналом публикаций."""
+    if dcfg.target_channel_id is not None:
+        ch_label = html.escape(dcfg.target_channel_label())
+        if dcfg.target_channel_username:
+            return f'📢 <a href="https://t.me/{html.escape(dcfg.target_channel_username)}">{ch_label}</a>'
+        return f"📢 <b>{ch_label}</b>"
+    if fallback_channel_id is not None:
+        return f"📢 <code>{fallback_channel_id}</code>"
+    return not_connected_hint
+
+
 def _format_passport_status_short(
     settings: PassportNewsSettings,
     bot_cfg: BotConfig,
@@ -763,14 +780,7 @@ def build_digest_panel_view(
     models_btn_text = "🤖 Модели Gemini" if is_gemini else "🤖 Модели LLM"
     engine_note_label = "Gemini" if is_gemini else "нейросетью"
 
-    if dcfg.target_channel_id is not None:
-        ch_label = html.escape(dcfg.target_channel_label())
-        if dcfg.target_channel_username:
-            ch_line = f'📢 <a href="https://t.me/{html.escape(dcfg.target_channel_username)}">{ch_label}</a>'
-        else:
-            ch_line = f"📢 <b>{ch_label}</b>"
-    else:
-        ch_line = "🟡 <i>не подключён</i>"
+    ch_line = _format_target_channel_line(dcfg)
 
     status_line = "🟢 <b>Включён</b> (публикуется автоматически после плановой выгрузки)" if dcfg.enabled else "⏸ <b>Выключен</b>"
     sched_line = html.escape(format_schedule_line(scfg))
@@ -838,12 +848,8 @@ def build_digest_panel_view(
     if dcfg.target_channel_id is not None:
         toggle_text = "⏸ Выключить автопубликацию" if dcfg.enabled else "▶️ Включить автопубликацию"
         rows.append([InlineKeyboardButton(text=toggle_text, callback_data="digest:toggle")])
-
-    channel_btn_text = "📢 Сменить канал" if dcfg.target_channel_id is not None else "📢 Подключить канал"
-    channel_row = [InlineKeyboardButton(text=channel_btn_text, callback_data="digest:set_channel")]
-    if dcfg.target_channel_id is not None:
-        channel_row.append(InlineKeyboardButton(text="🔌 Отключить канал", callback_data="digest:clear_channel"))
-    rows.append(channel_row)
+    else:
+        rows.append([InlineKeyboardButton(text="📢 Подключить канал в /settings", callback_data="menu:settings")])
 
     rows.append(
         [
@@ -1457,18 +1463,11 @@ def build_events_panel_view(
     if not ecfg.enabled and not ecfg.weekend_enabled:
         status_line = "⏸ <b>Выключена</b>"
     elif dcfg.target_channel_id is None:
-        status_line = "🟡 <b>Канал дайджеста не подключён</b>"
+        status_line = "🟡 <b>Канал публикаций не подключён</b>"
     else:
         status_line = "🟢 <b>Активна</b>"
 
-    if dcfg.target_channel_id is not None:
-        ch_label = html.escape(dcfg.target_channel_label())
-        if dcfg.target_channel_username:
-            ch_line = f'📢 <a href="https://t.me/{html.escape(dcfg.target_channel_username)}">{ch_label}</a>'
-        else:
-            ch_line = f"📢 <b>{ch_label}</b>"
-    else:
-        ch_line = "🟡 <i>не подключён (настраивается в /digest)</i>"
+    ch_line = _format_target_channel_line(dcfg)
 
     wd_full = WEEKDAY_NAMES_RU[ecfg.weekday]
     wknd_full = WEEKDAY_NAMES_RU[ecfg.weekend_weekday]
@@ -1542,7 +1541,7 @@ def build_events_panel_view(
         ]
     ]
     if dcfg.target_channel_id is None:
-        rows.append([InlineKeyboardButton(text="📢 Подключить канал в /digest", callback_data="menu:digest")])
+        rows.append([InlineKeyboardButton(text="📢 Подключить канал в /settings", callback_data="menu:settings")])
     rows.extend(
         [
             [
@@ -1621,6 +1620,7 @@ def build_passport_news_panel_view(
     bot_cfg: BotConfig,
     drive_authorized: bool,
     doc_title: str = "",
+    digest_cfg: Optional[DigestSettings] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Строит панель управления паспортными новостями (/passport_news)."""
     ready = settings.is_ready(bot_cfg, drive_authorized=drive_authorized)
@@ -1647,7 +1647,8 @@ def build_passport_news_panel_view(
     else:
         drive_line = "🟡 <i>не подключён (/gdrive)</i>"
 
-    channel_line = f"📢 <code>{settings.channel_id}</code>" if settings.channel_id else "🟡 <i>не указан</i>"
+    dcfg = digest_cfg.normalized() if digest_cfg is not None else DigestSettings()
+    channel_line = _format_target_channel_line(dcfg, fallback_channel_id=settings.channel_id)
     schedule_line = (
         f"<b>раз в 14 дней в {settings.run_time:%H:%M}</b> "
         f"(начало цикла: <b>{settings.first_date:%d.%m.%Y}</b>)"
@@ -1666,27 +1667,32 @@ def build_passport_news_panel_view(
         upcoming = next_passport_news_run(bot_cfg, settings, datetime.now(PASSPORT_TIMEZONE))
         lines.append(f"  └ ближайшая проверка: <b>{upcoming:%d.%m.%Y %H:%M}</b>")
 
-    buttons = [
+    buttons: List[List[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
                 text="⏸ Выключить автопубликацию" if settings.enabled else "▶️ Включить автопубликацию",
                 callback_data="pn:toggle",
             )
         ],
-        [
-            InlineKeyboardButton(text="📄 Документ", callback_data="pn:doc"),
-            InlineKeyboardButton(text="📢 Канал", callback_data="pn:channel"),
-        ],
-        [
-            InlineKeyboardButton(text="🗓 Расписание", callback_data="pn:schedule"),
-        ],
-        [
-            InlineKeyboardButton(text="🧪 Тест в личку", callback_data="pn:test"),
-            InlineKeyboardButton(text="🚀 Опубликовать", callback_data="pn:publish_now"),
-        ],
-        [
-            InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
-            InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
-        ],
     ]
+    if settings.channel_id is None:
+        buttons.append(
+            [InlineKeyboardButton(text="📢 Подключить канал в /settings", callback_data="menu:settings")]
+        )
+    buttons.extend(
+        [
+            [
+                InlineKeyboardButton(text="📄 Документ", callback_data="pn:doc"),
+                InlineKeyboardButton(text="🗓 Расписание", callback_data="pn:schedule"),
+            ],
+            [
+                InlineKeyboardButton(text="🧪 Тест в личку", callback_data="pn:test"),
+                InlineKeyboardButton(text="🚀 Опубликовать", callback_data="pn:publish_now"),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ В настройки", callback_data="menu:settings"),
+                InlineKeyboardButton(text="🏠 В меню", callback_data="menu:refresh"),
+            ],
+        ]
+    )
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)

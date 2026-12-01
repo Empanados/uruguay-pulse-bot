@@ -153,9 +153,8 @@ def load_passport_news_settings(config: BotConfig) -> PassportNewsSettings:
         doc_id = parse_passport_doc_id(config.PASSPORT_NEWS_DOC_ID)
     except ValueError:
         doc_id = ""
-    channel_id = config.PASSPORT_NEWS_CHANNEL_ID
-    if channel_id is None:
-        channel_id = DigestStore(config.DIGEST_CONFIG_PATH).load().target_channel_id
+    shared_channel_id = DigestStore(config.DIGEST_CONFIG_PATH).load().target_channel_id
+    channel_id = shared_channel_id if shared_channel_id is not None else config.PASSPORT_NEWS_CHANNEL_ID
     if not str(channel_id).startswith("-100"):
         channel_id = None
     defaults = PassportNewsSettings(
@@ -168,7 +167,8 @@ def load_passport_news_settings(config: BotConfig) -> PassportNewsSettings:
             f"{data.get('first_date', first_date)} {data.get('run_time', run_time.strftime('%H:%M'))}"
         )
         doc_id = data.get("doc_id", doc_id)
-        channel_id = data.get("channel_id", channel_id)
+        if shared_channel_id is None:
+            channel_id = data.get("channel_id", channel_id)
         return PassportNewsSettings(
             data.get("enabled", defaults.enabled) is True,
             first_date,

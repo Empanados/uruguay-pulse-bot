@@ -54,6 +54,7 @@ from src.bot_views import (
     _format_digest_status_short as _views_format_digest_status_short,
     _format_events_status_short as _views_format_events_status_short,
     _format_passport_status_short as _views_format_passport_status_short,
+    _format_target_channel_line as _views_format_target_channel_line,
     _format_last_general_sync_line,
     _format_remove_prompt,
     _is_channel_entry,
@@ -226,7 +227,6 @@ class BotStates(StatesGroup):
     waiting_digest_models = State()
     waiting_passport_doc = State()
     waiting_passport_schedule = State()
-    waiting_passport_channel = State()
 
 
 def is_user_allowed(
@@ -769,6 +769,7 @@ def build_settings_view(
 
     sched_line = html.escape(format_schedule_line(active_sched.load()))
     digest_cfg = active_digest.load()
+    channel_line = _views_format_target_channel_line(digest_cfg, not_connected_hint="🟡 не подключён")
     digest_line = _format_digest_status_short(digest_cfg)
     events_line = _format_events_status_short(active_events.load(), digest_cfg)
     passport_line = _format_passport_status_short(
@@ -780,16 +781,23 @@ def build_settings_view(
         f"• 🔑 Telegram-аккаунт: {tg_status}\n"
         f"• ☁️ Google Диск: {gd_line}\n"
         f"• ⏰ Автовыгрузка: {sched_line}\n"
+        f"• 📢 Канал публикаций: {channel_line}\n"
         f"• 📰 Дайджест в канал: {digest_line}\n"
         f"• 🎭 Афиша мероприятий: {events_line}\n"
         f"• 🛂 Паспортные новости: {passport_line}\n\n"
         "Выберите раздел:"
     )
+    channel_btn_text = "📢 Сменить канал" if digest_cfg.target_channel_id is not None else "📢 Подключить канал"
+    channel_row = [InlineKeyboardButton(text=channel_btn_text, callback_data="settings:channel")]
+    if digest_cfg.target_channel_id is not None:
+        channel_row.append(InlineKeyboardButton(text="🔌 Отключить канал", callback_data="settings:clear_channel"))
+
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🔑 Telegram-аккаунт", callback_data="menu:auth")],
             [InlineKeyboardButton(text="☁️ Google Диск", callback_data="menu:gdrive")],
             [InlineKeyboardButton(text="⏰ Расписание", callback_data="menu:schedule")],
+            channel_row,
             [InlineKeyboardButton(text="📰 Дайджест в канал", callback_data="menu:digest")],
             [InlineKeyboardButton(text="🎭 Афиша мероприятий", callback_data="menu:events")],
             [InlineKeyboardButton(text="🛂 Паспортные новости", callback_data="menu:passport_news")],
@@ -3369,6 +3377,7 @@ def build_passport_news_panel(settings: PassportNewsSettings | None = None, titl
         bot_cfg=cfg,
         drive_authorized=gdrive_mgr.has_authorized_token(),
         doc_title=title,
+        digest_cfg=digest_store.load(),
     )
 
 
@@ -5130,34 +5139,47 @@ async def cb_digest_set_sched(callback: CallbackQuery) -> None:
     await callback.answer(f"Расписание включено: раз в {hours} {format_hours_unit(hours)}")
 
 
+@router.callback_query(F.data == "settings:channel")
 @router.callback_query(F.data == "digest:set_channel")
 async def cb_digest_set_channel(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
     await state.set_state(BotStates.waiting_digest_channel)
+    await state.update_data(channel_return_to="digest" if callback.data == "digest:set_channel" else "settings")
     if callback.message:
+        back_cb = "menu:digest" if callback.data == "digest:set_channel" else "menu:settings"
+        back_label = "⬅️ К дайджесту" if callback.data == "digest:set_channel" else "⬅️ В настройки"
         await send_safe_message(
             callback.message.bot,
             callback.message.chat.id,
-            "📢 <b>Подключение канала для дайджестов</b>\n\n"
+            "📢 <b>Подключение канала публикаций</b>\n\n"
+            "Этот канал используется для автопубликации дайджеста, афиши и паспортных новостей.\n"
             "Убедитесь, что этот бот добавлен в администраторы вашего канала "
             "с правом <b>«Публикация сообщений»</b>, и затем:\n"
             "• отправьте <code>@username</code> канала (или ссылку <code>https://t.me/...</code>), <b>либо</b>\n"
             "• просто <b>перешлите сюда любой пост</b> из этого канала.\n\n"
             "Для отмены: /cancel",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=back_label, callback_data=back_cb)]]
+            ),
         )
     await callback.answer()
 
 
+@router.callback_query(F.data == "settings:clear_channel")
 @router.callback_query(F.data == "digest:clear_channel")
 async def cb_digest_clear_channel(callback: CallbackQuery) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
     digest_store.clear_target_channel()
+    update_passport_news_settings(cfg, channel_id=None)
     if callback.message:
-        await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+        if callback.data == "digest:clear_channel":
+            await _show_digest_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
+        else:
+            await _show_settings_panel(callback.message.bot, callback.message.chat.id, edit_target=callback.message)
     await callback.answer("Канал отключён")
 
 
@@ -5318,14 +5340,20 @@ async def fsm_digest_channel(message: Message, state: FSMContext) -> None:
         )
         return
 
+    fsm_data = await state.get_data()
+    return_to = fsm_data.get("channel_return_to", "settings")
     updated = digest_store.set_target_channel(
         chat_id=target_chat.id,
         title=getattr(target_chat, "title", None),
         username=getattr(target_chat, "username", None),
         auto_enable=True,
     )
+    update_passport_news_settings(cfg, channel_id=None)
     await state.clear()
-    text, kb = build_digest_panel_view(updated, schedule_store.load(), chat_store.list_chats(), bot_cfg=cfg)
+    if return_to == "digest":
+        text, kb = build_digest_panel_view(updated, schedule_store.load(), chat_store.list_chats(), bot_cfg=cfg)
+    else:
+        text, kb = build_settings_view(telethon_mgr, gdrive_mgr, schedule_store, digest_store, events_store)
     await send_safe_message(
         message.bot,
         message.chat.id,
@@ -5668,12 +5696,6 @@ async def cb_passport_news_action(callback: CallbackQuery, state: FSMContext) ->
             "<code>YYYY-MM-DD HH:MM</code>.\n"
             f"Текущее значение: <code>{settings.first_date:%Y-%m-%d} {settings.run_time:%H:%M}</code>.",
         ),
-        "pn:channel": (
-            BotStates.waiting_passport_channel,
-            "📢 <b>Канал для паспортных новостей</b>\n\n"
-            "Перешлите пост из канала или пришлите его <code>@username</code> либо числовой ID (<code>-100...</code>).\n"
-            "<i>Боту нужно право публиковать сообщения.</i>",
-        ),
     }
     selection = prompts.get(callback.data)
     await _safe_callback_answer(callback)
@@ -5688,7 +5710,6 @@ async def cb_passport_news_action(callback: CallbackQuery, state: FSMContext) ->
 
 @router.message(BotStates.waiting_passport_doc)
 @router.message(BotStates.waiting_passport_schedule)
-@router.message(BotStates.waiting_passport_channel)
 async def fsm_passport_news_settings(message: Message, state: FSMContext) -> None:
     if not message.from_user or not is_user_allowed(message.from_user.id):
         return
@@ -5700,25 +5721,8 @@ async def fsm_passport_news_settings(message: Message, state: FSMContext) -> Non
         elif current == BotStates.waiting_passport_schedule.state:
             first_date, run_time = parse_passport_schedule(raw_text)
             update_passport_news_settings(cfg, first_date=first_date, run_time=run_time)
-        else:
-            channel_ref, error = _parse_digest_channel_input(message)
-            if channel_ref is None:
-                raise ValueError(error)
-            chat = await message.bot.get_chat(channel_ref)
-            if chat.type != ChatType.CHANNEL:
-                raise ValueError("Укажите Telegram-канал.")
-            me = await message.bot.me()
-            member = await message.bot.get_chat_member(chat.id, me.id)
-            if not getattr(member, "can_post_messages", False):
-                raise ValueError("Добавьте бота в администраторы канала с правом публикации.")
-            update_passport_news_settings(cfg, channel_id=chat.id)
     except ValueError as exc:
         await send_safe_message(message.bot, message.chat.id, f"⚠️ {html.escape(str(exc))}")
-        return
-    except TelegramAPIError:
-        await send_safe_message(
-            message.bot, message.chat.id, "⚠️ Не удалось проверить канал. Убедитесь, что у бота есть доступ."
-        )
         return
 
     await state.clear()
