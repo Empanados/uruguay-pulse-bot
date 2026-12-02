@@ -306,17 +306,22 @@ def build_chats_menu_view(chats: List[Dict]) -> tuple[str, InlineKeyboardMarkup]
         f"Отслеживаемых публичных источников: <b>{len(chats)}</b>\n"
         "Выберите действие:"
     )
-    rows: List[List[InlineKeyboardButton]] = [
+    rows: List[List[InlineKeyboardButton]] = []
+    if chats:
+        rows.append([InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")])
+    rows.extend(
         [
-            InlineKeyboardButton(
-                text=f"🌐 Список источников ({len(chats)})",
-                callback_data="menu:list:public:0",
-            ),
-        ],
-        [
-            InlineKeyboardButton(text="➕ Добавить публичный чат", callback_data="menu:add"),
-        ],
-    ]
+            [
+                InlineKeyboardButton(
+                    text=f"🌐 Список источников ({len(chats)})",
+                    callback_data="menu:list:public:0",
+                ),
+            ],
+            [
+                InlineKeyboardButton(text="➕ Добавить публичный чат", callback_data="menu:add"),
+            ],
+        ]
+    )
     if chats:
         rows.append([InlineKeyboardButton(text="🗑 Удалить чат", callback_data="menu:remove")])
     rows.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu:refresh")])
@@ -325,24 +330,16 @@ def build_chats_menu_view(chats: List[Dict]) -> tuple[str, InlineKeyboardMarkup]
 
 def build_main_menu_keyboard(chats: List[Dict]) -> InlineKeyboardMarkup:
     chats_label = f"💬 Чаты ({len(chats)})" if chats else "💬 Чаты"
-    first_row: List[InlineKeyboardButton] = [
-        InlineKeyboardButton(text=chats_label, callback_data="menu:chats"),
-    ]
-    if chats:
-        first_row.append(
-            InlineKeyboardButton(text="🔄 Синхронизировать все", callback_data="dl:__all__")
-        )
-
     rows: List[List[InlineKeyboardButton]] = [
-        first_row,
+        [
+            InlineKeyboardButton(text=chats_label, callback_data="menu:chats"),
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
+        ],
         [
             InlineKeyboardButton(text="📰 Дайджест", callback_data="menu:digest"),
             InlineKeyboardButton(text="🎭 Афиша", callback_data="menu:events"),
         ],
         [InlineKeyboardButton(text="🛂 Паспортные новости", callback_data="menu:passport_news")],
-        [
-            InlineKeyboardButton(text="⚙️ Настройки", callback_data="menu:settings"),
-        ],
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

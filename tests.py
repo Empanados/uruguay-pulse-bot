@@ -571,12 +571,11 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 kb = bot.build_main_menu_keyboard(chats)
                 flat_callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
                 flat_texts = [btn.text for row in kb.inline_keyboard for btn in row]
-                flat_btns = [(btn.text, btn.callback_data) for row in kb.inline_keyboard for btn in row]
                 self.assertEqual(
                     [(btn.text, btn.callback_data) for btn in kb.inline_keyboard[0]],
-                    [("💬 Чаты (1)", "menu:chats"), ("🔄 Синхронизировать все", "dl:__all__")],
+                    [("💬 Чаты (1)", "menu:chats"), ("⚙️ Настройки", "menu:settings")],
                 )
-                self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), flat_btns)
+                self.assertNotIn("dl:__all__", flat_callbacks)
                 self.assertNotIn("dl:uruguays", flat_callbacks)
                 self.assertNotIn("menu:download", flat_callbacks)
                 self.assertFalse(any("Синхронизировать @uruguays" in t for t in flat_texts))
@@ -594,9 +593,15 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 self.assertNotIn("menu:schedule", flat_callbacks)
                 self.assertNotIn("menu:auth", flat_callbacks)
 
+                _, empty_chats_kb = bot.build_chats_menu_view([])
+                empty_chats_cbs = [btn.callback_data for row in empty_chats_kb.inline_keyboard for btn in row]
+                self.assertNotIn("dl:__all__", empty_chats_cbs)
+
                 chats_text, chats_kb = bot.build_chats_menu_view(chats)
                 chats_cbs = [btn.callback_data for row in chats_kb.inline_keyboard for btn in row]
+                chats_btns = [(btn.text, btn.callback_data) for row in chats_kb.inline_keyboard for btn in row]
                 self.assertIn("Управление чатами", chats_text)
+                self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), chats_btns)
                 self.assertIn("menu:list:public:0", chats_cbs)
                 self.assertNotIn("menu:list:private:0", chats_cbs)
                 self.assertIn("menu:add", chats_cbs)
@@ -620,7 +625,7 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 ]
                 multi_kb = bot.build_main_menu_keyboard(multi_chats)
                 multi_btns = [(btn.text, btn.callback_data) for row in multi_kb.inline_keyboard for btn in row]
-                self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), multi_btns)
+                self.assertNotIn(("🔄 Синхронизировать все", "dl:__all__"), multi_btns)
                 self.assertNotIn("dl:uruguays", [cb for _, cb in multi_btns])
                 self.assertNotIn("menu:download", [cb for _, cb in multi_btns])
 
@@ -628,7 +633,7 @@ class TestTelethonAuthAndBotHelpers(unittest.TestCase):
                 many_kb = bot.build_main_menu_keyboard(many_chats)
                 many_cbs = [btn.callback_data for row in many_kb.inline_keyboard for btn in row]
                 many_texts = [btn.text for row in many_kb.inline_keyboard for btn in row]
-                self.assertIn("dl:__all__", many_cbs)
+                self.assertNotIn("dl:__all__", many_cbs)
                 self.assertNotIn("menu:download", many_cbs)
                 self.assertFalse(any("Выбрать чат для синхронизации" in t for t in many_texts))
 
@@ -2113,7 +2118,11 @@ class MultiChatAddRemoveTests(unittest.TestCase):
             edited_text, edited_kb = edited[0]
             self.assertNotIn("Выберите чат", edited_text)
             edited_btns = [(b.text, b.callback_data) for row in edited_kb.inline_keyboard for b in row]
-            self.assertIn(("🔄 Синхронизировать все", "dl:__all__"), edited_btns)
+            self.assertEqual(
+                [(b.text, b.callback_data) for b in edited_kb.inline_keyboard[0]],
+                [("💬 Чаты (2)", "menu:chats"), ("⚙️ Настройки", "menu:settings")],
+            )
+            self.assertNotIn(("🔄 Синхронизировать все", "dl:__all__"), edited_btns)
             self.assertFalse(any(cb_data.startswith("dl:") and cb_data != "dl:__all__" for _, cb_data in edited_btns))
             self.assertNotIn("menu:download", [cb_data for _, cb_data in edited_btns])
 
