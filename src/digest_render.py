@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import html
 import logging
 import re
@@ -361,7 +361,10 @@ def _strip_redundant_category_prefix(text: str) -> str:
     """Убирает дублирующий заголовок рубрики в начале буллита ('Документы и законы: ...')."""
     if not text:
         return ""
-    stripped = _REDUNDANT_CATEGORY_PREFIX_RE.sub("", text, count=1).strip()
+    stripped, prefix_count = _REDUNDANT_CATEGORY_PREFIX_RE.subn("", text, count=1)
+    stripped = stripped.strip()
+    if prefix_count:
+        stripped = _LEADING_BULLET_RE.sub("", stripped)
     if not stripped:
         return text
     if stripped[0].islower():
@@ -412,6 +415,41 @@ _STOP_WORDS = frozenset(
     }
 )
 _WORD_TOKEN_RE = re.compile(r"[a-zа-яё0-9]{3,}", re.IGNORECASE)
+_DATE_MONTHS = {
+    name: month
+    for month, name in enumerate(
+        "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(),
+        start=1,
+    )
+}
+_EXPLICIT_DATE_RE = re.compile(
+    r"(?<![\w./:])(?:"
+    r"(?P<iso>\d{4}-\d{2}-\d{2})"
+    r"|(?P<day>\d{1,2})(?:"
+    r"(?P<sep>[./])(?P<month>\d{1,2})(?:(?P=sep)(?P<numeric_year>\d{4}))?"
+    rf"|\s+(?P<name>{'|'.join(_DATE_MONTHS)})(?:\s+(?P<named_year>\d{{4}}))?"
+    r"))(?![\w/]|\.\d)",
+    re.IGNORECASE,
+)
+_EXPLICIT_TIME_RE = re.compile(r"(?<![\w:])([01]?\d|2[0-3]):([0-5]\d)(?![\w:])")
+
+
+def _explicit_dates(text: str) -> set[tuple[int | None, int, int]]:
+    dates = set()
+    for match in _EXPLICIT_DATE_RE.finditer(text):
+        try:
+            if match["iso"]:
+                parsed = date.fromisoformat(match["iso"])
+                year = parsed.year
+            else:
+                raw_year = match["numeric_year"] or match["named_year"]
+                year = int(raw_year) if raw_year else None
+                month = int(match["month"]) if match["month"] else _DATE_MONTHS[match["name"].lower()]
+                parsed = date(year if year is not None else 2000, month, int(match["day"]))
+        except ValueError:
+            continue
+        dates.add((year, parsed.month, parsed.day))
+    return dates
 
 
 def _significant_tokens(text: str) -> set[str]:
@@ -430,6 +468,15 @@ def _items_lexically_similar(text_a: str, text_b: str) -> bool:
         return False
     inter = ta & tb
     if len(inter) < 4:
+        return False
+    dates_a, dates_b = _explicit_dates(text_a), _explicit_dates(text_b)
+    if dates_a and dates_b and dates_a != dates_b:
+        return False
+    times_a, times_b = (
+        {(int(hour), int(minute)) for hour, minute in _EXPLICIT_TIME_RE.findall(text)}
+        for text in (text_a, text_b)
+    )
+    if times_a and times_b and times_a != times_b:
         return False
     jaccard = len(inter) / len(ta | tb)
     overlap = len(inter) / min(len(ta), len(tb))

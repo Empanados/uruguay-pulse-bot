@@ -4145,6 +4145,102 @@ class DigestChannelTests(unittest.TestCase):
         )
         self.assertIn(expected_named, ev_posts_named[0])
 
+    def test_digest_instruction_requires_citations_to_match_each_item(self) -> None:
+        from src.digest_llm import build_digest_system_instruction
+
+        instruction = build_digest_system_instruction()
+        self.assertIn(
+            "Все теги в source_ids одного пункта ОБЯЗАНЫ относиться строго к одной "
+            "и той же новости, обсуждению или мероприятию.",
+            instruction,
+        )
+        self.assertIn("Каждая ссылка должна соответствовать всему тексту пункта", instruction)
+        self.assertIn(
+            "НЕ объединяй разные мероприятия из разных сообщений в один пункт",
+            instruction,
+        )
+        self.assertIn(
+            "из отдельного сообщения оформляй ОТДЕЛЬНЫМ пунктом в items со СВОИМ source_ids",
+            instruction,
+        )
+        self.assertIn("ТОЛЬКО если все они анонсированы в ОДНОМ И ТОМ ЖЕ исходном сообщении", instruction)
+
+    def test_digest_redundant_events_prefix_does_not_leave_a_double_bullet(self) -> None:
+        from src.digest_render import (
+            VerifiedItem,
+            VerifiedSourceDigest,
+            _strip_redundant_category_prefix,
+            render_digest_messages,
+        )
+
+        text = "**Афиша:**\n  ◦ Кордон (Монтевидео): зефир\n  ◦ Пунта-дель-Эсте: йога"
+        expected = "Кордон (Монтевидео): зефир\n  ◦ Пунта-дель-Эсте: йога"
+        self.assertEqual(_strip_redundant_category_prefix(text), expected)
+
+        url = "https://t.me/diaspora_uy/9"
+        source = VerifiedSourceDigest(
+            username="diaspora_uy",
+            title="Диаспора",
+            is_channel=False,
+            total_new_messages=1,
+            items=[VerifiedItem(text=text, citations=[(9, url)], category="events")],
+        )
+        posts = render_digest_messages(
+            [source],
+            total_public_sources=1,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+        )
+        self.assertEqual(len(posts), 1)
+        self.assertNotIn("• ◦ ", posts[0])
+        self.assertIn(f'• {expected} <a href="{url}">[1]</a>', posts[0])
+
+    def test_digest_lexical_fallback_keeps_separate_event_sessions(self) -> None:
+        from src.digest_render import (
+            VerifiedItem,
+            VerifiedSourceDigest,
+            _items_lexically_similar,
+            _render_category_block_lines,
+        )
+
+        norte = "**Урок танго:** Начальный урок аргентинского танго 5 декабря в 18:00 в студии Norte."
+        sur = "**Урок танго:** Начальный урок аргентинского танго 8 декабря в 18:00 в студии Sur."
+        self.assertFalse(_items_lexically_similar(norte, sur))
+        self.assertFalse(_items_lexically_similar(norte, norte.replace("18:00", "19:00")))
+        self.assertFalse(_items_lexically_similar(norte, norte.replace("18:00", "18:00 и 19:00")))
+        self.assertTrue(_items_lexically_similar(norte, norte + " Нужна запись."))
+        self.assertTrue(_items_lexically_similar(norte, norte.replace("5 декабря", "05/12")))
+
+        for first_date, second_date in (("05.12", "08.12"), ("05/12", "08/12"), ("2026-12-05", "2026-12-08")):
+            with self.subTest(first_date=first_date, second_date=second_date):
+                first = norte.replace("5 декабря", first_date)
+                second = sur.replace("8 декабря", second_date)
+                self.assertFalse(_items_lexically_similar(first, second))
+
+        entries = []
+        expected_urls = {}
+        for username, text, date_text in (("studio_norte", norte, "5 декабря"), ("studio_sur", sur, "8 декабря")):
+            url = f"https://t.me/{username}/1"
+            item = VerifiedItem(text=text, citations=[(1, url)], category="events")
+            source = VerifiedSourceDigest(
+                username=username,
+                title=username,
+                is_channel=True,
+                total_new_messages=1,
+                items=[item],
+            )
+            entries.append((source, item))
+            expected_urls[date_text] = url
+
+        _, bullets = _render_category_block_lines("events", entries)
+        self.assertEqual(len(bullets), 2)
+        for date_text, url in expected_urls.items():
+            with self.subTest(date=date_text):
+                matching_lines = [bullet.render(1)[0] for bullet in bullets if date_text in bullet.body_html]
+                self.assertEqual(len(matching_lines), 1)
+                self.assertTrue(matching_lines[0].startswith("• "))
+                self.assertEqual(re.findall(r'href="([^"]+)"', matching_lines[0]), [url])
+
     def test_smart_cross_source_deduplication_llm_and_lexical_fallback(self) -> None:
         from src.digest_llm import GeminiDigestClient
         from src.digest_prep import IndexedMessage, PreparedSource
