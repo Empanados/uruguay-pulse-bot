@@ -8,6 +8,10 @@ venv/
 
 # Environment
 .env
+.env.*
+!.env.example
+*.pem
+*.key
 
 # Data and local index
 data/*.json
