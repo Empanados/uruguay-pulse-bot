@@ -7465,6 +7465,86 @@ class PollSupportTests(unittest.TestCase):
         self.assertIn("Опросы-сборы", sys_prompt)
         self.assertIn("events", sys_prompt)
 
+    def test_digest_prompts_require_self_contained_context(self):
+        from src.digest_llm import (
+            GeminiDigestClient,
+            _build_map_system_instruction,
+            build_digest_system_instruction,
+        )
+
+        digest_prompt = build_digest_system_instruction()
+        self.assertIn("САМОДОСТАТОЧНОСТЬ", digest_prompt)
+        self.assertIn("названия источников скрыты за ссылками [1]", digest_prompt)
+        self.assertIn("Запрещены безликие отсылки вроде «офлайн-встреча чата»", digest_prompt)
+        self.assertIn("формат и/или название чата/канала/сообщества", digest_prompt)
+        self.assertIn("**Встреча чата «<Название>»:**", digest_prompt)
+        self.assertIn(
+            "указывай суть или формат события (если они есть в источнике) "
+            "и организатора либо название чата/сообщества из источника",
+            digest_prompt,
+        )
+        self.assertIn(
+            "не оставляй без пояснения формулировку «встреча чата» и не додумывай отсутствующие детали",
+            digest_prompt,
+        )
+
+        map_prompt = _build_map_system_instruction()
+        self.assertIn("Каждый facts[].text должен быть понятен сам по себе без заголовка «Источник: ...»", map_prompt)
+        self.assertIn(
+            "(название чата/сообщества/ветки, тему или формат встречи, название сервиса), "
+            "если они есть в тексте или заголовке",
+            map_prompt,
+        )
+        self.assertIn("безликие фразы вроде «встреча чата»", map_prompt)
+
+        captured_payloads = []
+
+        async def fake_request(model: str, payload: dict) -> tuple[int, str]:
+            captured_payloads.append(payload)
+            return 200, json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"text": '{"clusters": [], "drop_ids": []}'}]},
+                        }
+                    ]
+                }
+            )
+
+        client = GeminiDigestClient("fake-key", max_retries=0, request_fn=fake_request)
+        asyncio.run(
+            client.deduplicate_items(
+                [
+                    {
+                        "id": "I1",
+                        "category": "events",
+                        "source_title": "Настолки Уругвай",
+                        "text": "Офлайн-встреча чата пройдёт в Mercado Ferrando.",
+                    },
+                    {"id": "I2", "category": "finance", "text": "**Itaú:** Банк обновил тарифы."},
+                ]
+            )
+        )
+
+        self.assertEqual(len(captured_payloads), 1)
+        dedup_prompt = captured_payloads[0]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("САМОДОСТАТОЧНОСТЬ", dedup_prompt)
+        self.assertIn("полностью понятен без названия источника", dedup_prompt)
+        self.assertIn(
+            "отсылку к самому источнику вроде «офлайн-встреча чата», «встреча участников» "
+            "или «админ канала», уточни его через кластер с одним ID "
+            '{"item_ids": ["I5"], "merged_text": "..."}, раскрыв название чата/канала из source_title без домыслов',
+            dedup_prompt,
+        )
+        self.assertIn(
+            "Не подставляй source_title вместо стороннего сервиса, банка или объекта, "
+            "если в тексте тезиса его название не указано, и не додумывай отсутствующие факты",
+            dedup_prompt,
+        )
+        self.assertIn("В каждом merged_text сохраняй короткий жирный якорь", dedup_prompt)
+        self.assertIn("**Тема (2–4 слова):**", dedup_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
