@@ -1,5 +1,5 @@
 [project]
-name = "tg-sum-bot"
+name = "uruguay-pulse-bot"
 version = "0.1.0"
 description = "Telegram Chat History Downloader Bot with Google NotebookLM Markdown Export"
 readme = "README.md"

@@ -1300,7 +1300,7 @@ class TestGoogleDriveAndScheduler(unittest.TestCase):
                 home_resp = await client.get("/")
                 self.assertEqual(home_resp.status, 200)
                 home_body = await home_resp.text()
-                self.assertIn("tg-sum-bot", home_body)
+                self.assertIn("uruguay-pulse-bot", home_body)
                 self.assertIn('href="/privacy"', home_body)
                 self.assertIn('content="verifyTok_999"', home_body)
 

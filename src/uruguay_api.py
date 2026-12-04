@@ -225,7 +225,7 @@ class UruguayApiClient:
             )
             self._session = aiohttp.ClientSession(
                 timeout=timeout,
-                headers={"User-Agent": "tg-sum-bot/1.0"},
+                headers={"User-Agent": "uruguay-pulse-bot/1.0"},
             )
             self._owns_session = True
         return self._session

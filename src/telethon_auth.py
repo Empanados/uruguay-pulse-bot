@@ -167,7 +167,7 @@ class TelethonManager:
             StringSession(session_str),
             api_id,
             api_hash,
-            device_model="tg-sum-bot",
+            device_model="uruguay-pulse-bot",
             system_version="Railway",
             app_version="1.0.0",
             receive_updates=False,

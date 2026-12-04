@@ -92,7 +92,7 @@ def normalize_site_verification_token(raw: str) -> str:
 
 
 def render_home_html(site_verification: str = "", base_url: str = "") -> str:
-    """Генерирует HTML главной страницы приложения tg-sum-bot для Google OAuth Branding."""
+    """Генерирует HTML главной страницы приложения uruguay-pulse-bot для Google OAuth Branding."""
     token = normalize_site_verification_token(site_verification)
     meta_tag = (
         f'\n  <meta name="google-site-verification" content="{html.escape(token, quote=True)}">'
@@ -109,15 +109,15 @@ def render_home_html(site_verification: str = "", base_url: str = "") -> str:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">{meta_tag}
-  <title>tg-sum-bot — Telegram Chat Archive to Google Drive</title>
+  <title>uruguay-pulse-bot — Telegram Chat Archive to Google Drive</title>
   <style>{_BASE_STYLE}</style>
 </head>
 <body>
   <main>
     <div class="badge">Personal Self-Hosted Automation</div>
-    <h1>tg-sum-bot</h1>
+    <h1>uruguay-pulse-bot</h1>
     <p>
-      <strong>tg-sum-bot</strong> is a private, single-owner Telegram bot that exports text messages from
+      <strong>uruguay-pulse-bot</strong> is a private, single-owner Telegram bot that exports text messages from
       owner-selected public Telegram channels and chats into Markdown (<code>.md</code>) files formatted for
       Google NotebookLM and saves them directly into the owner's Google Drive.
     </p>
@@ -161,26 +161,26 @@ def render_privacy_html(contact_email: str = "") -> str:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Privacy Policy — tg-sum-bot</title>
+  <title>Privacy Policy — uruguay-pulse-bot</title>
   <style>{_BASE_STYLE}</style>
 </head>
 <body>
   <main>
     <div class="badge">Privacy Policy</div>
-    <h1>Privacy Policy for tg-sum-bot</h1>
+    <h1>Privacy Policy for uruguay-pulse-bot</h1>
     <p><em>Effective date: November 13, 2026</em></p>
 
     <h2>1. Overview &amp; Single-Owner Operation</h2>
     <p>
-      <strong>tg-sum-bot</strong> is a private, self-hosted personal automation tool operated solely by its owner.
+      <strong>uruguay-pulse-bot</strong> is a private, self-hosted personal automation tool operated solely by its owner.
       Access to the Telegram bot is restricted exclusively to the configured owner Telegram user ID(s).
     </p>
 
     <h2>2. Google User Data Accessed</h2>
     <p>
-      When authorized by the owner via Google OAuth 2.0, tg-sum-bot requests only the
+      When authorized by the owner via Google OAuth 2.0, uruguay-pulse-bot requests only the
       <code>https://www.googleapis.com/auth/drive.file</code> permission. This scope grants access strictly to the
-      folder and Markdown (<code>.md</code>) archive files created by tg-sum-bot itself on the owner's Google Drive.
+      folder and Markdown (<code>.md</code>) archive files created by uruguay-pulse-bot itself on the owner's Google Drive.
       The application does not access, read, modify, or delete any unrelated files on the owner's Google Drive.
     </p>
 
@@ -193,7 +193,7 @@ def render_privacy_html(contact_email: str = "") -> str:
 
     <h2>4. Google API Services User Data Policy</h2>
     <p>
-      tg-sum-bot's use and transfer to any other app of information received from Google APIs will adhere to the
+      uruguay-pulse-bot's use and transfer to any other app of information received from Google APIs will adhere to the
       <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
       including the Limited Use requirements.
     </p>
@@ -202,7 +202,7 @@ def render_privacy_html(contact_email: str = "") -> str:
     <p>{contact_block}</p>
 
     <footer>
-      <a href="/">&larr; Back to tg-sum-bot Home</a>
+      <a href="/">&larr; Back to uruguay-pulse-bot Home</a>
     </footer>
   </main>
 </body>

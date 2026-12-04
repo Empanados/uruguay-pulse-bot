@@ -1257,7 +1257,7 @@ wheels = [
 ]
 
 [[package]]
-name = "tg-sum-bot"
+name = "uruguay-pulse-bot"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
