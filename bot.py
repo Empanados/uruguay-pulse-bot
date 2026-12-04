@@ -85,6 +85,7 @@ from src.bot_views import (
     build_schedule_timezone_keyboard,
     format_chat_sync_report,
 )
+from src.cerca_events import CercaEventsProvider
 from src.chat_downloader import is_private_chat_key, load_chat_archive, prune_chat_archive
 from src.chat_store import (
     ChatListStore,
@@ -116,6 +117,7 @@ from src.events_store import (
     EventsSettings,
     EventsStore,
     MONTEVIDEO_CATEGORY_LABELS_RU,
+    WEEKEND_FRIDAY_START_TIME,
 )
 from src.uruguay_api import UruguayApiClient, build_uruguay_source_registry
 from src.gdrive_client import (
@@ -1884,12 +1886,23 @@ async def perform_events_digest_run(
         )
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         now_local = ref_utc.astimezone(ZoneInfo(ecfg.timezone))
+        first_day_start_time = None
         if is_weekend:
-            days_to_sat = 0 if now_local.weekday() == 5 else (5 - now_local.weekday()) % 7
-            weekend_start_date = now_local.date() + timedelta(days=days_to_sat)
-            fetch_lookahead = max(effective_lookahead, days_to_sat + effective_lookahead - 1)
+            if now_local.weekday() == 5:
+                weekend_start_date = now_local.date()
+            else:
+                days_to_friday = (ecfg.weekend_weekday - now_local.weekday()) % 7
+                weekend_start_date = now_local.date() + timedelta(days=days_to_friday)
+                first_day_start_time = WEEKEND_FRIDAY_START_TIME
+                effective_lookahead += 1
+            fetch_lookahead = max(
+                effective_lookahead,
+                (weekend_start_date - now_local.date()).days + effective_lookahead - 1,
+            )
+            weekend_end_date = weekend_start_date + timedelta(days=effective_lookahead - 1)
         else:
             weekend_start_date = None
+            weekend_end_date = None
             fetch_lookahead = effective_lookahead
 
         if active_llm_client is None and not acfg.has_llm_credentials(dry_run=dry_run):
@@ -1957,6 +1970,10 @@ async def perform_events_digest_run(
             registry = build_uruguay_source_registry(
                 api_client, redtickets_details=acfg.URUGUAY_API_REDTICKETS_DETAILS
             )
+            registry.register(CercaEventsProvider(
+                window=(weekend_start_date, weekend_end_date)
+                if weekend_start_date is not None and weekend_end_date is not None else None,
+            ))
             cs = active_chat_store or (
                 ChatListStore(acfg.CHATS_LIST_PATH, acfg.CHATS_ARCHIVE_DIR, acfg.CHATS_SEED_PATH)
                 if acfg is not cfg else chat_store
@@ -1969,10 +1986,7 @@ async def perform_events_digest_run(
                 timezone_name=ecfg.timezone,
                 lookback_days=acfg.COMMUNITY_EVENTS_LOOKBACK_DAYS,
                 window_start_override=weekend_start_date,
-                window_end_override=(
-                    weekend_start_date + timedelta(days=effective_lookahead - 1)
-                    if weekend_start_date is not None else None
-                ),
+                window_end_override=weekend_end_date,
             ))
 
         try:
@@ -2035,6 +2049,7 @@ async def perform_events_digest_run(
                 timezone_name=ecfg.timezone,
                 now_utc=ref_utc,
                 window_start_override=weekend_start_date,
+                first_day_start_time=first_day_start_time,
             )
 
             if not batch.events:

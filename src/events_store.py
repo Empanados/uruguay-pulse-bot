@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 import json
 import logging
 import os
@@ -24,6 +24,7 @@ ALL_EVENT_SOURCES: Tuple[str, ...] = (
     "antel_arena",
     "sodre",
     "community",
+    "cerca",
 )
 
 EVENT_SOURCE_LABELS: Dict[str, str] = {
@@ -34,6 +35,7 @@ EVENT_SOURCE_LABELS: Dict[str, str] = {
     "antel_arena": "Antel Arena",
     "sodre": "SODRE",
     "community": "Комьюнити (чаты)",
+    "cerca": "Cerca (@diaspora_uy_bot)",
 }
 
 ALL_MONTEVIDEO_CATEGORIES: Tuple[str, ...] = (
@@ -93,6 +95,7 @@ HARDCODED_WEEKLY_LOOKAHEAD_DAYS = 7
 HARDCODED_WEEKEND_WEEKDAY = 4
 HARDCODED_WEEKEND_RUN_TIME = "12:00"
 HARDCODED_WEEKEND_LOOKAHEAD_DAYS = 2
+WEEKEND_FRIDAY_START_TIME = time(14, 0)
 
 DEFAULT_EVENTS_MAX_MESSAGES = 1
 MIN_EVENTS_MAX_MESSAGES = 1
@@ -198,6 +201,7 @@ class EventsSettings:
     weekend_last_run_status: Optional[str] = None
     weekend_last_run_summary: Optional[str] = None
     community_source_migrated: bool = False
+    cerca_source_migrated: bool = False
 
     def normalized(self, fallback_tz: str = DEFAULT_BOT_TIMEZONE) -> "EventsSettings":
         clean_tz = normalize_timezone_name(self.timezone, default=fallback_tz)
@@ -252,6 +256,7 @@ class EventsSettings:
                 str(self.weekend_last_run_summary) if self.weekend_last_run_summary else None
             ),
             community_source_migrated=self.community_source_migrated is True,
+            cerca_source_migrated=self.cerca_source_migrated is True,
         )
 
 
@@ -290,7 +295,9 @@ class EventsStore:
                 self._cached_stat_key = None
                 self._cached_settings = None
                 return EventsSettings(
-                    timezone=self.default_timezone, community_source_migrated=True
+                    timezone=self.default_timezone,
+                    community_source_migrated=True,
+                    cerca_source_migrated=True,
                 ).normalized(self.default_timezone)
 
             stat_key = self._stat_key()
@@ -365,12 +372,19 @@ class EventsStore:
                 weekend_last_run_status=raw.get("weekend_last_run_status"),
                 weekend_last_run_summary=raw.get("weekend_last_run_summary"),
                 community_source_migrated=raw.get("community_source_migrated") is True,
+                cerca_source_migrated=raw.get("cerca_source_migrated") is True,
             ).normalized(self.default_timezone)
 
+            new_sources = set()
             if not loaded.community_source_migrated:
-                enabled = set(loaded.enabled_sources) | {"community"}
-                loaded.enabled_sources = [source for source in ALL_EVENT_SOURCES if source in enabled]
+                new_sources.add("community")
                 loaded.community_source_migrated = True
+            if not loaded.cerca_source_migrated:
+                new_sources.add("cerca")
+                loaded.cerca_source_migrated = True
+            if new_sources:
+                enabled = set(loaded.enabled_sources) | new_sources
+                loaded.enabled_sources = [source for source in ALL_EVENT_SOURCES if source in enabled]
                 return self.save(loaded, notify=False)
 
             self._cached_stat_key = stat_key

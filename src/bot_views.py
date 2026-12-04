@@ -19,6 +19,7 @@ from src.events_store import (
     MONTEVIDEO_CATEGORY_LABELS_RU,
     WEEKDAY_NAMES_RU,
     WEEKDAY_SHORT_RU,
+    WEEKEND_FRIDAY_START_TIME,
 )
 from src.gdrive_client import GDriveLiveSyncResult, GDriveStatus, GDriveUploadResult
 from src.passport_news import (
@@ -1481,7 +1482,8 @@ def build_events_panel_view(
 
     wknd_icon = "🟢" if ecfg.weekend_enabled else "⏸"
     wknd_sched = (
-        f"{wknd_icon} <b>Афиша выходных:</b> {wknd_full} в {ecfg.weekend_run_time}, {ecfg.weekend_lookahead_days} дн. (Сб–Вс)"
+        f"{wknd_icon} <b>Афиша выходных:</b> {wknd_full} в {ecfg.weekend_run_time}, "
+        f"Пт с {WEEKEND_FRIDAY_START_TIME:%H:%M} – Вс"
     )
     if ecfg.weekend_enabled:
         wknd_sched += f"\n  └ след. запуск: <b>{next_weekend_local.strftime('%d.%m.%Y %H:%M')}</b>"

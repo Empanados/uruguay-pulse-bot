@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import html
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -380,18 +380,21 @@ def _resolve_event_datetimes(ev: RawEvent, tz: ZoneInfo) -> Optional[Tuple[datet
 
 
 def _infer_theme_hint(ev: RawEvent, title: str, description: str) -> str:
-    if ev.source == "community":
+    if ev.source == "community" or ev.is_community:
         return "community"
     slug = (ev.category_slug or "").strip().lower()
-    if slug == "deportes" or "deporte" in slug:
+    if slug == "sport" or "deporte" in slug:
         return "sports"
-    if slug in ("musica", "música", "conciertos"):
+    if slug in ("musica", "música", "conciertos", "concert"):
         return "music_party"
-    if slug in ("cine", "audiovisual", "exposiciones", "artes-visuales", "museos"):
+    if slug in ("cine", "audiovisual", "exposiciones", "artes-visuales", "museos", "art"):
         return "cinema_art"
     if slug in ("artes-escenicas", "teatro", "danza", "literatura"):
         return "culture_theater"
-    if slug in ("ferias", "carnaval", "recreacion", "turismo", "gastronomia", "envejecimiento-activo"):
+    if slug in (
+        "ferias", "carnaval", "recreacion", "turismo", "gastronomia", "envejecimiento-activo",
+        "festival", "food", "tour",
+    ):
         return "city_festivals"
 
     if ev.source in ("teatro_solis", "sodre"):
@@ -503,6 +506,7 @@ def prepare_events_batch(
     timezone_name: str = "America/Montevideo",
     now_utc: Optional[datetime] = None,
     window_start_override: Optional[date] = None,
+    first_day_start_time: Optional[time] = None,
 ) -> PreparedEventsBatch:
     """Filter, normalize, deduplicate, and index raw events for the target window."""
     tz = ZoneInfo(timezone_name)
@@ -531,8 +535,8 @@ def prepare_events_batch(
     fuzzy_index: Dict[Tuple[str, date], List[int]] = {}
     untimed_sessions: Set[int] = set()
 
-    # Merge reposts into the official records, preserving their source and theme.
-    for raw in sorted(raw_events, key=lambda event: event.source == "community"):
+    # Prefer official records when merging imported listings and chat reposts.
+    for raw in sorted(raw_events, key=lambda event: (event.source == "community", event.source == "cerca")):
         if raw.source == "montevideo" and allowed_cats is not None:
             if raw.category_slug not in allowed_cats:
                 dropped_category += 1
@@ -554,6 +558,16 @@ def prepare_events_batch(
         if not (start_local.date() <= window_end and end_local.date() >= window_start):
             dropped_out_of_window += 1
             continue
+        if first_day_start_time is not None and start_local.date() <= window_start:
+            starts_after_cutoff = (
+                start_local.date() == window_start and has_time and start_local.time() >= first_day_start_time
+            )
+            continues_from_earlier_day = (
+                start_local.date() < window_start and end_local.date() > window_start
+            )
+            if not (starts_after_cutoff or continues_from_earlier_day):
+                dropped_out_of_window += 1
+                continue
 
         title = _sanitize_text(raw.title)
         if not title:
@@ -615,6 +629,8 @@ def prepare_events_batch(
                 untimed_sessions.add(matched_idx)
         else:
             _merge_event_into(deduped[matched_idx], candidate)
+            if raw.is_community:
+                deduped[matched_idx].theme_hint = "community"
             if has_time:
                 untimed_sessions.discard(matched_idx)
             deduped_count += 1

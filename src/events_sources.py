@@ -22,6 +22,7 @@ class RawEvent:
     category_slug: str = ""
     description: str = ""
     price_info: str = ""
+    is_community: bool = False
 
 
 @dataclass

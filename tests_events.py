@@ -22,6 +22,7 @@ from src.bot_views import (
     build_events_sources_view,
 )
 from src.config import BotConfig
+from src.cerca_events import CercaEventsProvider
 from src.chat_downloader import load_chat_archive, save_chat_archive_atomic, serialize_message
 from src.chat_store import ChatListStore
 from src.community_events import CommunityEventsProvider, _Candidate, _clock_times, _date_anchors, _verify_event
@@ -82,6 +83,58 @@ class _FakeBot:
         return SimpleNamespace(message_id=len(self.sent))
 
 
+class TestCercaEvents(unittest.IsolatedAsyncioTestCase):
+    async def test_feed_keeps_community_and_general_cards_separate(self) -> None:
+        now = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("America/Montevideo"))
+        friday, sunday = date(2026, 12, 4), date(2026, 12, 6)
+        shared_fields = {
+            "dateTime": {"timestampValue": "2026-12-05T00:00:00Z"},
+            "category": {"stringValue": "concert"},
+        }
+        documents = {
+            "meetup": {**shared_fields, "title": {"stringValue": "Встреча участников"}},
+            "concert": {**shared_fields, "title": {"stringValue": "Городской концерт"}},
+            "cancelled": {
+                **shared_fields, "title": {"stringValue": "Отменённый концерт"},
+                "isCancelled": {"booleanValue": True},
+            },
+        }
+
+        async def query(_session, request):
+            filters = {
+                entry["fieldFilter"]["field"]["fieldPath"]: entry["fieldFilter"]["value"]
+                for entry in request["structuredQuery"]["where"]["compositeFilter"]["filters"]
+                if entry["fieldFilter"]["op"] == "EQUAL"
+            }
+            self.assertEqual(filters["country"], {"stringValue": "uy"})
+            self.assertEqual(filters["isPublished"], {"booleanValue": True})
+            if "source" in filters:
+                self.assertEqual(filters["source"], {"stringValue": "user"})
+                return {"meetup": shared_fields}
+            return documents
+
+        with patch("src.cerca_events._run_query", side_effect=query):
+            result = await CercaEventsProvider(window=(friday, sunday)).fetch(lookahead_days=3, now_local=now)
+
+        self.assertEqual([(ev.title, ev.is_community) for ev in result.events], [
+            ("Встреча участников", True), ("Городской концерт", False),
+        ])
+        batch = prepare_events_batch(
+            result.events, [], now_utc=now, lookahead_days=3, window_start_override=friday,
+            first_day_start_time=bot.WEEKEND_FRIDAY_START_TIME,
+        )
+        meetup, concert = batch.events
+        sections, dropped = verify_events_items([
+            {"event_ids": [meetup.event_id], "title": meetup.title, "topic": "music_party"},
+            {"event_ids": [concert.event_id], "title": concert.title, "topic": "community"},
+            {"event_ids": [meetup.event_id, concert.event_id], "title": "Смешанная карточка"},
+        ], batch)
+        self.assertEqual(dropped, 1)
+        self.assertEqual(sections["2026-12-04"][0].title, concert.title)
+        self.assertEqual(sections["community"][0].date_label, "Пт 4 дек, 21:00")
+        self.assertEqual(sections["community"][0].primary_url, "https://cerca.media/s/event_meetup")
+
+
 class TestEventsStoreAndConfig(unittest.TestCase):
     def test_defaults_and_config_env(self) -> None:
         settings = EventsSettings()
@@ -95,7 +148,7 @@ class TestEventsStoreAndConfig(unittest.TestCase):
         self.assertNotIn("institucional", settings.categories_filter)
         self.assertEqual(len(settings.categories_filter), 10)
         self.assertEqual(tuple(settings.enabled_sources), ALL_EVENT_SOURCES)
-        self.assertEqual(len(settings.enabled_sources), 7)
+        self.assertEqual(len(settings.enabled_sources), 8)
 
         with tempfile.TemporaryDirectory() as tmp:
             env = {
@@ -136,13 +189,17 @@ class TestEventsStoreAndConfig(unittest.TestCase):
 
             path.write_text(json.dumps({"enabled_sources": ["sodre", "montevideo"], "total_runs": 4}))
             migrated = store.load()
-            self.assertEqual(migrated.enabled_sources, ["montevideo", "sodre", "community"])
+            self.assertEqual(migrated.enabled_sources, ["montevideo", "sodre", "community", "cerca"])
             self.assertEqual(migrated.total_runs, 4)
             self.assertTrue(json.loads(path.read_text())["community_source_migrated"])
+            self.assertTrue(json.loads(path.read_text())["cerca_source_migrated"])
             self.assertFalse(wake.is_set())
 
             store.update(enabled_sources=["sodre"])
             self.assertEqual(EventsStore(path).load().enabled_sources, ["sodre"])
+
+            path.write_text(json.dumps({"enabled_sources": ["sodre"], "community_source_migrated": True}))
+            self.assertEqual(EventsStore(path).load().enabled_sources, ["sodre", "cerca"])
 
     def test_persistence_permissions_corrupt_backup_and_wake_event(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1253,12 +1310,17 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(ran_again)
 
-            # perform_events_digest_run(mode="weekend") on Friday at noon covers Sat-Sun (28.11 - 29.11)
+            # The Friday edition includes starts from 14:00 local, including the cutoff.
             class _WeekendRegistry:
                 async def fetch_enabled(self, enabled_ids, *, lookahead_days, now_local, warmup_fn=None):
                     from src.events_sources import AggregatedFetchResult
 
-                    assert lookahead_days == 2
+                    assert lookahead_days == (3 if now_local.weekday() == 4 else 2)
+                    fri_events = [
+                        RawEvent("cerca", "Friday morning", start_iso="2026-11-27T16:59:00Z"),
+                        RawEvent("cerca", "Friday at cutoff", start_iso="2026-11-27T17:00:00Z"),
+                        RawEvent("cerca", "Friday without a time", date_local_hint=date(2026, 11, 27)),
+                    ]
                     ev_sat = RawEvent(
                         source="montevideo",
                         title="Sat Show",
@@ -1267,27 +1329,29 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
                         category_slug="musica",
                     )
                     return AggregatedFetchResult(
-                        events=[ev_sat],
+                        events=[*fri_events, ev_sat],
                         source_results=[SourceFetchResult(source_id="montevideo", ok=True, events=[ev_sat])],
                     )
 
             async def wknd_llm_req(model: str, payload: dict) -> tuple[int, str]:
+                prompt = payload["contents"][0]["parts"][0]["text"]
+                self.assertNotIn("Friday morning", prompt)
+                self.assertNotIn("Friday without a time", prompt)
+                sat_id = re.search(r"\[(E\d+)\].*Sat Show", prompt)[1]
+                friday = re.search(r"\[(E\d+)\].*Friday at cutoff", prompt)
+                items = [{
+                    "event_ids": [sat_id],
+                    "topic": "music_party",
+                    "title": "Субботний концерт",
+                    "time_label": "20:00",
+                }]
+                if friday:
+                    items.append({"event_ids": [friday[1]], "title": "Пятничный концерт", "time_label": "14:00"})
                 return 200, json.dumps({
                     "candidates": [{
                         "content": {
                             "parts": [{
-                                "text": json.dumps({
-                                    "items": [{
-                                        "event_ids": ["E1"],
-                                        "topic": "music_party",
-                                        "is_multiday": False,
-                                        "title": "Субботний концерт",
-                                        "time_label": "20:00",
-                                        "venue": "Teatro Solís",
-                                        "price_label": "Бесплатно",
-                                        "summary": "Отличный вечер.",
-                                    }]
-                                })
+                                "text": json.dumps({"items": items})
                             }]
                         }
                     }],
@@ -1318,7 +1382,9 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome.status, "ok")
             self.assertEqual(outcome.published_messages, 1)
             msg_html = fake_bot.sent[0]["text"]
-            self.assertIn("🎭 <b>#Афиша на выходные (28.11 – 29.11)</b>", msg_html)
+            self.assertIn("🎭 <b>#Афиша на выходные (27.11 – 29.11)</b>", msg_html)
+            self.assertIn("🗓 <b>Пятница, 27 ноября</b>", msg_html)
+            self.assertIn("Пятничный концерт", msg_html)
             self.assertIn("🗓 <b>Суббота, 28 ноября</b>", msg_html)
             # Saturday midnight misfire catch-up MUST still cover Sat-Sun (28.11 - 29.11)
             # and manual weekend run (record_stats=True) must update weekend_last_run_* without overwriting weekly last_run_*
@@ -1765,11 +1831,11 @@ class TestCommunityEvents(unittest.IsolatedAsyncioTestCase):
 
         clubs = [ev.event_id for ev in batch.events if ev.title == "Клуб"]
         opera = next(ev.event_id for ev in batch.events if ev.title == "Опера")
-        mixed_sections, _ = verify_events_items([{
+        mixed_sections, mixed_dropped = verify_events_items([{
             "event_ids": [opera, clubs[0]], "title": "Клуб и опера", "topic": "community",
         }], batch)
-        self.assertEqual(mixed_sections["community"][0].primary_url, common)
-        self.assertEqual(mixed_sections["community"][0].date_label, "Сб 5 дек, 19:00")
+        self.assertEqual(mixed_sections, {})
+        self.assertEqual(mixed_dropped, 1)
 
         trimmed = render_events_messages(
             sections, window_start_local=batch.window_start_local,
@@ -1799,7 +1865,7 @@ class TestCommunityEvents(unittest.IsolatedAsyncioTestCase):
         es.update(enabled_sources=["community"])
         config = BotConfig(CHATS_ARCHIVE_DIR=self.archive_dir)
         no_holidays = AsyncMock(side_effect=AssertionError("community should not warm up UruguayAPI"))
-        for mode, expected_start in (("weekly", "2026-11-30"), ("weekend", "2026-12-05")):
+        for mode, expected_start in (("weekly", "2026-11-30"), ("weekend", "2026-12-04")):
             with self.subTest(mode=mode):
                 async def generate(**kwargs):
                     if "events" in kwargs["schema"]["properties"]:

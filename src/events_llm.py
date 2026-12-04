@@ -84,7 +84,7 @@ def build_events_system_instruction(
         volume_hint = "~30+ карточек (до 3 сообщений Telegram)"
 
     period_phrase = (
-        "ближайших выходных (суббота и воскресенье)"
+        "ближайших выходных и пятницы с 14:00, когда пятница входит в окно афиши"
         if is_weekend
         else "предстоящей недели"
     )
@@ -121,8 +121,9 @@ def build_events_system_instruction(
         "   - cinema_art: кинопоказы, выставки, музеи, галереи, планетарий, визуальное искусство;\n"
         "   - city_festivals: городские фестивали, ярмарки, уличные праздники, прогулки и семейные события;\n"
         "   - sports: спортивные мероприятия, забеги, турниры и матчи;\n"
-        "   - community: мероприятия от местного комьюнити из публичных чатов (источник=community). "
-        "Приоритетно включай эти события с topic=community и группируй их отдельно от других источников.\n"
+        "   - community: мероприятия комьюнити (тема=community во входных данных). "
+        "Приоритетно включай эти события с topic=community. В одной карточке используй только теги "
+        "событий комьюнити либо только теги общих событий. Источник Cerca содержит оба типа.\n"
         "   Не дублируй одно событие в разных карточках.\n"
         "8. ФОРМАТ ПОЛЕЙ КАРТОЧКИ:\n"
         "   - title: лаконичное чистое название без даты, тегов и markdown;\n"
@@ -178,7 +179,7 @@ async def generate_events_digest(
     if intro:
         intro += "\n\n"
     is_weekend = str(mode or "weekly").strip().lower() == "weekend"
-    scope_text = "ближайших выходных" if is_weekend else "недели"
+    scope_text = "указанного периода" if is_weekend else "недели"
     user_text = (
         f"{intro}Отбери и оформи лучшие события {scope_text} в JSON по схеме:\n\n"
         f"<events_data_{nonce}>\n{formatted_block}\n</events_data_{nonce}>"

@@ -273,19 +273,20 @@ def verify_events_items(
             continue
 
         community_pairs = [
-            (eid, ev) for eid, ev in matched_pairs if getattr(ev, "source", None) == "community"
+            (eid, ev) for eid, ev in matched_pairs
+            if getattr(ev, "theme_hint", None) == "community" or getattr(ev, "source", None) == "community"
         ]
-        is_community = bool(community_pairs) and (
-            topic == "community" or len(community_pairs) == len(matched_pairs)
-        )
+        if community_pairs and len(community_pairs) != len(matched_pairs):
+            dropped_count += 1
+            continue
+        is_community = bool(community_pairs)
         if is_community:
             topic = "community"
         elif topic == "community":
             topic = "city_festivals"
-        primary_pairs = community_pairs if is_community else matched_pairs
         start_dts = [
             ev.start_local
-            for _, ev in primary_pairs
+            for _, ev in matched_pairs
             if isinstance(getattr(ev, "start_local", None), datetime)
         ]
         sort_dt = min(start_dts) if start_dts else datetime.min
@@ -314,10 +315,10 @@ def verify_events_items(
         seen_id_sets.add(ids_key)
         seen_titles.add(title_key)
 
-        first_ev = primary_pairs[0][1]
+        first_ev = matched_pairs[0][1]
         primary_url = _event_primary_url(first_ev)
         if not primary_url:
-            for _, ev in primary_pairs[1:]:
+            for _, ev in matched_pairs[1:]:
                 cand = _event_primary_url(ev)
                 if cand:
                     primary_url = cand
