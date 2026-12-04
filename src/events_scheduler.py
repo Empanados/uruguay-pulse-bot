@@ -89,11 +89,11 @@ def _get_due_slot_for(
     if updated_utc is not None and slot_utc < updated_utc:
         return None
 
-    slot_key = key_builder(weekday, run_time, slot_date)
-    if last_slot_key == slot_key:
+    # Each edition has one slot per local date, even if its scheduled time changes.
+    if last_slot_key and last_slot_key.endswith(f"_{slot_date.isoformat()}"):
         return None
 
-    return slot_key, slot_local_dt
+    return key_builder(weekday, run_time, slot_date), slot_local_dt
 
 
 def _compute_next_run_for(

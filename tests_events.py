@@ -87,7 +87,7 @@ class TestEventsStoreAndConfig(unittest.TestCase):
         settings = EventsSettings()
         self.assertFalse(settings.enabled)
         self.assertEqual(settings.weekday, 6)
-        self.assertEqual(settings.run_time, "20:00")
+        self.assertEqual(settings.run_time, "12:00")
         self.assertEqual(settings.lookahead_days, 7)
         self.assertEqual(settings.max_messages, 1)
         self.assertEqual(tuple(settings.categories_filter), DEFAULT_EVENT_CATEGORIES)
@@ -160,10 +160,10 @@ class TestEventsStoreAndConfig(unittest.TestCase):
             )
             self.assertTrue(wake.is_set())
             self.assertEqual(s1.weekday, 6)
-            self.assertEqual(s1.run_time, "20:00")
+            self.assertEqual(s1.run_time, "12:00")
             self.assertEqual(s1.lookahead_days, 7)
             self.assertEqual(s1.weekend_weekday, 4)
-            self.assertEqual(s1.weekend_run_time, "20:00")
+            self.assertEqual(s1.weekend_run_time, "12:00")
             self.assertEqual(s1.weekend_lookahead_days, 2)
             self.assertEqual(s1.max_messages, 2)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
@@ -201,10 +201,10 @@ class TestEventsStoreAndConfig(unittest.TestCase):
             self.assertTrue(pinned.enabled)
             self.assertTrue(pinned.weekend_enabled)
             self.assertEqual(pinned.weekday, 6)
-            self.assertEqual(pinned.run_time, "20:00")
+            self.assertEqual(pinned.run_time, "12:00")
             self.assertEqual(pinned.lookahead_days, 7)
             self.assertEqual(pinned.weekend_weekday, 4)
-            self.assertEqual(pinned.weekend_run_time, "20:00")
+            self.assertEqual(pinned.weekend_run_time, "12:00")
             self.assertEqual(pinned.weekend_lookahead_days, 2)
 
             # Corrupt JSON creates .corrupt.<ts> backup and returns defaults
@@ -233,52 +233,55 @@ class TestEventsStoreAndConfig(unittest.TestCase):
 class TestEventsScheduler(unittest.IsolatedAsyncioTestCase):
     async def test_due_slot_misfire_grace_and_guards(self) -> None:
         tz = ZoneInfo("America/Montevideo")
-        settings = EventsSettings(enabled=True, weekday=6, run_time="20:00", timezone="America/Montevideo")
+        settings = EventsSettings(enabled=True, weekday=6, run_time="12:00", timezone="America/Montevideo")
 
-        # Exact match: Sun 2026-11-29 20:00 -03:00
-        sun_20 = datetime(2026, 11, 29, 20, 0, tzinfo=tz).astimezone(timezone.utc)
-        due = get_due_events_slot(settings, now_utc=sun_20)
+        # Exact match: Sun 2026-11-29 12:00 -03:00
+        sun_noon = datetime(2026, 11, 29, 12, 0, tzinfo=tz).astimezone(timezone.utc)
+        self.assertIsNone(get_due_events_slot(settings, now_utc=sun_noon - timedelta(minutes=1)))
+        due = get_due_events_slot(settings, now_utc=sun_noon)
         self.assertIsNotNone(due)
-        self.assertEqual(due[0], "weekly_6_20:00_2026-11-29")
+        self.assertEqual(due[0], "weekly_6_12:00_2026-11-29")
 
-        # Within 12h misfire grace: Mon 06:00 (10h after Sun 20:00)
-        mon_06 = datetime(2026, 11, 30, 6, 0, tzinfo=tz).astimezone(timezone.utc)
-        due_catchup = get_due_events_slot(settings, now_utc=mon_06)
+        # Within 12h misfire grace: Sun 22:00 (10h after Sun 12:00)
+        sun_22 = datetime(2026, 11, 29, 22, 0, tzinfo=tz).astimezone(timezone.utc)
+        due_catchup = get_due_events_slot(settings, now_utc=sun_22)
         self.assertIsNotNone(due_catchup)
-        self.assertEqual(due_catchup[0], "weekly_6_20:00_2026-11-29")
+        self.assertEqual(due_catchup[0], "weekly_6_12:00_2026-11-29")
 
-        # Past 12h misfire grace: Mon 09:00 (13h after Sun 20:00)
-        mon_09 = datetime(2026, 11, 30, 9, 0, tzinfo=tz).astimezone(timezone.utc)
-        self.assertIsNone(get_due_events_slot(settings, now_utc=mon_09))
-        nxt = compute_next_events_run(settings, now_utc=mon_09)
-        self.assertEqual(nxt.date(), date(2026, 12, 6))
+        # Past 12h misfire grace: Mon 01:00 (13h after Sun 12:00)
+        mon_01 = datetime(2026, 11, 30, 1, 0, tzinfo=tz).astimezone(timezone.utc)
+        self.assertIsNone(get_due_events_slot(settings, now_utc=mon_01))
+        nxt = compute_next_events_run(settings, now_utc=mon_01)
+        self.assertEqual(nxt, datetime(2026, 12, 6, 12, 0, tzinfo=tz))
 
         # No firing when updated_at > slot_utc
         reconfigured = EventsSettings(
             enabled=True,
             weekday=6,
-            run_time="20:00",
+            run_time="12:00",
             timezone="America/Montevideo",
-            updated_at=(sun_20 + timedelta(minutes=5)).isoformat(),
+            updated_at=(sun_noon + timedelta(minutes=5)).isoformat(),
         )
-        self.assertIsNone(get_due_events_slot(reconfigured, now_utc=mon_06))
+        self.assertIsNone(get_due_events_slot(reconfigured, now_utc=sun_22))
 
         # No duplicate fire when last_slot_key matches
         already_ran = EventsSettings(
             enabled=True,
             weekday=6,
-            run_time="20:00",
+            run_time="12:00",
             timezone="America/Montevideo",
-            last_slot_key=build_events_slot_key(6, "20:00", date(2026, 11, 29)),
+            last_slot_key=build_events_slot_key(6, "12:00", date(2026, 11, 29)),
         )
-        self.assertIsNone(get_due_events_slot(already_ran, now_utc=mon_06))
+        self.assertIsNone(get_due_events_slot(already_ran, now_utc=sun_22))
+        already_ran.last_slot_key = build_events_slot_key(6, "20:00", date(2026, 11, 29))
+        self.assertIsNone(get_due_events_slot(already_ran, now_utc=sun_22))
 
     async def test_scheduler_tick_skips_when_can_run_false(self) -> None:
         tz = ZoneInfo("America/Montevideo")
-        sun_20 = datetime(2026, 11, 29, 20, 0, tzinfo=tz).astimezone(timezone.utc)
+        sun_noon = datetime(2026, 11, 29, 12, 0, tzinfo=tz).astimezone(timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
             store = EventsStore(Path(tmp) / "events.json")
-            store.save(EventsSettings(enabled=True, weekday=6, run_time="20:00"))
+            store.save(EventsSettings(enabled=True, weekday=6, run_time="12:00"))
             called = False
 
             async def _run_cb(slot_key: str):
@@ -290,7 +293,7 @@ class TestEventsScheduler(unittest.IsolatedAsyncioTestCase):
                 store,
                 _run_cb,
                 can_run=lambda: False,
-                now_utc=sun_20,
+                now_utc=sun_noon,
             )
             self.assertFalse(ran)
             self.assertFalse(called)
@@ -300,18 +303,18 @@ class TestEventsScheduler(unittest.IsolatedAsyncioTestCase):
                 store,
                 _run_cb,
                 can_run=lambda: True,
-                now_utc=sun_20,
+                now_utc=sun_noon,
             )
             self.assertTrue(ran2)
             self.assertTrue(called)
-            self.assertEqual(store.load().last_slot_key, "weekly_6_20:00_2026-11-29")
+            self.assertEqual(store.load().last_slot_key, "weekly_6_12:00_2026-11-29")
 
     async def test_default_disabled_does_not_trigger_scheduler(self) -> None:
         tz = ZoneInfo("America/Montevideo")
-        sun_20 = datetime(2026, 11, 29, 20, 0, tzinfo=tz).astimezone(timezone.utc)
-        default_settings = EventsSettings(weekday=6, run_time="20:00", timezone="America/Montevideo")
+        sun_noon = datetime(2026, 11, 29, 12, 0, tzinfo=tz).astimezone(timezone.utc)
+        default_settings = EventsSettings(weekday=6, run_time="12:00", timezone="America/Montevideo")
         self.assertFalse(default_settings.enabled)
-        self.assertIsNone(get_due_events_slot(default_settings, now_utc=sun_20))
+        self.assertIsNone(get_due_events_slot(default_settings, now_utc=sun_noon))
 
         with tempfile.TemporaryDirectory() as tmp:
             store = EventsStore(Path(tmp) / "events.json")
@@ -327,7 +330,7 @@ class TestEventsScheduler(unittest.IsolatedAsyncioTestCase):
                 store,
                 _run_cb,
                 can_run=lambda: True,
-                now_utc=sun_20,
+                now_utc=sun_noon,
             )
             self.assertFalse(ran)
             self.assertFalse(called)
@@ -506,9 +509,9 @@ class TestEventsPrepAndHolidays(unittest.TestCase):
             compute_events_window(sat_daytime, 7),
             (date(2026, 11, 29), date(2026, 12, 5)),
         )
-        # Sunday 20:00 -> Mon 30.11 .. Sun 06.12
+        # Sunday 12:00 -> Mon 30.11 .. Sun 06.12
         self.assertEqual(
-            compute_events_window(datetime(2026, 11, 29, 20, 0, tzinfo=tz), 7),
+            compute_events_window(datetime(2026, 11, 29, 12, 0, tzinfo=tz), 7),
             (date(2026, 11, 30), date(2026, 12, 6)),
         )
         # Monday 10:00 -> Tue 01.12 .. Mon 07.12
@@ -1187,12 +1190,12 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
 
     async def test_weekend_schedule_store_scheduler_and_run(self) -> None:
         tz = ZoneInfo("America/Montevideo")
-        # Friday 2026-11-27 20:00 Montevideo
-        fri_evening_utc = datetime(2026, 11, 27, 20, 0, tzinfo=tz).astimezone(timezone.utc)
-        # Saturday 2026-11-28 06:00 Montevideo (10h after Friday 20:00 -> within 12h grace)
-        sat_morning_ok_utc = datetime(2026, 11, 28, 6, 0, tzinfo=tz).astimezone(timezone.utc)
-        # Saturday 2026-11-28 09:00 Montevideo (13h after Friday 20:00 -> past 12h grace)
-        sat_morning_late_utc = datetime(2026, 11, 28, 9, 0, tzinfo=tz).astimezone(timezone.utc)
+        # Friday 2026-11-27 12:00 Montevideo
+        fri_noon_utc = datetime(2026, 11, 27, 12, 0, tzinfo=tz).astimezone(timezone.utc)
+        # Saturday 2026-11-28 00:00 Montevideo (at the 12h grace limit)
+        sat_midnight_utc = datetime(2026, 11, 28, 0, 0, tzinfo=tz).astimezone(timezone.utc)
+        # Saturday 2026-11-28 01:00 Montevideo (past 12h grace)
+        sat_late_utc = datetime(2026, 11, 28, 1, 0, tzinfo=tz).astimezone(timezone.utc)
 
         with tempfile.TemporaryDirectory() as tmp:
             es = EventsStore(Path(tmp) / "events.json")
@@ -1202,7 +1205,7 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
             defaults = es.load()
             self.assertFalse(defaults.weekend_enabled)
             self.assertEqual(defaults.weekend_weekday, 4)
-            self.assertEqual(defaults.weekend_run_time, "20:00")
+            self.assertEqual(defaults.weekend_run_time, "12:00")
             self.assertEqual(defaults.weekend_lookahead_days, 2)
 
             with patch.dict(
@@ -1220,36 +1223,37 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(_format_events_status_short(defaults, ds.load(), cfg), "⏸ выключена")
             wknd_only = es.update(
                 weekend_enabled=True,
-                now_utc=datetime(2026, 11, 27, 19, 0, tzinfo=tz).astimezone(timezone.utc),
+                now_utc=datetime(2026, 11, 27, 11, 0, tzinfo=tz).astimezone(timezone.utc),
             )
-            self.assertEqual(_format_events_status_short(wknd_only, ds.load(), cfg), "🟢 вых. Пт 20:00")
+            self.assertEqual(_format_events_status_short(wknd_only, ds.load(), cfg), "🟢 вых. Пт 12:00")
 
             # Due slot checks
-            due = get_due_weekend_slot(wknd_only, now_utc=fri_evening_utc)
+            self.assertIsNone(get_due_weekend_slot(wknd_only, now_utc=fri_noon_utc - timedelta(minutes=1)))
+            due = get_due_weekend_slot(wknd_only, now_utc=fri_noon_utc)
             self.assertIsNotNone(due)
-            self.assertEqual(due[0], build_weekend_slot_key(4, "20:00", date(2026, 11, 27)))
-            self.assertIsNotNone(get_due_weekend_slot(wknd_only, now_utc=sat_morning_ok_utc))
-            self.assertIsNone(get_due_weekend_slot(wknd_only, now_utc=sat_morning_late_utc))
+            self.assertEqual(due[0], build_weekend_slot_key(4, "12:00", date(2026, 11, 27)))
+            self.assertIsNotNone(get_due_weekend_slot(wknd_only, now_utc=sat_midnight_utc))
+            self.assertIsNone(get_due_weekend_slot(wknd_only, now_utc=sat_late_utc))
 
-            next_run = compute_next_weekend_run(wknd_only, now_utc=fri_evening_utc)
-            self.assertEqual(next_run.date(), date(2026, 11, 27))
+            next_run = compute_next_weekend_run(wknd_only, now_utc=fri_noon_utc)
+            self.assertEqual(next_run, datetime(2026, 11, 27, 12, 0, tzinfo=tz))
 
             # run_weekend_scheduler_tick executes once per slot
             ran = await run_weekend_scheduler_tick(
                 es,
                 lambda k: asyncio.sleep(0, result=("ok", f"published {k}")),
-                now_utc=fri_evening_utc,
+                now_utc=fri_noon_utc,
             )
             self.assertTrue(ran)
             self.assertEqual(es.load().weekend_last_run_status, "ok")
             ran_again = await run_weekend_scheduler_tick(
                 es,
                 lambda k: asyncio.sleep(0, result=("ok", "dup")),
-                now_utc=sat_morning_ok_utc,
+                now_utc=sat_midnight_utc,
             )
             self.assertFalse(ran_again)
 
-            # perform_events_digest_run(mode="weekend") on Friday 20:00 covers Sat-Sun (28.11 - 29.11)
+            # perform_events_digest_run(mode="weekend") on Friday at noon covers Sat-Sun (28.11 - 29.11)
             class _WeekendRegistry:
                 async def fetch_enabled(self, enabled_ids, *, lookahead_days, now_local, warmup_fn=None):
                     from src.events_sources import AggregatedFetchResult
@@ -1309,20 +1313,20 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
                 active_llm_client=llm,
                 active_api_client=api_client,
                 active_registry=_WeekendRegistry(),
-                now_utc=fri_evening_utc,
+                now_utc=fri_noon_utc,
             )
             self.assertEqual(outcome.status, "ok")
             self.assertEqual(outcome.published_messages, 1)
             msg_html = fake_bot.sent[0]["text"]
             self.assertIn("🎭 <b>#Афиша на выходные (28.11 – 29.11)</b>", msg_html)
             self.assertIn("🗓 <b>Суббота, 28 ноября</b>", msg_html)
-            # Saturday morning misfire catch-up (sat_morning_ok_utc) MUST still cover Sat-Sun (28.11 - 29.11)
+            # Saturday midnight misfire catch-up MUST still cover Sat-Sun (28.11 - 29.11)
             # and manual weekend run (record_stats=True) must update weekend_last_run_* without overwriting weekly last_run_*
             es.mark_slot_finished(
-                build_events_slot_key(6, "20:00", date(2026, 11, 22)),
+                build_events_slot_key(6, "12:00", date(2026, 11, 22)),
                 "ok",
                 "weekly ok",
-                now_utc=fri_evening_utc,
+                now_utc=fri_noon_utc,
             )
             sat_bot = _FakeBot()
             sat_outcome = await bot.perform_events_digest_run(
@@ -1337,7 +1341,7 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
                 active_llm_client=llm,
                 active_api_client=api_client,
                 active_registry=_WeekendRegistry(),
-                now_utc=sat_morning_ok_utc,
+                now_utc=sat_midnight_utc,
             )
             self.assertEqual(sat_outcome.status, "ok")
             sat_html = sat_bot.sent[0]["text"]
