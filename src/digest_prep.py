@@ -274,6 +274,7 @@ def prepare_public_digest_input(
     digest_settings: DigestSettings,
     lookback_hours: int = 8,
     dry_run: bool = False,
+    ignore_cursors: bool = False,
     anchor_to_latest: Optional[bool] = None,
     now_utc: Optional[datetime] = None,
 ) -> PreparedDigestInput:
@@ -283,6 +284,8 @@ def prepare_public_digest_input(
     При anchor_to_latest=True (по умолчанию для dry_run без синхронизации) отсчитывает период
     lookback_hours назад от самого свежего доступного сообщения в локальных архивах,
     защищаясь от перекоса одним точечно обновлённым чатом.
+    При ignore_cursors=True пересобирает окно lookback_hours и убирает подсказки
+    об уже опубликованных материалах из контекста каждого источника.
     """
     ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_ts = int(ref_utc.timestamp())
@@ -322,6 +325,7 @@ def prepare_public_digest_input(
     prev_window_end = int(digest_settings.last_window_end_ts or 0)
     has_seamless_prev = (
         not should_anchor
+        and not ignore_cursors
         and prev_window_end > 0
         and prev_window_end < anchor_end_ts
         and (anchor_end_ts - prev_window_end) <= 7 * 86400
@@ -362,7 +366,7 @@ def prepare_public_digest_input(
             continue
 
         cursor_id = int(digest_settings.cursors.get(uname, 0))
-        use_time_window = dry_run or cursor_id <= 0
+        use_time_window = dry_run or ignore_cursors or cursor_id <= 0
         if not use_time_window:
             used_cursor_mode_any = True
 
@@ -384,9 +388,14 @@ def prepare_public_digest_input(
                 if tail_ts is None:
                     tail_ts = _peek_archive_latest_unixtime(archive_path)
                 if 0 < tail_ts < cutoff_ts:
-                    skipped_empty.append(uname)
-                    empty_window_count += 1
-                    continue
+                    hdr_last_id = 0
+                    if ignore_cursors and cursor_id > 0:
+                        hdr = read_chat_archive_header(archive_path)
+                        hdr_last_id = int((hdr or {}).get("last_message_id") or 0)
+                    if hdr_last_id == 0 or hdr_last_id <= cursor_id:
+                        skipped_empty.append(uname)
+                        empty_window_count += 1
+                        continue
 
         meta, raw_messages, _, archive_last_id = load_chat_archive(archive_path)
         raw_count = len(raw_messages)
@@ -417,7 +426,7 @@ def prepare_public_digest_input(
                 max_seen_id = mid
             msg_ts = _extract_msg_unixtime(msg)
             if use_time_window:
-                if msg_ts >= cutoff_ts:
+                if msg_ts >= cutoff_ts or (ignore_cursors and cursor_id > 0 and mid > cursor_id):
                     window_raw.append((mid, msg_ts, msg))
                     window_ids.add(mid)
             else:
@@ -555,7 +564,7 @@ def prepare_public_digest_input(
             indexed_messages.append(item)
             index_map[tag] = item
 
-        recent = list(digest_settings.recent_items.get(uname, []))
+        recent = [] if ignore_cursors else list(digest_settings.recent_items.get(uname, []))
         formatted_block = _build_source_prompt_block(
             username=uname,
             title=title,

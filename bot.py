@@ -1396,6 +1396,7 @@ async def perform_digest_generation(
     bot: Bot,
     *,
     dry_run: bool = False,
+    ignore_cursors: bool = False,
     anchor_to_latest: Optional[bool] = None,
     preview_chat_id: Optional[int] = None,
     stage_callback: Optional[Callable[[str], Awaitable[None]]] = None,
@@ -1444,6 +1445,7 @@ async def perform_digest_generation(
         digest_settings=dcfg,
         lookback_hours=lookback_hours,
         dry_run=dry_run,
+        ignore_cursors=ignore_cursors,
         anchor_to_latest=anchor_to_latest,
         now_utc=now_utc,
     )
@@ -1488,6 +1490,10 @@ async def perform_digest_generation(
     client = active_llm_client or _build_llm_client(acfg, dry_run=dry_run, model_chain=model_chain)
     inter_delay = acfg.LLM_INTER_BATCH_DELAY if owns_client else 0.0
     dedup_clusters: Optional[List[Dict[str, Any]]] = None
+    effective_global_recent = dcfg.global_recent_items
+    if ignore_cursors:
+        previous_items = {item for items in dcfg.recent_items.values() for item in items}
+        effective_global_recent = [item for item in effective_global_recent if item not in previous_items]
 
     engine_stage_name = "Gemini" if acfg.is_gemini_provider() else acfg.get_llm_provider_label()
 
@@ -1505,7 +1511,7 @@ async def perform_digest_generation(
             prepared.sources,
             custom_instructions=dcfg.custom_instructions,
             max_messages=dcfg.max_messages,
-            global_recent_items=dcfg.global_recent_items,
+            global_recent_items=effective_global_recent,
             inter_batch_delay_seconds=inter_delay,
             stage_callback=_on_batch_stage,
         )
@@ -1525,7 +1531,7 @@ async def perform_digest_generation(
             or len(dedup_input) > safe_max_msgs * 10
         )
         needs_second_pass = len(dedup_input) >= 2 and (
-            has_cross_source_same_cat or volume_overflow or bool(dcfg.global_recent_items)
+            has_cross_source_same_cat or volume_overflow or bool(effective_global_recent)
         )
         if needs_second_pass:
             if stage_callback is not None:
@@ -1535,7 +1541,7 @@ async def perform_digest_generation(
                     dedup_input,
                     max_messages=dcfg.max_messages,
                     custom_instructions=dcfg.custom_instructions,
-                    global_recent_items=dcfg.global_recent_items,
+                    global_recent_items=effective_global_recent,
                     inter_batch_delay_seconds=inter_delay,
                 )
                 if _dedup_model:
@@ -5115,6 +5121,40 @@ async def _run_digest_publish_now_task(bot: Bot, chat_id: int) -> None:
             release_unused_memory()
 
 
+async def _run_digest_republish_task(bot: Bot, chat_id: int) -> None:
+    status_msg = await send_safe_message(
+        bot,
+        chat_id,
+        "⏳ <b>Перевыпуск дайджеста:</b> формирую выпуск по локальным архивам...",
+    )
+
+    async def _on_digest_stage(stage_label: str) -> None:
+        if status_msg is not None:
+            await _safe_edit_text(
+                status_msg,
+                f"⏳ <b>Перевыпуск дайджеста:</b> {html.escape(stage_label)}...",
+            )
+
+    async with _sync_pipeline_lock:
+        try:
+            dcfg = digest_store.load()
+            outcome = await perform_digest_generation(
+                bot,
+                dry_run=False,
+                ignore_cursors=True,
+                stage_callback=_on_digest_stage,
+            )
+            report_line = _format_digest_outcome_report_line(outcome, dcfg.target_channel_label())
+            await send_safe_message(bot, chat_id, report_line)
+        finally:
+            if status_msg is not None:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+            release_unused_memory()
+
+
 @router.callback_query(F.data == "menu:digest")
 async def cb_menu_digest(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.from_user or not is_user_allowed(callback.from_user.id):
@@ -5361,6 +5401,33 @@ async def cb_digest_publish_now(callback: CallbackQuery) -> None:
         await _safe_callback_answer(callback, "Сейчас выполняется другая синхронизация, подождите.", show_alert=True)
         return
     await _safe_callback_answer(callback, "Запускаю синхронизацию и публикацию дайджеста...")
+
+
+@router.callback_query(F.data == "digest:republish")
+async def cb_digest_republish(callback: CallbackQuery) -> None:
+    if not callback.from_user or not is_user_allowed(callback.from_user.id):
+        await _safe_callback_answer(callback, "Нет доступа", show_alert=True)
+        return
+    if not callback.message:
+        await _safe_callback_answer(callback)
+        return
+    dcfg = digest_store.load()
+    if dcfg.target_channel_id is None:
+        await _safe_callback_answer(callback, "Сначала подключите целевой канал.", show_alert=True)
+        return
+    if not cfg.has_llm_credentials(dry_run=False):
+        await _safe_callback_answer(callback, _missing_llm_key_message(cfg, dry_run=False), show_alert=True)
+        return
+    task = _try_launch_background_sync(
+        lambda: _run_digest_republish_task(callback.message.bot, callback.message.chat.id),
+        "перевыпуск дайджеста",
+        notify_bot=callback.message.bot,
+        notify_chat_id=callback.message.chat.id,
+    )
+    if task is None:
+        await _safe_callback_answer(callback, "Сейчас выполняется другая синхронизация, подождите.", show_alert=True)
+        return
+    await _safe_callback_answer(callback, "Готовлю перевыпуск дайджеста за текущее окно...")
 
 
 @router.message(BotStates.waiting_digest_channel)

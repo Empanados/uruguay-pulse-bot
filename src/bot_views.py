@@ -883,6 +883,7 @@ def build_digest_panel_view(
                 text=f"🏷 Названия чатов: {'вкл' if dcfg.show_source_names else 'выкл'}",
                 callback_data="digest:toggle_source_names",
             ),
+            InlineKeyboardButton(text="♻️ Перевыпустить за окно", callback_data="digest:republish"),
         ]
     )
     if not scfg.enabled:

@@ -4665,6 +4665,51 @@ class DigestChannelTests(unittest.TestCase):
             self.assertEqual(prep_seamless.window_start_ts, t_prev_end)
             self.assertEqual(prep_seamless.window_end_ts, int(t_manual_now.timestamp()))
 
+    def test_prepare_public_digest_input_ignore_cursors_uses_lookback(self) -> None:
+        from src.chat_downloader import save_chat_archive_atomic
+        from src.digest_prep import prepare_public_digest_input
+        from src.digest_store import DigestSettings
+
+        now_dt = datetime(2026, 11, 23, 14, 0, tzinfo=timezone.utc)
+        now_ts = int(now_dt.timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive_dir = root / "chats"
+            archive_dir.mkdir()
+            seed = root / "chats.txt"
+            seed.write_text("", encoding="utf-8")
+            cs = ChatListStore(root / "chats.json", archive_dir, seed)
+            cs.add_chat("@uy_news")
+            save_chat_archive_atomic(
+                archive_path=archive_dir / "uy_news.json",
+                chat_id=101,
+                chat_title="Новости Уругвая",
+                chat_type="public_channel",
+                username="uy_news",
+                last_message_id=4,
+                messages=[
+                    {"id": 1, "date_unixtime": str(now_ts - 9 * 3600), "text": "Старая новость про жильё"},
+                    {"id": 2, "date_unixtime": str(now_ts - 8 * 3600), "text": "Новость про новые тарифы банков"},
+                    {"id": 3, "date_unixtime": str(now_ts - 3600), "text": "Обновление правил оформления документов"},
+                    {"id": 4, "date_unixtime": str(now_ts - 10 * 3600), "text": "Непрочитанная новость про транспорт"},
+                ],
+            )
+            prepared = prepare_public_digest_input(
+                chat_store=cs,
+                archive_dir=archive_dir,
+                digest_settings=DigestSettings(
+                    cursors={"uy_news": 3},
+                    last_window_end_ts=now_ts - 2 * 3600,
+                ),
+                lookback_hours=8,
+                dry_run=False,
+                ignore_cursors=True,
+                now_utc=now_dt,
+            )
+            self.assertEqual(prepared.window_start_ts, now_ts - 8 * 3600)
+            self.assertEqual(prepared.window_end_ts, now_ts)
+            self.assertEqual([msg.msg_id for msg in prepared.sources[0].messages], [2, 3, 4])
+
     def test_second_pass_drop_ids_condensation_and_proportional_category_trim(self) -> None:
         from src.digest_llm import GeminiDigestClient
         from src.digest_prep import IndexedMessage, PreparedSource
@@ -6444,6 +6489,26 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
         self.assertIn(exact_instr, text_exact)
         self.assertNotIn("всего", text_exact)
 
+    def test_build_digest_panel_view_includes_republish_button(self) -> None:
+        from src.bot_views import build_digest_panel_view
+        from src.digest_store import DigestSettings
+        from src.scheduler import ScheduleSettings
+
+        _, keyboard = build_digest_panel_view(
+            DigestSettings(),
+            ScheduleSettings(),
+            [],
+            bot_cfg=BotConfig(TELEGRAM_BOT_TOKEN="tok"),
+        )
+        row = next(
+            row for row in keyboard.inline_keyboard
+            if any(button.callback_data == "digest:toggle_source_names" for button in row)
+        )
+        self.assertEqual(
+            [button.text for button in row if button.callback_data == "digest:republish"],
+            ["♻️ Перевыпустить за окно"],
+        )
+
     def test_fsm_digest_instructions_accepts_txt_document(self) -> None:
         from unittest.mock import AsyncMock
         from src.digest_store import DigestStore
@@ -6959,9 +7024,7 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
                 fake_cb.answer.assert_awaited_with(text="Названия чатов в ссылках скрыты", show_alert=False)
 
     def test_new_categories_prompt_recent_memory_and_empty_drop_category(self) -> None:
-        from unittest.mock import AsyncMock
-        from src.config import BotConfig
-        from src.digest_llm import DigestGenerationResult, GeminiDigestClient, build_digest_system_instruction
+        from src.digest_llm import GeminiDigestClient, build_digest_system_instruction
         from src.digest_prep import IndexedMessage, PreparedSource
         from src.digest_render import (
             DIGEST_CATEGORIES,
@@ -6971,9 +7034,7 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
             render_digest_messages,
             verify_digest_sources,
         )
-        from src.digest_store import MAX_GLOBAL_RECENT_ITEMS, MAX_RECENT_ITEMS_PER_SOURCE, DigestStore
-        from src.scheduler import ScheduleStore
-        from src.chat_store import ChatListStore
+        from src.digest_store import MAX_GLOBAL_RECENT_ITEMS, MAX_RECENT_ITEMS_PER_SOURCE
 
         # 1. Новый порядок и заголовки рубрик + MAX_ITEMS_PER_SOURCE = 4
         self.assertEqual(MAX_ITEMS_PER_SOURCE, 4)
@@ -7097,7 +7158,11 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
         self.assertIn("полностью отсеивай её, не включай ни в general, ни в services", sys_prompt)
         self.assertIn("регулярные кружки", sys_prompt)
 
-        # 5. perform_digest_generation передаёт global_recent_items в generate_digest и запускает 2-й проход
+    def test_perform_digest_generation_republish_uses_window_and_older_history(self) -> None:
+        from unittest.mock import AsyncMock
+        from src.digest_llm import DigestGenerationResult
+        from src.digest_store import DigestStore
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             storage = root / "storage"
@@ -7120,7 +7185,7 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
             cfg_local.CHATS_SEED_PATH.write_text("", encoding="utf-8")
             cs = ChatListStore(cfg_local.CHATS_LIST_PATH, cfg_local.CHATS_ARCHIVE_DIR, cfg_local.CHATS_SEED_PATH)
             cs.add_chat("@news_uy")
-            now_dt = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc)
+            now_dt = datetime.now(timezone.utc)
             recent_ts = int(now_dt.timestamp()) - 300
             (cfg_local.CHATS_ARCHIVE_DIR / "news_uy.json").write_text(
                 json.dumps(
@@ -7138,7 +7203,7 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
             )
             ds = DigestStore(cfg_local.DIGEST_CONFIG_PATH)
             ds.set_target_channel(-100999111, title="Дайджест", username="digest_uy")
-            ds.update(enabled=True)
+            ds.update(enabled=True, auto_react=False)
             ds.commit_digest_run(
                 new_cursors={},
                 new_recent_items={"news_uy": ["Прошлая тема"]},
@@ -7146,9 +7211,11 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
                 summary="ok",
             )
             ss = ScheduleStore(cfg_local.SCHEDULE_CONFIG_PATH)
+            schedule = ss.update(enabled=True, interval_hours=8, now_utc=now_dt)
 
             seen_gen_recent: list[object] = []
-            dedup_called = False
+            seen_dedup_recent: list[object] = []
+            seen_sources = []
 
             class SpyLlm:
                 primary_model = "gemini-4-hydrogen"
@@ -7160,6 +7227,7 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
                     return True
 
                 async def generate_digest(self, sources, **kwargs):
+                    seen_sources.append(sources)
                     seen_gen_recent.append(kwargs.get("global_recent_items"))
                     return DigestGenerationResult(
                         raw_sources=[
@@ -7178,25 +7246,54 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
                     )
 
                 async def deduplicate_items(self, items, **kwargs):
-                    nonlocal dedup_called
-                    dedup_called = True
+                    seen_dedup_recent.append(kwargs.get("global_recent_items"))
                     return [], "gemini-3.5-flash-lite", 10, 5
 
             fake_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=100)))
-            outcome = asyncio.run(
-                bot.perform_digest_generation(
-                    fake_bot,
-                    active_chat_store=cs,
-                    active_digest_store=ds,
-                    active_schedule_store=ss,
-                    active_cfg=cfg_local,
-                    active_llm_client=SpyLlm(),
-                    now_utc=now_dt,
+
+            def generate(*, ignore_cursors: bool = False) -> bot.DigestRunOutcome:
+                return asyncio.run(
+                    bot.perform_digest_generation(
+                        fake_bot,
+                        dry_run=False,
+                        ignore_cursors=ignore_cursors,
+                        active_chat_store=cs,
+                        active_digest_store=ds,
+                        active_schedule_store=ss,
+                        active_cfg=cfg_local,
+                        active_llm_client=SpyLlm(),
+                        now_utc=now_dt,
+                    )
                 )
-            )
+
+            outcome = generate()
             self.assertEqual(outcome.status, "ok")
             self.assertEqual(seen_gen_recent, [["Прошлая тема"]])
-            self.assertTrue(dedup_called)
+            self.assertEqual(seen_dedup_recent, [["Прошлая тема"]])
+            previous_run = ds.load()
+            self.assertEqual(previous_run.cursors, {"news_uy": 2})
+            self.assertEqual(len(previous_run.recent_items["news_uy"]), 2)
+            self.assertEqual(len(previous_run.global_recent_items), 3)
+            fake_bot.send_message.reset_mock()
+
+            outcome = generate(ignore_cursors=True)
+
+            self.assertEqual(outcome.status, "ok")
+            self.assertGreater(outcome.published_messages, 0)
+            self.assertEqual(fake_bot.send_message.await_count, outcome.published_messages)
+            for call in fake_bot.send_message.await_args_list:
+                self.assertEqual(call.kwargs["chat_id"], -100999111)
+            self.assertEqual(seen_gen_recent[1], ["Прошлая тема"])
+            self.assertEqual(seen_dedup_recent[1], ["Прошлая тема"])
+            self.assertEqual([msg.msg_id for msg in seen_sources[1][0].messages], [1, 2])
+            self.assertEqual(seen_sources[1][0].recent_items, [])
+            self.assertNotIn("Уже было в прошлом выпуске", seen_sources[1][0].formatted_block)
+            committed = ds.load()
+            self.assertEqual(committed.cursors, previous_run.cursors)
+            self.assertEqual(committed.global_recent_items, previous_run.global_recent_items)
+            self.assertEqual(committed.last_run_status, "ok")
+            self.assertEqual(committed.total_runs, previous_run.total_runs + 1)
+            self.assertEqual(ss.load(), schedule)
 
     def test_sync_public_chats_local_only_runs_without_name_error(self) -> None:
         from unittest.mock import AsyncMock
