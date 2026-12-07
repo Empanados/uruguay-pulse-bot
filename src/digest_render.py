@@ -766,19 +766,30 @@ def render_digest_messages(
                         section_cats.append(cat_key)
 
         _build_topic_sections(dedup_clusters)
+        total_bullets = sum(len(bullets) for _, bullets in raw_sections)
         if (
-            not raw_sections
+            total_bullets < 4
             and dedup_clusters
             and any(isinstance(c, dict) and c.get("drop") for c in dedup_clusters)
         ):
-            logger.warning(
-                "Переагрессивный drop_ids обнулил все %d верифицированных пунктов; игнорируем drop_ids и сохраняем склейки.",
-                len(ordered_all),
-            )
             safe_clusters = [
                 c for c in dedup_clusters if not (isinstance(c, dict) and c.get("drop"))
             ]
+            saved_sections = list(raw_sections)
+            saved_cats = list(section_cats)
             _build_topic_sections(safe_clusters)
+            post_merge_bullets = sum(len(bullets) for _, bullets in raw_sections)
+            min_expected = max(2, min(4, post_merge_bullets // 4)) if post_merge_bullets >= 6 else 1
+            if total_bullets < min_expected:
+                logger.warning(
+                    "Переагрессивный drop_ids оставил %d из %d пунктов после склейки; "
+                    "игнорируем drop_ids и сохраняем склейки.",
+                    total_bullets,
+                    post_merge_bullets,
+                )
+            else:
+                raw_sections[:] = saved_sections
+                section_cats[:] = saved_cats
     else:
         for src in active_sources:
             sec_hdr, sec_bullets = _render_source_block_lines(src)

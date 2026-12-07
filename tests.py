@@ -7333,6 +7333,84 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
         self.assertNotIn("Деньги, банки и налоги", rendered_one_dropped[0])
         self.assertIn("Афиша и встречи", rendered_one_dropped[0])
 
+    def test_render_digest_messages_ignores_drop_ids_when_only_one_bullet_remains(self) -> None:
+        from src.digest_render import (
+            VerifiedItem,
+            VerifiedSourceDigest,
+            build_dedup_prompt_items,
+            render_digest_messages,
+        )
+
+        items = [
+            VerifiedItem(
+                text=f"Новость номер {idx}.",
+                citations=[(idx, f"https://t.me/news_uy/{idx}")],
+            )
+            for idx in range(1, 13)
+        ]
+        verified = [VerifiedSourceDigest("news_uy", "Новости", True, len(items), items)]
+        item_ids = [item["id"] for item in build_dedup_prompt_items(verified)]
+        self.assertEqual(len(item_ids), 12)
+
+        with self.assertLogs("src.digest_render", level="WARNING") as logs:
+            messages = render_digest_messages(
+                verified,
+                total_public_sources=1,
+                window_start_ts=1_795_340_000,
+                window_end_ts=1_795_368_800,
+                dedup_clusters=[
+                    {"item_ids": item_ids[:-1], "merged_text": "", "drop": True},
+                    {"item_ids": item_ids[:2], "merged_text": "Объединённая новость."},
+                ],
+            )
+
+        self.assertIn("drop_ids оставил 1 из 11", logs.output[0])
+        rendered = "\n".join(messages)
+        self.assertIn("Объединённая новость.", rendered)
+        for item in items[:2]:
+            self.assertNotIn(item.text, rendered)
+        for item in items[2:]:
+            self.assertIn(item.text, rendered)
+        for item in items:
+            self.assertIn(f'href="{item.citations[0][1]}"', rendered)
+
+    def test_render_digest_messages_respects_drop_ids_when_merges_leave_one_bullet(self) -> None:
+        from src.digest_render import (
+            VerifiedItem,
+            VerifiedSourceDigest,
+            build_dedup_prompt_items,
+            render_digest_messages,
+        )
+
+        items = [
+            VerifiedItem(
+                text=f"Новость номер {idx}.",
+                citations=[(idx, f"https://t.me/news_uy/{idx}")],
+            )
+            for idx in range(1, 7)
+        ]
+        verified = [VerifiedSourceDigest("news_uy", "Новости", True, len(items), items)]
+        item_ids = [item["id"] for item in build_dedup_prompt_items(verified)]
+
+        with self.assertNoLogs("src.digest_render", level="WARNING"):
+            messages = render_digest_messages(
+                verified,
+                total_public_sources=1,
+                window_start_ts=1_795_340_000,
+                window_end_ts=1_795_368_800,
+                dedup_clusters=[
+                    {"item_ids": item_ids[:5], "merged_text": "Объединённая новость."},
+                    {"item_ids": item_ids[5:], "merged_text": "", "drop": True},
+                ],
+            )
+
+        rendered = "\n".join(messages)
+        bullets = [line for line in rendered.splitlines() if line.startswith("• ")]
+        self.assertEqual(len(bullets), 1)
+        self.assertIn("Объединённая новость.", bullets[0])
+        self.assertNotIn(items[-1].text, rendered)
+        self.assertNotIn(items[-1].citations[0][1], rendered)
+
 
 class PollSupportTests(unittest.TestCase):
     def test_poll_text_with_entities_objects(self):
