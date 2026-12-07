@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 import secrets
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src.digest_llm import GeminiDigestClient
 
@@ -68,6 +68,7 @@ def build_events_system_instruction(
     *,
     max_messages: int = 1,
     mode: str = "weekly",
+    has_first_day_cutoff: Optional[bool] = None,
 ) -> str:
     """Строит системный промпт для курирования и перевода афиши мероприятий на русский язык."""
     safe_max = max(1, min(3, int(max_messages or 1)))
@@ -83,11 +84,20 @@ def build_events_system_instruction(
     else:
         volume_hint = "~30+ карточек (до 3 сообщений Telegram)"
 
-    period_phrase = (
-        "ближайших выходных и пятницы с 14:00, когда пятница входит в окно афиши"
-        if is_weekend
-        else "предстоящей недели"
-    )
+    if has_first_day_cutoff is None:
+        period_phrase = (
+            "ближайших выходных и пятницы с 14:00, когда пятница входит в окно афиши"
+            if is_weekend
+            else "предстоящей недели (а если окно начинается в воскресенье — также его вечера с 14:00)"
+        )
+    elif has_first_day_cutoff:
+        period_phrase = (
+            "ближайших выходных и пятницы с 14:00"
+            if is_weekend
+            else "предстоящей недели (и вечера открывающего воскресенья с 14:00)"
+        )
+    else:
+        period_phrase = "ближайших выходных" if is_weekend else "предстоящей недели"
 
     base = (
         "Ты — строгий, точный редактор городской культурной афиши Уругвая и Монтевидео на русском языке.\n\n"
@@ -178,8 +188,7 @@ async def generate_events_digest(
     intro = "\n".join(header_lines).strip()
     if intro:
         intro += "\n\n"
-    is_weekend = str(mode or "weekly").strip().lower() == "weekend"
-    scope_text = "указанного периода" if is_weekend else "недели"
+    scope_text = "указанного периода"
     user_text = (
         f"{intro}Отбери и оформи лучшие события {scope_text} в JSON по схеме:\n\n"
         f"<events_data_{nonce}>\n{formatted_block}\n</events_data_{nonce}>"
@@ -189,6 +198,9 @@ async def generate_events_digest(
         custom_instructions=custom_instructions,
         max_messages=max_messages,
         mode=mode,
+        has_first_day_cutoff=(
+            batch.first_day_start_time is not None if hasattr(batch, "first_day_start_time") else None
+        ),
     )
     parsed, used_model, in_tok, out_tok = await client.generate_structured_json(
         system_instruction=sys_instruction,

@@ -54,7 +54,7 @@ from src.events_scheduler import (
     run_events_scheduler_tick,
     run_weekend_scheduler_tick,
 )
-from src.events_sources import EventSourceRegistry, RawEvent, SourceFetchResult
+from src.events_sources import AggregatedFetchResult, EventSourceRegistry, RawEvent, SourceFetchResult
 from src.events_store import (
     ALL_EVENT_SOURCES,
     ALL_MONTEVIDEO_CATEGORIES,
@@ -1053,6 +1053,91 @@ class TestEventsLlmAndRender(unittest.IsolatedAsyncioTestCase):
 
 
 class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
+    async def test_weekly_digest_applies_sunday_cutoff_only_on_sunday(self) -> None:
+        tz = ZoneInfo("America/Montevideo")
+        events = [
+            RawEvent("cerca", "Дневной концерт", start_iso="2026-11-29T16:59:00Z"),
+            RawEvent("cerca", "Начало в 14:00", start_iso="2026-11-29T17:00:00Z"),
+            RawEvent("cerca", "Вечерний спектакль", start_iso="2026-11-29T22:00:00Z"),
+            RawEvent("cerca", "Выставка без времени", date_local_hint=date(2026, 11, 29)),
+            RawEvent("cerca", "Субботняя ярмарка", start_iso="2026-12-05T20:00:00Z"),
+            RawEvent("cerca", "Концерт следующего воскресенья", start_iso="2026-12-07T02:59:00Z"),
+            RawEvent("cerca", "Концерт в понедельник", start_iso="2026-12-07T03:00:00Z"),
+            RawEvent(
+                "cerca", "Двухдневный фестиваль",
+                start_iso="2026-11-29T11:00:00-03:00", end_iso="2026-11-30T18:00:00-03:00",
+            ),
+            RawEvent(
+                "cerca", "Дневная экскурсия",
+                start_iso="2026-11-29T15:00:00-03:00", end_iso="2026-11-29T16:00:00-03:00",
+            ),
+            RawEvent("cerca", "Поздний сеанс", start_iso="2026-11-29T21:00:00-03:00"),
+            RawEvent(
+                "cerca", "Вечерняя выставка",
+                start_iso="2026-11-29T15:00:00-03:00", end_iso="2026-11-29T22:00:00-03:00",
+            ),
+            RawEvent("cerca", "Утренний рынок следующего воскресенья", start_iso="2026-12-06T10:00:00-03:00"),
+            RawEvent("cerca", "Джаз без времени конца", start_iso="2026-11-29T18:00:00-03:00"),
+        ]
+        cases = (
+            (datetime(2026, 11, 29, 12, tzinfo=tz), 8, "06.12", {1, 2, 4, 5, 7, 8, 9, 10, 11, 12}),
+            (datetime(2026, 11, 29, 20, tzinfo=tz), 8, "06.12", {1, 2, 4, 5, 7, 9, 10, 11, 12}),
+            (datetime(2026, 11, 28, 14, tzinfo=tz), 7, "05.12", {0, 1, 2, 3, 4, 7, 8, 9, 10, 12}),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            es = EventsStore(Path(tmp) / "events.json")
+            es.update(enabled_sources=["cerca"])
+            ds = DigestStore(Path(tmp) / "digest.json")
+            ds.save(DigestSettings(target_channel_id=-100999))
+            for now_local, lookahead, end, included in cases:
+                with self.subTest(now_local=now_local):
+                    fetch = AsyncMock(return_value=AggregatedFetchResult(
+                        events=events,
+                        source_results=[SourceFetchResult(source_id="cerca", ok=True, events=events)],
+                    ))
+                    period = f"29.11 – {end}"
+
+                    async def generate(**kwargs):
+                        prompt = kwargs["user_text"]
+                        self.assertIn(f"Окно афиши: 29.11.2026 – {end}.2026", prompt)
+                        self.assertIn("лучшие события указанного периода", prompt)
+                        system_instruction = kwargs["system_instruction"]
+                        if now_local.weekday() == 6:
+                            self.assertIn("вечера открывающего воскресенья с 14:00", system_instruction)
+                        else:
+                            self.assertIn("события предстоящей недели — ориентир", system_instruction)
+                            self.assertNotIn("вечера открывающего воскресенья", system_instruction)
+                        items = []
+                        for index, event in enumerate(events):
+                            match = re.search(rf"\[(E\d+)\].*{re.escape(event.title)}", prompt)
+                            if index in included:
+                                self.assertIsNotNone(match, event.title)
+                                items.append({"event_ids": [match[1]], "title": event.title})
+                            else:
+                                self.assertIsNone(match, event.title)
+                        return {"items": items}, "curator", 50, 20
+
+                    fake_bot = _FakeBot()
+                    api_client = SimpleNamespace(fetch_holidays=AsyncMock())
+                    outcome = await bot.perform_events_digest_run(
+                        fake_bot, mode="weekly", record_stats=False,
+                        active_events_store=es, active_digest_store=ds, active_cfg=BotConfig(),
+                        active_registry=SimpleNamespace(fetch_enabled=fetch),
+                        active_llm_client=SimpleNamespace(generate_structured_json=generate),
+                        active_api_client=api_client, now_utc=now_local.astimezone(timezone.utc),
+                    )
+
+                    self.assertEqual(outcome.status, "ok", outcome.error)
+                    fetch.assert_awaited_once_with(
+                        ["cerca"], lookahead_days=lookahead, now_local=now_local,
+                        warmup_fn=api_client.fetch_holidays,
+                    )
+                    html = fake_bot.sent[0]["text"]
+                    self.assertIn(f"({period})", html)
+                    self.assertIn("🗓 <b>Воскресенье, 29 ноября</b>", html)
+                    for index, event in enumerate(events):
+                        self.assertEqual(event.title in html, index in included, event.title)
+
     async def test_perform_events_digest_run_live_dry_run_skip_and_error(self) -> None:
         tz = ZoneInfo("America/Montevideo")
         sun_evening_utc = datetime(2026, 11, 29, 20, 0, tzinfo=tz).astimezone(timezone.utc)
@@ -1221,6 +1306,7 @@ class TestBotEventsIntegrationAndViews(unittest.IsolatedAsyncioTestCase):
             ecfg = es.load()
             dcfg = ds.load()
             panel_txt, panel_markup = build_events_panel_view(ecfg, dcfg, bot_cfg=cfg)
+            self.assertIn("Вс с 14:00 – след. Вс", panel_txt)
             panel_callbacks = {
                 btn.callback_data
                 for row in panel_markup.inline_keyboard
@@ -1865,7 +1951,7 @@ class TestCommunityEvents(unittest.IsolatedAsyncioTestCase):
         es.update(enabled_sources=["community"])
         config = BotConfig(CHATS_ARCHIVE_DIR=self.archive_dir)
         no_holidays = AsyncMock(side_effect=AssertionError("community should not warm up UruguayAPI"))
-        for mode, expected_start in (("weekly", "2026-11-30"), ("weekend", "2026-12-04")):
+        for mode, expected_start in (("weekly", "2026-11-29"), ("weekend", "2026-12-04")):
             with self.subTest(mode=mode):
                 async def generate(**kwargs):
                     if "events" in kwargs["schema"]["properties"]:

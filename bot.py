@@ -118,6 +118,7 @@ from src.events_store import (
     EventsStore,
     MONTEVIDEO_CATEGORY_LABELS_RU,
     WEEKEND_FRIDAY_START_TIME,
+    WEEKLY_SUNDAY_START_TIME,
 )
 from src.uruguay_api import UruguayApiClient, build_uruguay_source_registry
 from src.gdrive_client import (
@@ -1889,20 +1890,26 @@ async def perform_events_digest_run(
         first_day_start_time = None
         if is_weekend:
             if now_local.weekday() == 5:
-                weekend_start_date = now_local.date()
+                window_start_override = now_local.date()
             else:
                 days_to_friday = (ecfg.weekend_weekday - now_local.weekday()) % 7
-                weekend_start_date = now_local.date() + timedelta(days=days_to_friday)
+                window_start_override = now_local.date() + timedelta(days=days_to_friday)
                 first_day_start_time = WEEKEND_FRIDAY_START_TIME
                 effective_lookahead += 1
             fetch_lookahead = max(
                 effective_lookahead,
-                (weekend_start_date - now_local.date()).days + effective_lookahead - 1,
+                (window_start_override - now_local.date()).days + effective_lookahead - 1,
             )
-            weekend_end_date = weekend_start_date + timedelta(days=effective_lookahead - 1)
+            window_end_override = window_start_override + timedelta(days=effective_lookahead - 1)
+        elif now_local.weekday() == ecfg.weekday:
+            window_start_override = now_local.date()
+            first_day_start_time = WEEKLY_SUNDAY_START_TIME
+            effective_lookahead += 1
+            fetch_lookahead = effective_lookahead
+            window_end_override = window_start_override + timedelta(days=effective_lookahead - 1)
         else:
-            weekend_start_date = None
-            weekend_end_date = None
+            window_start_override = None
+            window_end_override = None
             fetch_lookahead = effective_lookahead
 
         if active_llm_client is None and not acfg.has_llm_credentials(dry_run=dry_run):
@@ -1971,8 +1978,8 @@ async def perform_events_digest_run(
                 api_client, redtickets_details=acfg.URUGUAY_API_REDTICKETS_DETAILS
             )
             registry.register(CercaEventsProvider(
-                window=(weekend_start_date, weekend_end_date)
-                if weekend_start_date is not None and weekend_end_date is not None else None,
+                window=(window_start_override, window_end_override)
+                if window_start_override is not None and window_end_override is not None else None,
             ))
             cs = active_chat_store or (
                 ChatListStore(acfg.CHATS_LIST_PATH, acfg.CHATS_ARCHIVE_DIR, acfg.CHATS_SEED_PATH)
@@ -1985,8 +1992,8 @@ async def perform_events_digest_run(
                 llm_client,
                 timezone_name=ecfg.timezone,
                 lookback_days=acfg.COMMUNITY_EVENTS_LOOKBACK_DAYS,
-                window_start_override=weekend_start_date,
-                window_end_override=weekend_end_date,
+                window_start_override=window_start_override,
+                window_end_override=window_end_override,
             ))
 
         try:
@@ -2048,7 +2055,7 @@ async def perform_events_digest_run(
                 categories_filter=ecfg.categories_filter,
                 timezone_name=ecfg.timezone,
                 now_utc=ref_utc,
-                window_start_override=weekend_start_date,
+                window_start_override=window_start_override,
                 first_day_start_time=first_day_start_time,
             )
 

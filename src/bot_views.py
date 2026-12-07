@@ -20,6 +20,7 @@ from src.events_store import (
     WEEKDAY_NAMES_RU,
     WEEKDAY_SHORT_RU,
     WEEKEND_FRIDAY_START_TIME,
+    WEEKLY_SUNDAY_START_TIME,
 )
 from src.gdrive_client import GDriveLiveSyncResult, GDriveStatus, GDriveUploadResult
 from src.passport_news import (
@@ -1475,7 +1476,8 @@ def build_events_panel_view(
 
     weekly_icon = "🟢" if ecfg.enabled else "⏸"
     weekly_sched = (
-        f"{weekly_icon} <b>Недельная афиша:</b> {wd_full} в {ecfg.run_time}, горизонт {ecfg.lookahead_days} дн."
+        f"{weekly_icon} <b>Недельная афиша:</b> {wd_full} в {ecfg.run_time}, "
+        f"Вс с {WEEKLY_SUNDAY_START_TIME:%H:%M} – след. Вс"
     )
     if ecfg.enabled:
         weekly_sched += f"\n  └ след. запуск: <b>{next_local.strftime('%d.%m.%Y %H:%M')}</b>"

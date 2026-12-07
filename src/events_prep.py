@@ -139,6 +139,7 @@ class PreparedEventsBatch:
     dropped_out_of_window: int
     dropped_category: int
     deduped_count: int
+    first_day_start_time: Optional[time] = None
 
 
 def _strip_accents_lower(text: str) -> str:
@@ -560,12 +561,13 @@ def prepare_events_batch(
             continue
         if first_day_start_time is not None and start_local.date() <= window_start:
             starts_after_cutoff = (
-                start_local.date() == window_start and has_time and start_local.time() >= first_day_start_time
+                start_local.date() == window_start
+                and has_time
+                and start_local.time() >= first_day_start_time
+                and not (now_local.date() == window_start and end_local > start_local and end_local < now_local)
             )
-            continues_from_earlier_day = (
-                start_local.date() < window_start and end_local.date() > window_start
-            )
-            if not (starts_after_cutoff or continues_from_earlier_day):
+            continues_past_first_day = end_local.date() > window_start
+            if not (starts_after_cutoff or continues_past_first_day):
                 dropped_out_of_window += 1
                 continue
 
@@ -662,4 +664,5 @@ def prepare_events_batch(
         dropped_out_of_window=dropped_out_of_window,
         dropped_category=dropped_category,
         deduped_count=deduped_count,
+        first_day_start_time=first_day_start_time,
     )
