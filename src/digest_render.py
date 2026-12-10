@@ -579,6 +579,33 @@ def _cap_source_citations(
     return [(src_cites[idx][0], cits) for idx, cits in enumerate(selected) if cits]
 
 
+def _normalize_dedup_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _format_merged_groups_to_bullets(
+    merged_groups: Sequence[Tuple[str, List[Tuple[VerifiedSourceDigest, List[Tuple[int, str]]]]]],
+    *,
+    show_source_names: bool = False,
+) -> List[_RenderedBullet]:
+    bullets: List[_RenderedBullet] = []
+    for item_text, raw_src_cites in merged_groups:
+        src_cites = _cap_source_citations(_merge_source_citations(raw_src_cites))
+        body_html = _format_item_html(item_text)
+        ref_groups: List[Tuple[Optional[str], List[str]]] = []
+        if show_source_names:
+            for src_title, citations in src_cites:
+                urls = [html.escape(url) for _, url in citations]
+                if urls:
+                    ref_groups.append((html.escape(src_title), urls))
+        else:
+            urls = [html.escape(url) for _, citations in src_cites for _, url in citations]
+            if urls:
+                ref_groups.append((None, urls))
+        bullets.append(_RenderedBullet(body_html=body_html, ref_groups=ref_groups))
+    return bullets
+
+
 def _render_category_block_lines(
     category_key: str,
     entries: Sequence[Tuple[VerifiedSourceDigest, VerifiedItem]],
@@ -628,11 +655,18 @@ def _render_category_block_lines(
                 continue
 
             picked: List[Tuple[VerifiedSourceDigest, VerifiedItem]] = []
+            picked_objs: set[int] = set()
             for raw_id in raw_ids:
                 iid = str(raw_id or "").strip().upper()
                 pair = id_to_pair.get(iid)
-                if pair is None or id(pair[1]) in consumed_ids or id(pair[1]) in dropped_item_objs:
+                if (
+                    pair is None
+                    or id(pair[1]) in consumed_ids
+                    or id(pair[1]) in dropped_item_objs
+                    or id(pair[1]) in picked_objs
+                ):
                     continue
+                picked_objs.add(id(pair[1]))
                 picked.append(pair)
             if not picked:
                 continue
@@ -664,10 +698,10 @@ def _render_category_block_lines(
         if id(item) in consumed_ids:
             continue
         cleaned_text = _strip_redundant_category_prefix(item.text)
-        norm_key = re.sub(r"\s+", " ", cleaned_text.strip().lower())
+        norm_key = _normalize_dedup_text(cleaned_text)
         matched_idx: Optional[int] = None
         for idx, (existing_text, existing_srcs) in enumerate(merged_groups):
-            existing_norm = re.sub(r"\s+", " ", existing_text.strip().lower())
+            existing_norm = _normalize_dedup_text(existing_text)
             if norm_key == existing_norm:
                 matched_idx = idx
                 break
@@ -684,21 +718,10 @@ def _render_category_block_lines(
         else:
             merged_groups.append((cleaned_text, [(src, list(item.citations))]))
 
-    bullets: List[_RenderedBullet] = []
-    for item_text, raw_src_cites in merged_groups:
-        src_cites = _cap_source_citations(_merge_source_citations(raw_src_cites))
-        body_html = _format_item_html(item_text)
-        ref_groups: List[Tuple[Optional[str], List[str]]] = []
-        if show_source_names:
-            for src_title, citations in src_cites:
-                urls = [html.escape(url) for _, url in citations]
-                if urls:
-                    ref_groups.append((html.escape(src_title), urls))
-        else:
-            urls = [html.escape(url) for _, citations in src_cites for _, url in citations]
-            if urls:
-                ref_groups.append((None, urls))
-        bullets.append(_RenderedBullet(body_html=body_html, ref_groups=ref_groups))
+    bullets = _format_merged_groups_to_bullets(
+        merged_groups,
+        show_source_names=show_source_names,
+    )
     return header, bullets
 
 
@@ -743,7 +766,9 @@ def render_digest_messages(
     section_cats: List[str] = []
     if group_by_topic:
         ordered_all = _iter_ordered_category_items(active_sources)
-        id_by_item_obj = {id(it): f"I{idx}" for idx, (_, _, it) in enumerate(ordered_all, start=1)}
+        id_to_entry: Dict[str, Tuple[str, VerifiedSourceDigest, VerifiedItem]] = {
+            f"I{idx}": (cat, src, it) for idx, (cat, src, it) in enumerate(ordered_all, start=1)
+        }
         by_category: Dict[str, List[Tuple[VerifiedSourceDigest, VerifiedItem]]] = {}
         for cat, src, item in ordered_all:
             by_category.setdefault(cat, []).append((src, item))
@@ -751,18 +776,153 @@ def render_digest_messages(
         def _build_topic_sections(clusters_seq: Optional[Sequence[Dict[str, Any]]]) -> None:
             raw_sections.clear()
             section_cats.clear()
-            for cat_key, _, _ in DIGEST_CATEGORIES:
+            cat_order = [cat_key for cat_key, _, _ in DIGEST_CATEGORIES]
+            merged_groups_by_cat: Dict[
+                str, List[Tuple[str, List[Tuple[VerifiedSourceDigest, List[Tuple[int, str]]]]]]
+            ] = {cat_key: [] for cat_key in cat_order}
+            consumed_ids: set[int] = set()
+            dropped_item_objs: set[int] = set()
+            global_norm_index: Dict[str, Tuple[str, int]] = {}
+
+            def _append_or_merge_norm(
+                target_cat: str,
+                text: str,
+                cites: List[Tuple[VerifiedSourceDigest, List[Tuple[int, str]]]],
+            ) -> None:
+                norm_key = _normalize_dedup_text(text)
+                existing = global_norm_index.get(norm_key)
+                if existing is not None:
+                    ex_cat, ex_idx = existing
+                    ex_text, ex_srcs = merged_groups_by_cat[ex_cat][ex_idx]
+                    best_text = ex_text if len(ex_text) >= len(text) else text
+                    ex_srcs.extend(cites)
+                    merged_groups_by_cat[ex_cat][ex_idx] = (best_text, ex_srcs)
+                    best_norm = _normalize_dedup_text(best_text)
+                    if best_norm not in global_norm_index:
+                        global_norm_index[best_norm] = (ex_cat, ex_idx)
+                else:
+                    merged_groups_by_cat[target_cat].append((text, list(cites)))
+                    global_norm_index[norm_key] = (
+                        target_cat,
+                        len(merged_groups_by_cat[target_cat]) - 1,
+                    )
+
+            # 1. Применяем LLM-кластеры дублей/сжатия и список drop_ids глобально (включая кросс-рубричные дубли)
+            if clusters_seq and id_to_entry:
+                for cluster in clusters_seq:
+                    if not isinstance(cluster, dict):
+                        continue
+                    raw_ids = cluster.get("item_ids")
+                    if not isinstance(raw_ids, list):
+                        continue
+                    if cluster.get("drop"):
+                        for raw_id in raw_ids:
+                            iid = str(raw_id or "").strip().upper()
+                            entry = id_to_entry.get(iid)
+                            if entry is not None:
+                                dropped_item_objs.add(id(entry[2]))
+                        continue
+
+                    picked: List[Tuple[str, VerifiedSourceDigest, VerifiedItem]] = []
+                    picked_objs: set[int] = set()
+                    for raw_id in raw_ids:
+                        iid = str(raw_id or "").strip().upper()
+                        entry = id_to_entry.get(iid)
+                        if entry is None:
+                            continue
+                        item_obj_id = id(entry[2])
+                        if (
+                            item_obj_id in consumed_ids
+                            or item_obj_id in dropped_item_objs
+                            or item_obj_id in picked_objs
+                        ):
+                            continue
+                        picked_objs.add(item_obj_id)
+                        picked.append(entry)
+                    if not picked:
+                        continue
+
+                    raw_merged = _clean_item_text(str(cluster.get("merged_text") or ""))
+                    merged_text = _strip_redundant_category_prefix(raw_merged)
+                    if len(picked) == 1:
+                        if not merged_text:
+                            continue
+                        consumed_ids.add(id(picked[0][2]))
+                        target_cat = picked[0][0]
+                        raw_cites = [(picked[0][1], list(picked[0][2].citations))]
+                    else:
+                        for _, _, it in picked:
+                            consumed_ids.add(id(it))
+                        if not merged_text:
+                            merged_text = max(
+                                (_strip_redundant_category_prefix(it.text) for _, _, it in picked),
+                                key=len,
+                            )
+                        raw_cat = str(cluster.get("category") or "").strip().lower()
+                        target_cat = raw_cat if raw_cat in _CATEGORY_META else picked[0][0]
+                        raw_cites = [(s, list(it.citations)) for _, s, it in picked]
+
+                    _append_or_merge_norm(target_cat, merged_text, raw_cites)
+
+                consumed_ids.update(dropped_item_objs)
+
+            # 2. Все оставшиеся пункты доклеиваем точным (глобально) и лексическим (в т.ч. кросс-рубричным) фоллбэком
+            for cat_key in cat_order:
                 entries = by_category.get(cat_key)
-                if entries:
-                    sec_hdr, sec_bullets = _render_category_block_lines(
-                        cat_key,
-                        entries,
-                        dedup_clusters=clusters_seq,
-                        id_by_item_obj=id_by_item_obj,
+                if not entries:
+                    continue
+                for src, item in entries:
+                    if id(item) in consumed_ids:
+                        continue
+                    cleaned_text = _strip_redundant_category_prefix(item.text)
+                    norm_key = _normalize_dedup_text(cleaned_text)
+                    existing = global_norm_index.get(norm_key)
+                    if existing is not None:
+                        ex_cat, ex_idx = existing
+                        ex_text, ex_srcs = merged_groups_by_cat[ex_cat][ex_idx]
+                        best_text = ex_text if len(ex_text) >= len(cleaned_text) else cleaned_text
+                        ex_srcs.append((src, list(item.citations)))
+                        merged_groups_by_cat[ex_cat][ex_idx] = (best_text, ex_srcs)
+                        best_norm = _normalize_dedup_text(best_text)
+                        if best_norm not in global_norm_index:
+                            global_norm_index[best_norm] = (ex_cat, ex_idx)
+                        continue
+
+                    matched_target: Optional[Tuple[str, int]] = None
+                    search_cats = [cat_key] + [c for c in cat_order if c != cat_key]
+                    for search_cat in search_cats:
+                        for idx, (existing_text, existing_srcs) in enumerate(merged_groups_by_cat[search_cat]):
+                            if any(s.username != src.username for s, _ in existing_srcs) and _items_lexically_similar(
+                                cleaned_text, existing_text
+                            ):
+                                matched_target = (search_cat, idx)
+                                break
+                        if matched_target is not None:
+                            break
+
+                    if matched_target is not None:
+                        ex_cat, ex_idx = matched_target
+                        ex_text, ex_srcs = merged_groups_by_cat[ex_cat][ex_idx]
+                        best_text = ex_text if len(ex_text) >= len(cleaned_text) else cleaned_text
+                        ex_srcs.append((src, list(item.citations)))
+                        merged_groups_by_cat[ex_cat][ex_idx] = (best_text, ex_srcs)
+                        best_norm = _normalize_dedup_text(best_text)
+                        if best_norm not in global_norm_index:
+                            global_norm_index[best_norm] = (ex_cat, ex_idx)
+                    else:
+                        merged_groups_by_cat[cat_key].append((cleaned_text, [(src, list(item.citations))]))
+                        global_norm_index[norm_key] = (cat_key, len(merged_groups_by_cat[cat_key]) - 1)
+
+            for cat_key, emoji, cat_title in DIGEST_CATEGORIES:
+                groups = merged_groups_by_cat.get(cat_key)
+                if groups:
+                    sec_hdr = f"{emoji} <b>{html.escape(cat_title)}</b>"
+                    sec_bullets = _format_merged_groups_to_bullets(
+                        groups,
                         show_source_names=show_source_names,
                     )
                     if sec_bullets:
-                        raw_sections.append((sec_hdr, list(sec_bullets)))
+                        raw_sections.append((sec_hdr, sec_bullets))
                         section_cats.append(cat_key)
 
         _build_topic_sections(dedup_clusters)

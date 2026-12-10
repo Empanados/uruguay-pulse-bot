@@ -7508,6 +7508,258 @@ class TestOptimizationsAndRailwayHardening(unittest.TestCase):
         self.assertNotIn(items[-1].text, rendered)
         self.assertNotIn(items[-1].citations[0][1], rendered)
 
+    def test_render_digest_messages_dedups_cross_category_llm_cluster(self) -> None:
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_render import build_dedup_prompt_items, render_digest_messages, verify_digest_sources
+
+        src = PreparedSource(
+            username="uruguays_chat",
+            title="Чат Уругвай",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=4,
+            kept_messages=4,
+            max_msg_id=97515,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 97508, "uruguays_chat", "https://t.me/uruguays_chat/97508", "A", "2026-12-09 10:00", 1_795_350_000, "m1"),
+                "M2": IndexedMessage("M2", 97510, "uruguays_chat", "https://t.me/uruguays_chat/97510", "B", "2026-12-09 10:01", 1_795_350_100, "m2"),
+                "M3": IndexedMessage("M3", 97514, "uruguays_chat", "https://t.me/uruguays_chat/97514", "A", "2026-12-09 10:02", 1_795_350_200, "m3"),
+                "M4": IndexedMessage("M4", 97515, "uruguays_chat", "https://t.me/uruguays_chat/97515", "B", "2026-12-09 10:03", 1_795_350_300, "m4"),
+            },
+        )
+        verified = verify_digest_sources(
+            [
+                {
+                    "source_key": "uruguays_chat",
+                    "items": [
+                        {
+                            "text": "**Отказ и Unipersonal Rural:** владение землёй без дохода грозит отказом в гражданстве.",
+                            "category": "docs_laws",
+                            "source_ids": ["M1", "M2"],
+                        },
+                        {
+                            "text": "**Отказ и Unipersonal Rural:** открытие такого ИП влечёт повышенные взносы в BPS.",
+                            "category": "finance",
+                            "source_ids": ["M3", "M4"],
+                        },
+                    ],
+                }
+            ],
+            [src],
+        )
+        dedup_items = build_dedup_prompt_items(verified)
+        docs_id = next(x["id"] for x in dedup_items if x["category"] == "docs_laws")
+        finance_id = next(x["id"] for x in dedup_items if x["category"] == "finance")
+        merged_text = (
+            "**Отказ и Unipersonal Rural:** владение землёй без реального производства может привести к отказу "
+            "в гражданстве, а открытие такого ИП влечёт повышенные взносы в BPS."
+        )
+
+        posts = render_digest_messages(
+            verified,
+            total_public_sources=1,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            dedup_clusters=[{"item_ids": [docs_id, finance_id], "merged_text": merged_text}],
+        )
+        self.assertEqual(len(posts), 1)
+        out = posts[0]
+        self.assertEqual(out.count("Отказ и Unipersonal Rural"), 1)
+        self.assertIn("Документы, визы и перелёты", out)
+        self.assertNotIn("Деньги, банки и налоги", out)
+        self.assertIn('href="https://t.me/uruguays_chat/97508"', out)
+        self.assertIn('href="https://t.me/uruguays_chat/97510"', out)
+        self.assertIn('href="https://t.me/uruguays_chat/97514"', out)
+
+    def test_render_digest_messages_dedups_duplicate_merged_text_across_clusters_and_fallbacks(self) -> None:
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_render import build_dedup_prompt_items, render_digest_messages, verify_digest_sources
+
+        src1 = PreparedSource(
+            username="uruguays_chat",
+            title="Чат 1",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=2,
+            kept_messages=2,
+            max_msg_id=102,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 101, "uruguays_chat", "https://t.me/uruguays_chat/101", "A", "2026-12-09 10:00", 1_795_350_000, "m1"),
+                "M2": IndexedMessage("M2", 102, "uruguays_chat", "https://t.me/uruguays_chat/102", "B", "2026-12-09 10:01", 1_795_350_100, "m2"),
+            },
+        )
+        src2 = PreparedSource(
+            username="uru_news",
+            title="Новости",
+            chat_type="public_channel",
+            is_channel=True,
+            total_new_messages=1,
+            kept_messages=1,
+            max_msg_id=201,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 201, "uru_news", "https://t.me/uru_news/201", "C", "2026-12-09 10:05", 1_795_350_300, "m3"),
+            },
+        )
+
+        src3 = PreparedSource(
+            username="uru_chat2",
+            title="Чат 2",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=1,
+            kept_messages=1,
+            max_msg_id=301,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                "M1": IndexedMessage("M1", 301, "uru_chat2", "https://t.me/uru_chat2/301", "D", "2026-12-09 10:06", 1_795_350_400, "m4"),
+            },
+        )
+
+        # 1. Два отдельных кластера в разных рубриках с одинаковым merged_text -> склеиваются в один буллит
+        same_text = "**Отказ и Unipersonal Rural:** владение землёй без дохода и повышенные взносы BPS."
+        verified_clusters = verify_digest_sources(
+            [
+                {
+                    "source_key": "uruguays_chat",
+                    "items": [
+                        {"text": "Вариант в docs_laws.", "category": "docs_laws", "source_ids": ["M1"]},
+                        {"text": "Вариант в finance.", "category": "finance", "source_ids": ["M2"]},
+                    ],
+                }
+            ],
+            [src1],
+        )
+        items_clusters = build_dedup_prompt_items(verified_clusters)
+        docs_id = next(x["id"] for x in items_clusters if x["category"] == "docs_laws")
+        finance_id = next(x["id"] for x in items_clusters if x["category"] == "finance")
+        posts_two_clusters = render_digest_messages(
+            verified_clusters,
+            total_public_sources=1,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            dedup_clusters=[
+                {"item_ids": [docs_id], "merged_text": same_text},
+                {"item_ids": [finance_id], "merged_text": same_text},
+            ],
+        )
+        self.assertEqual(posts_two_clusters[0].count("Отказ и Unipersonal Rural"), 1)
+        self.assertIn('href="https://t.me/uruguays_chat/101"', posts_two_clusters[0])
+        self.assertIn('href="https://t.me/uruguays_chat/102"', posts_two_clusters[0])
+
+        # 2. Точный и лексический кросс-рубричный фоллбэк без dedup_clusters
+        verified_fallback = verify_digest_sources(
+            [
+                {
+                    "source_key": "uruguays_chat",
+                    "items": [
+                        {"text": same_text, "category": "docs_laws", "source_ids": ["M1"]},
+                    ],
+                },
+                {
+                    "source_key": "uru_chat2",
+                    "items": [
+                        {"text": same_text, "category": "finance", "source_ids": ["M1"]},
+                    ],
+                },
+                {
+                    "source_key": "uru_news",
+                    "items": [
+                        {
+                            "text": "**Отказ и Unipersonal Rural:** повышенные взносы BPS и владение землёй без дохода.",
+                            "category": "general",
+                            "source_ids": ["M1"],
+                        },
+                    ],
+                },
+            ],
+            [src1, src2, src3],
+        )
+        posts_fallback = render_digest_messages(
+            verified_fallback,
+            total_public_sources=3,
+            window_start_ts=1_795_340_000,
+            window_end_ts=1_795_368_800,
+            dedup_clusters=None,
+        )
+        self.assertEqual(posts_fallback[0].count("Отказ и Unipersonal Rural"), 1)
+        self.assertIn('href="https://t.me/uruguays_chat/101"', posts_fallback[0])
+        self.assertIn('href="https://t.me/uru_chat2/301"', posts_fallback[0])
+        self.assertIn('href="https://t.me/uru_news/201"', posts_fallback[0])
+
+    def test_render_digest_messages_drop_ids_safeguard_with_cross_category_cluster(self) -> None:
+        from src.digest_prep import IndexedMessage, PreparedSource
+        from src.digest_render import build_dedup_prompt_items, render_digest_messages, verify_digest_sources
+
+        src = PreparedSource(
+            username="uruguays_chat",
+            title="Чат Уругвай",
+            chat_type="public_supergroup",
+            is_channel=False,
+            total_new_messages=8,
+            kept_messages=8,
+            max_msg_id=108,
+            min_unixtime=1_795_340_000,
+            max_unixtime=1_795_368_800,
+            index_map={
+                f"M{i}": IndexedMessage(
+                    f"M{i}",
+                    100 + i,
+                    "uruguays_chat",
+                    f"https://t.me/uruguays_chat/{100 + i}",
+                    "A",
+                    "2026-12-09 10:00",
+                    1_795_350_000 + i,
+                    f"msg {i}",
+                )
+                for i in range(1, 9)
+            },
+        )
+        verified = verify_digest_sources(
+            [
+                {
+                    "source_key": "uruguays_chat",
+                    "items": [
+                        {"text": "**Тема 1:** факт в docs_laws.", "category": "docs_laws", "source_ids": ["M1"]},
+                        {"text": "**Тема 1:** факт в finance.", "category": "finance", "source_ids": ["M2"]},
+                        {"text": "**Тема 2:** факт в housing.", "category": "housing", "source_ids": ["M3"]},
+                        {"text": "**Тема 3:** факт в general.", "category": "general", "source_ids": ["M4"]},
+                        {"text": "**Тема 4:** факт в events.", "category": "events", "source_ids": ["M5"]},
+                        {"text": "**Тема 5:** факт в services.", "category": "services", "source_ids": ["M6"]},
+                        {"text": "**Тема 6:** ещё факт.", "category": "general", "source_ids": ["M7"]},
+                        {"text": "**Тема 7:** ещё один факт.", "category": "general", "source_ids": ["M8"]},
+                    ],
+                }
+            ],
+            [src],
+        )
+        dedup_items = build_dedup_prompt_items(verified)
+        docs_id = next(x["id"] for x in dedup_items if x["category"] == "docs_laws")
+        finance_id = next(x["id"] for x in dedup_items if x["category"] == "finance")
+        all_ids = [x["id"] for x in dedup_items]
+
+        with self.assertLogs("src.digest_render", level="WARNING"):
+            posts = render_digest_messages(
+                verified,
+                total_public_sources=1,
+                window_start_ts=1_795_340_000,
+                window_end_ts=1_795_368_800,
+                dedup_clusters=[
+                    {"item_ids": all_ids, "merged_text": "", "drop": True},
+                    {"item_ids": [docs_id, finance_id], "merged_text": "**Тема 1:** объединённый кросс-рубричный факт."},
+                ],
+            )
+        rendered = "\n".join(posts)
+        self.assertEqual(rendered.count("объединённый кросс-рубричный факт"), 1)
+        self.assertIn('href="https://t.me/uruguays_chat/101"', rendered)
+        self.assertIn('href="https://t.me/uruguays_chat/102"', rendered)
+
 
 class PollSupportTests(unittest.TestCase):
     def test_poll_text_with_entities_objects(self):
